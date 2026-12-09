@@ -8,6 +8,7 @@ namespace {
 
 using namespace latte;
 
+bool g_r4g4 = false;
 bool g_a4b4g4r4 = false;
 bool g_a1b5g5r5 = false;
 
@@ -35,6 +36,7 @@ VkFormat by_type(uint32_t type, VkFormat unorm, VkFormat uint, VkFormat snorm, V
 
 void init_formats(VkPhysicalDevice physical) {
     const VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    g_r4g4 = supported(physical, VK_FORMAT_R4G4_UNORM_PACK8, sampled);
     g_a4b4g4r4 = supported(physical, VK_FORMAT_A4B4G4R4_UNORM_PACK16, sampled);
     g_a1b5g5r5 = supported(physical, VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR, sampled);
 }
@@ -51,7 +53,7 @@ FormatInfo color_format(uint32_t gx2_format) {
         f.bytes = 1;
         break;
     case fmt::k4_4: // X in the low nibble; Vulkan's R4G4 has R in the high one
-        f.format = VK_FORMAT_R4G4_UNORM_PACK8;
+        f.format = g_r4g4 ? VK_FORMAT_R4G4_UNORM_PACK8 : VK_FORMAT_UNDEFINED;
         f.swizzle = {G, R, I, I};
         f.bytes = 1;
         break;

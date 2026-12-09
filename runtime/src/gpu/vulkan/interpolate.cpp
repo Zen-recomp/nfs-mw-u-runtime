@@ -472,6 +472,7 @@ void Renderer::forget_snapshots(uint32_t address, uint32_t size) {
 // ------------------------------------------------- targets carried between frames
 
 void Renderer::note_target_written(const Target* t) {
+    const_cast<Target*>(t)->gpu_frame = frame_number_;
     if (logging_ && !replaying_) const_cast<Target*>(t)->written_frame = frame_number_;
     queue_write_back(const_cast<Target*>(t));
 }
@@ -496,18 +497,19 @@ void Renderer::note_target_read(const Target* c) {
         t->end_copy = create_image(t->image.format, t->image.aspect, t->image.width, t->image.height, 1, 1, usage,
                                    VK_IMAGE_VIEW_TYPE_2D);
     }
+    flush_pending_clear(t);
     copy_image(t->image, t->start_copy);
 }
 
 void Renderer::copy_image(const Image& src, const Image& dst) {
-    end_rendering();
-    barrier();
+    static const bool tbdr_barriers = std::getenv("NFS_TBDR_BARRIERS") != nullptr;
+    if (!end_rendering() || !tbdr_barriers) barrier(false);
     VkImageCopy region{};
     region.srcSubresource = {src.aspect, 0, 0, 1};
     region.dstSubresource = {dst.aspect, 0, 0, 1};
     region.extent = {std::min(src.width, dst.width), std::min(src.height, dst.height), 1};
     vkCmdCopyImage(cmd(), src.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-    barrier();
+    barrier(false);
 }
 
 void Renderer::begin_replay(uint32_t n) {
@@ -530,8 +532,10 @@ void Renderer::begin_replay(uint32_t n) {
         }
         for (Target* t : carried_) {
             if (t->written_frame + 1 != frame_number_ || !t->start_copied) continue;
+            flush_pending_clear(t);
             if (!replayed_) copy_image(t->image, t->end_copy);
             copy_image(t->start_copy, t->image);
+            t->pending_clear = false;
             t->written = stamp();
         }
         // The other targets the frame wrote, as they are: the replay must
@@ -553,6 +557,7 @@ void Renderer::begin_replay(uint32_t n) {
                                                 VK_IMAGE_USAGE_SAMPLED_BIT,
                                             VK_IMAGE_VIEW_TYPE_2D);
             }
+            flush_pending_clear(t);
             copy_image(t->image, t->view_copy);
             view_kept_.push_back(t);
         }

@@ -52,8 +52,14 @@ struct Context {
     // reaches the screen (surface support is checked separately).
     bool present_wait = false;
     bool surface_capabilities2 = false; // VK_KHR_get_surface_capabilities2
+    bool portability_enumeration = false; // VK_KHR_portability_enumeration (MoltenVK)
     bool pipeline_cache_control = false; // pipelineCreationCacheControl: a creation can ask "only if cached"
     bool memory_budget = false;         // VK_EXT_memory_budget
+    bool mirror_clamp_to_edge = false;
+    bool depth_bounds = false;
+    bool point_polygons = true;
+    bool triangle_fans = true;
+    bool metal_objects = false; // VK_EXT_metal_objects (MoltenVK interop for MetalFX)
     PFN_vkWaitForPresent2KHR wait_for_present = nullptr;
 
     PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties = nullptr;

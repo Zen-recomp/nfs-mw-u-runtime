@@ -49,6 +49,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct shaderc_compiler;
@@ -60,11 +61,17 @@ namespace cafe::gpu::vk {
 // dynamic width can have one), and an image's size in the title's pixels,
 // rounded down. Both are exact at the whole scales.
 inline uint32_t scaled(uint32_t n, float scale) {
-    return static_cast<uint32_t>(std::ceil(static_cast<double>(n) * scale));
+    const double v = static_cast<double>(n) * scale;
+    const double r = std::round(v);
+    return std::fabs(v - r) < 1e-3 ? static_cast<uint32_t>(r) : static_cast<uint32_t>(std::ceil(v));
 }
 inline uint32_t unscaled(uint32_t pixels, float scale) {
-    return static_cast<uint32_t>(std::floor(static_cast<double>(pixels) / scale));
+    const double v = static_cast<double>(pixels) / scale;
+    const double r = std::round(v);
+    return std::fabs(v - r) < 1e-3 ? static_cast<uint32_t>(r) : static_cast<uint32_t>(std::floor(v));
 }
+
+struct MetalFxScaler;
 
 struct Image {
     VkImage image = VK_NULL_HANDLE;
@@ -77,6 +84,8 @@ struct Image {
 };
 
 // A color or depth buffer the GPU renders into.
+uint32_t slice_base(uint32_t base_reg, uint32_t size_reg, uint32_t info_reg, uint32_t slice); // targets.cpp
+
 struct Target {
     uint32_t address = 0;   // of the level/slice rendered to, swizzle removed
     uint32_t format = 0;    // GX2 surface format
@@ -85,7 +94,8 @@ struct Target {
     uint32_t tile_mode = 0;
     uint32_t base_reg = 0;  // its address register (address >> 8, the bank/pipe swizzle included)
     bool depth = false;
-    float scale = 1;        // image size over the title's size
+    float scale_x = 1;      // image width over the title's width
+    float scale_y = 1;      // image height over the title's height
     bool write_back = false; // copied to guest memory after the GPU writes it (see Renderer::retired)
     uint32_t write_back_bytes = 0; // its size if it could be (gpu::cpu_read_targets), else 0
     bool write_back_queued = false;
@@ -97,6 +107,10 @@ struct Target {
     // content between frames; replays start from their content at the
     // start of the frame, and the next frame gets the real frame's.
     uint64_t written_frame = 0; // frame_number_ of the last write by a real frame
+    uint64_t gpu_frame = 0;     // NFS probe: frame_number_ of the last GPU write (always kept)
+    bool ever_drawn = false;    // NFS_CUBE_THROTTLE: true once at least one draw has written this target
+    uint64_t cube_use_frame = 0;     // last frame a cubemap color draw used/sampled this depth target
+    uint64_t non_cube_use_frame = 0; // last frame a non-cubemap draw used/sampled this depth target
     bool carried = false;       // read before written in this frame
     bool start_copied = false;  // start_copy holds this frame's start
     bool rewrites = false;      // was rewritten after being carried before: copy its start
@@ -111,6 +125,10 @@ struct Target {
     // in the background).
     uint64_t drawn_frame = UINT64_MAX - 1;
     bool redrawn = false;
+    // NFS_DEFER_CLEAR: deferred clear folded into VK_ATTACHMENT_LOAD_OP_CLEAR on next render pass.
+    bool pending_clear = false;
+    VkImageAspectFlags pending_clear_aspect = 0;
+    VkClearValue clear_value{};
 };
 
 struct Texture {
@@ -126,14 +144,17 @@ struct Texture {
     uint64_t hash = 0;       // of the guest data last loaded
     bool dirty = true;       // the CPU wrote its memory since it was loaded
     const Target* source = nullptr; // render target the contents came from
-    float scale = 1;        // image size over the resource's size (copied from upscaled targets)
+    float scale_x = 1;      // image width over the resource's width (copied from upscaled targets)
+    float scale_y = 1;      // image height over the resource's height
     // A replacement (gpu/replacements.h) matched the contents: its index,
     // the generation of replacement contents loaded, whether the image is
     // RGBA8 for them.
     int replacement = -1;
     uint64_t replacement_generation = 0;
     bool rgba = false;
+    bool stencil_view = false; // NFS probe: an 8_8_8_8 alpha-only read of a depth buffer = its stencil (R8 image)
     uint64_t used_frame = 0, used_value = 0; // last bound: the title frame, the submission recording it
+    uint64_t created_value = 0; // submission whose command buffer moves the new image out of UNDEFINED
 };
 
 // With shaders compiled in the background, `job` is what is still making
@@ -176,6 +197,10 @@ public:
     void swap() override;
     void invalidate(uint32_t address, uint32_t size, uint32_t coherency_flags) override;
     void cpu_wrote(uint32_t address, uint32_t size) override;
+    void textures_dirty(uint32_t address, uint32_t size) override;
+    void cpu_invalidated(uint32_t address, uint32_t size) override;
+    void dma_fill(uint32_t address, uint32_t value, uint32_t size) override;
+    bool keep_live_targets_ = false; // (cpu_invalidated: targets the GPU drew lately stay valid)
     void sync() override;
     uint64_t flush() override;
     void wait_for(uint64_t value) override;
@@ -191,18 +216,22 @@ public:
 private:
     // ----------------------------------------------------- commands (renderer.cpp)
     VkCommandBuffer cmd();
+    VkCommandBuffer upload_cmd();
     // Ends the command buffer being recorded and submits it; returns the
     // timeline value that signals its completion. With `wait`, waits for
     // every submission so far.
     uint64_t submit(bool wait);
     void wait_value(uint64_t value);
-    void barrier();
+    void barrier(bool full = true);
+    void flush_pending_clear(const Target* t);
     uint8_t* upload(VkDeviceSize size, VkDeviceSize alignment, VkDeviceSize& offset);
     // `shared`: used by the presentation queue too (concurrent sharing).
+    // `export_metal`: tags the image for VK_EXT_metal_objects MTLTexture export.
     Image create_image(VkFormat format, VkImageAspectFlags aspect, uint32_t width, uint32_t height, uint32_t layers,
-                       uint32_t levels, VkImageUsageFlags usage, VkImageViewType view_type, bool shared = false);
+                       uint32_t levels, VkImageUsageFlags usage, VkImageViewType view_type, bool shared = false,
+                       bool export_metal = false);
     void destroy_image(Image& image);
-    void end_rendering();
+    bool end_rendering(const char* reason = "other");
     uint64_t stamp() { return ++events_; }
 
     // ------------------------------------------------- targets (targets.cpp)
@@ -212,10 +241,10 @@ private:
     Target* depth_target(const gx2::DepthBuffer& buffer);
     Target* find_target(uint32_t address, uint32_t format, bool depth);
     // Copies the top-left width x height (in the title's pixels) of a target
-    // into `dst` (an image `dst_scale` times the title's size); filtered
+    // into `dst` (an image scaled by dst_scale_x x dst_scale_y); filtered
     // when the scales differ.
-    void copy_target_region(const Target& src, const Image& dst, float dst_scale, uint32_t dst_layer,
-                            uint32_t width, uint32_t height);
+    void copy_target_region(const Target& src, const Image& dst, float dst_scale_x, float dst_scale_y,
+                            uint32_t dst_layer, uint32_t width, uint32_t height);
     bool upscaled_size(uint32_t width, uint32_t height) const;
     // Write-back: on the console the GPU renders into guest memory, and the
     // title reads some targets with the CPU (the exposure of some stages:
@@ -241,11 +270,21 @@ private:
 
     // ----------------------------------------------- textures (textures.cpp)
     Texture* texture(const uint32_t words[7]);
-    void create_texture_image(Texture& t, float scale);
+    void create_texture_image(Texture& t, float scale_x, float scale_y);
     void load_texture(Texture& t);
+    void load_texture_impl(Texture& t);
+    // TTT2_TRACE_SHADERS long-frame breakdown: texture loads and GPU waits in the frame.
+    uint32_t frame_tex_loads_ = 0;
+    double frame_tex_ms_ = 0, trace_wait_s_ = 0;
+    uint64_t trace_waits_ = 0;
     void mark_textures_dirty(uint32_t address, uint64_t end);
     bool load_texture_from_targets(Texture& t);
-    void copy_depth_to_texture(const Target& src, Texture& t, uint32_t width, uint32_t height);
+    void copy_depth_to_texture(const Target& src, Texture& t, uint32_t width, uint32_t height, uint32_t dst_y = 0);
+    void copy_stencil_to_texture(const Target& src, Texture& t, uint32_t width, uint32_t height);
+    void unpack_depth24_to_texture(const Target& src, Texture& t, uint32_t width, uint32_t height); // NFS probe
+    VkPipeline unpack_pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout unpack_layout_ = VK_NULL_HANDLE;
+    VkSampler unpack_sampler_ = VK_NULL_HANDLE;
     VkSampler sampler(const uint32_t words[3], const float border[4], bool compare);
     Buffer depth_staging_; // video memory for depth -> texture copies
     // A 1x1 2D image of zeros, for texture slots with nothing bound.
@@ -588,11 +627,31 @@ private:
     VkQueue present_queue_handle_ = VK_NULL_HANDLE;
     VkPipelineLayout scale_layout_ = VK_NULL_HANDLE;
     VkPipeline scale_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline scale_sharp_pipeline_ = VK_NULL_HANDLE; // compute present + RCAS sharpening
     VkSampler scale_sampler_ = VK_NULL_HANDLE;
+    int upscale_mode_ = 0; // 0 = off, 1 = sharp (bilinear + RCAS), 2 = fsr (EASU-lite + RCAS)
+    int aa_mode_ = 0;      // 0 = off, 1 = fxaa (pre-upscale compute pass, NFS_AA=fxaa)
+    float sharpen_strength_ = 0.0f; // post-upscale RCAS strength (NFS_SHARPEN=0..1; 0 = off)
+    bool sharpen_explicit_ = false;
+    VkPipelineLayout aa_layout_ = VK_NULL_HANDLE;
+    VkPipeline aa_pipeline_ = VK_NULL_HANDLE;
+    Image aa_image_{};
+    VkCommandBuffer aa_cmd_ = VK_NULL_HANDLE;
+    VkSemaphore aa_semaphore_ = VK_NULL_HANDLE;
+    uint64_t aa_value_ = 0;
+    VkPipelineLayout upscale_gfx_layout_ = VK_NULL_HANDLE;
+    VkPipeline upscale_gfx_pipeline_ = VK_NULL_HANDLE;
+    VkFormat upscale_gfx_format_ = VK_FORMAT_UNDEFINED;
     std::vector<VkImageView> swapchain_views_;
     VkCommandPool present_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer present_cmd_ = VK_NULL_HANDLE;
     VkFence present_fence_ = VK_NULL_HANDLE;
+    MetalFxScaler* metalfx_ = nullptr;
+    Image metalfx_image_{};
+    VkSemaphore metalfx_semaphore_ = VK_NULL_HANDLE;
+    uint64_t metalfx_value_ = 0;
+    uint32_t metalfx_in_w_ = 0, metalfx_in_h_ = 0;
+    bool metalfx_failed_ = false;
 
     // ------------------------------------------------- overlay (overlay.cpp)
     // Draws gpu/overlay.h's quads over a presentation image.
@@ -626,9 +685,9 @@ private:
 
     // ------------------------------------------------------ misc (renderer.cpp)
     void load_pipeline_cache();
-    void save_pipeline_cache();
+    void save_pipeline_cache(bool background = false);
     void capture();
-    void save_image(const Image& image, const std::string& path);
+    void save_image(const Image& image, const std::string& path, uint32_t layer = 0);
     int64_t captured_frame_ = -1; // TTT2_CAPTURE: frame number and index of the last capture
     uint32_t captured_index_ = 0;
     uint32_t sequence_left_ = 0, sequence_frame_ = 0; // TTT2_CAPTURE_SEQUENCE: frames still to save
@@ -636,27 +695,40 @@ private:
     bool sequence_saving_ = false;
     void save_sequence_image(uint32_t n);
 
-    float scale_ = 1; // upscaling factor of screen-sized targets: 1, 1.5, 2, 3 or 4
+    float scale_ = 1;   // base upscaling factor of screen-sized targets: 1, 1.5, 2, 3 or 4
+    float scale_x_ = 1; // effective horizontal scale (differs from scale_ when NFS_ASPECT > 16:9)
+    float scale_y_ = 1; // effective vertical scale (differs from scale_ when NFS_ASPECT < 16:9)
     Context ctx_;
     GuestMemory guest_;
     UploadRing ring_;
     // Command buffers in turn, each reused once the GPU finished it; a
     // timeline semaphore counts finished submissions.
-    static constexpr uint32_t kSlots = 8;
+    // 24 covers a full frame of PM4 submissions/EOP flushes (~10-16) with overlap
+    // headroom so cmd() does not stall waiting on an older slot mid-frame.
+    static constexpr uint32_t kSlots = 24;
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkCommandBuffer upload_cmd = VK_NULL_HANDLE;
         uint64_t value = 0; // timeline value of its last submission
     };
     VkCommandPool pool_ = VK_NULL_HANDLE;
     Slot slots_[kSlots];
     uint32_t slot_ = 0;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE; // being recorded
+    VkCommandBuffer upload_cmd_ = VK_NULL_HANDLE; // pre-pass texture uploads for current submission
     bool recording_ = false;
+    bool upload_recording_ = false;
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     uint64_t submitted_ = 0;               // value of the last submission
     uint64_t chunk_value_[UploadRing::kChunks] = {}; // last submission using each upload chunk
     uint32_t chunks_touched_ = 0;          // by the command buffer being recorded
     uint64_t events_ = 1;
+    // Last uploaded VS/PS uniform register slices in the active ring chunk (NFS_UNIFORM_COMPACT).
+    uint32_t last_reg_words_[2][1024]{};
+    uint32_t last_reg_bytes_[2] = {};
+    VkDeviceSize last_reg_offset_[2] = {};
+    uint32_t last_reg_chunk_[2] = {};
+    bool last_reg_valid_[2] = {};
 
     // Current dynamic rendering pass.
     bool rendering_ = false;
@@ -666,9 +738,23 @@ private:
     std::array<const Target*, 8> pass_colors_{};
     const Target* pass_depth_ = nullptr;
     uint32_t pass_width_ = 0, pass_height_ = 0;
+    uint32_t pass_draws_ = 0;
+    uint32_t pass_load_mask_ = 0; // bit i = color i used LOAD (vs CLEAR); bit 8 = depth LOAD; bit 9 = stencil LOAD
+    uint32_t pass_frame_seq_ = 0;
+    uint32_t frame_submits_ = 0;
+    bool pass_summary_logged_ = false;
+    uint32_t pass_summary_draws_ = 0;
+    uint32_t pass_summary_loads_ = 0;
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> pass_summary_size_;
+    std::map<std::string, uint32_t> pass_summary_reason_;
+    const Target* drc_color_target_ = nullptr; // learned from copy_to_scan_buffer(..., kScanDrc)
+    bool drc_target_sampled_ = false;
+    std::unordered_set<const Target*> cube_targets_; // discovered kDimCube color face/mip targets
+    uint64_t cube_discovery_frame_ = 0;
     const Pipeline* bound_pipeline_ = nullptr;
 
     std::vector<std::unique_ptr<Target>> targets_;
+    std::unordered_map<uint32_t, std::vector<Target*>> targets_by_addr_;
     std::unordered_map<uint64_t, std::unique_ptr<Texture>> textures_;
     // Textures and shader programs by the 64 KiB pages of guest memory they
     // use, for the CPU-write and cache-invalidation notices (hundreds a frame).
@@ -722,6 +808,10 @@ private:
     uint64_t long_frames_[4] = {}, long_compile_frames_[4] = {}; // over 25, 33.4, 50, 100 ms; those with first-use work in them
     std::atomic<uint64_t> worker_shaders_{0}, worker_pipelines_{0}, worker_shader_us_{0}, worker_pipeline_us_{0};
     void trace_shader_frame();
+    bool ps_cost_active() const;
+    bool ps_cost_tiny() const;
+    bool ps_cost_skip(uint64_t ps_hash);
+    void ps_cost_frame();
 
     // Scan-out: the last frame copied to each scan buffer (TV, DRC).
     Image scan_[2];
@@ -737,7 +827,11 @@ private:
     std::vector<VkSemaphore> rendered_;
 
     // TTT2_TRACE_FRAME=n: log every command of frame n (counted from 0).
-    bool tracing() const { return frame_number_ == trace_frame_; }
+    // (NFS probe: TTT2_TRACE_COUNT=n traces n consecutive frames from trace_frame_.)
+    bool tracing() const {
+        static const uint64_t count = [] { const char* v = std::getenv("TTT2_TRACE_COUNT"); return v ? std::strtoull(v, nullptr, 10) : 1ull; }();
+        return trace_frame_ != UINT64_MAX && frame_number_ >= trace_frame_ && frame_number_ < trace_frame_ + count;
+    }
     uint64_t frame_number_ = 0;
     uint64_t trace_frame_ = UINT64_MAX;
 
@@ -755,7 +849,8 @@ private:
 
     // Statistics, printed every ten seconds.
     uint64_t frames_ = 0, draws_ = 0, skipped_draws_ = 0, waits_ = 0;
-    double wait_seconds_ = 0, busy_seconds_ = 0;
+    uint64_t passes_ = 0, barriers_ = 0; // NFS probe: render passes / barriers per frame (TBDR cost on Apple GPUs)
+    double wait_seconds_ = 0, busy_seconds_ = 0, busy_total_ = 0; // busy_total_: never reset (NFS_PS_COST)
     VkQueryPool busy_pool_ = VK_NULL_HANDLE; // two timestamps per slot
     double window_start_ = 0;
 };

@@ -335,20 +335,21 @@ std::vector<std::string> read_pipeline_list() {
 }
 
 // (The gpu thread's: a pipeline not in the list yet is added to it.)
-void note_pipeline(const PipelineKey& k) {
+bool note_pipeline(const PipelineKey& k) {
     static std::unordered_set<std::string> seen = [] {
         const std::vector<std::string> lines = read_pipeline_list();
         return std::unordered_set<std::string>(lines.begin(), lines.end());
     }();
-    if (cache_directory().empty() || k.vs->glsl_hash == 0 || k.ps->glsl_hash == 0) return;
+    if (cache_directory().empty() || k.vs->glsl_hash == 0 || k.ps->glsl_hash == 0) return true;
     std::string line = list_line(k);
-    if (!seen.insert(line).second) return;
+    if (!seen.insert(line).second) return false;
     line += '\n';
     // (One write of a whole line, at once: the game ends without notice.)
     if (std::FILE* f = std::fopen((cache_directory() / "pipelines.list").string().c_str(), "ab")) {
         std::fwrite(line.data(), 1, line.size(), f);
         std::fclose(f);
     }
+    return true;
 }
 
 // `flags`: VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks
@@ -408,7 +409,7 @@ VkResult create_pipeline(VkDevice device, VkPipelineCache cache, const PipelineK
         VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
         VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
         VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
-        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
         VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
     };
@@ -444,9 +445,26 @@ VkResult create_pipeline(VkDevice device, VkPipelineCache cache, const PipelineK
 
 void Renderer::load_pipeline_cache() { pipeline_cache_ = open_pipeline_cache(ctx_.device); }
 
-void Renderer::save_pipeline_cache() {
+// background: the periodic save runs on its own thread (on MoltenVK the cache holds every pipeline's Metal
+// source, tens of MB: writing it on the render thread every 10 s while new pipelines appear was a visible stop).
+// The pipeline cache is internally synchronized, so pipelines can be made meanwhile. The final save waits.
+void Renderer::save_pipeline_cache(bool background) {
+    static std::atomic<bool> saving{false}; // a detached saver is writing
+    if (!background) {
+        while (saving.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } else if (saving.load()) {
+        return; // still writing the last one: new_pipelines_ keeps counting for the next
+    }
     if (cache_directory().empty() || new_pipelines_.exchange(0) == 0) return;
-    write_pipeline_cache(ctx_.device, pipeline_cache_);
+    if (!background) {
+        write_pipeline_cache(ctx_.device, pipeline_cache_);
+        return;
+    }
+    saving.store(true);
+    std::thread([device = ctx_.device, cache = pipeline_cache_] {
+        write_pipeline_cache(device, cache);
+        saving.store(false);
+    }).detach();
 }
 
 // ---------------------------------------------------------------- shaders
@@ -519,8 +537,8 @@ const ShaderModule* Renderer::shader(Stage stage, uint32_t address, uint32_t siz
     const uint64_t glsl_hash = fnv(info.glsl.data(), info.glsl.size());
     const auto same = [&](const TranslatedShader& o) {
         return o.glsl == info.glsl && o.texture_mask == info.texture_mask && o.shadow_mask == info.shadow_mask &&
-               o.uses_registers == info.uses_registers && o.constant_bank_mask == info.constant_bank_mask &&
-               std::equal(std::begin(o.constant_bank_extent), std::end(o.constant_bank_extent),
+               o.uses_registers == info.uses_registers && o.register_count == info.register_count &&
+               o.constant_bank_mask == info.constant_bank_mask && std::equal(std::begin(o.constant_bank_extent), std::end(o.constant_bank_extent),
                           std::begin(info.constant_bank_extent)) &&
                o.buffer_mask == info.buffer_mask &&
                std::equal(std::begin(o.vb_extent), std::end(o.vb_extent), std::begin(info.vb_extent)) &&
@@ -594,7 +612,12 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
     const uint32_t color_control = regs[reg::CB_COLOR_CONTROL];
     const uint32_t blend_enable = (color_control >> 8) & 0xFF;
     const bool per_mrt = (color_control >> 7) & 1;
-    k.write_mask = regs[reg::CB_TARGET_MASK];
+    // A target is written only where both the target mask and the shader mask enable it. Vulkan leaves
+    // attachments the shader does not write undefined unless their write mask is 0 (spec 14.3; Dawn and
+    // vkd3d do the same): NFS MW U's G-buffer shaders that export 2 of 4 bound targets otherwise filled
+    // its emissive target with garbage, which its lighting pass squares into screen-wide noise.
+    k.write_mask = regs[reg::CB_TARGET_MASK] & regs[reg::CB_SHADER_MASK];
+    if (ps != nullptr && ps->info.color_written_mask != 0) k.write_mask &= ps->info.color_written_mask; // targets the shader really exports
     for (uint32_t i = 0; i < color_count; ++i) {
         k.colors[i] = colors[i];
         if (colors[i] == VK_FORMAT_UNDEFINED) continue;
@@ -605,6 +628,7 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
     const uint32_t mode = regs[reg::PA_SU_SC_MODE_CNTL];
     if ((mode >> 3) & 3) k.polygon_mode = (mode >> 5) & 7; // front polygon type: 0 points, 1 lines, 2 fill
     else k.polygon_mode = 2;
+    if (k.polygon_mode == 0 && !ctx_.point_polygons) k.polygon_mode = 2;
     k.topology_class = topology_class;
     const uint32_t clip = regs[reg::PA_CL_CLIP_CNTL];
     k.depth_clamp = ((clip >> 26) & 3) == 3; // ZCLIP_NEAR/FAR_DISABLE
@@ -623,7 +647,7 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
     entry->layout = pipeline_layout(vs->info.texture_mask, ps->info.texture_mask, vs->info.uses_registers,
                                     ps->info.uses_registers);
     Pipeline* const p = entry.get();
-    note_pipeline(k);
+    const bool is_new = note_pipeline(k);
     const double start = trace_shaders_ ? now_ms() : 0;
     if (compile_inline_) {
         // (Shaders an earlier draw left to the workers: needed now.)
@@ -656,7 +680,11 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
                 return nullptr;
             }
         }
-        if (!(compiled && !ctx_.pipeline_cache_control && vs->cached && ps->cached)) {
+        static const bool async_always = [] {
+            const char* e = std::getenv("NFS_ASYNC_PIPELINES_ALWAYS");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (async_always || !(compiled && !ctx_.pipeline_cache_control && vs->cached && ps->cached && !is_new)) {
             // On a worker, after the shaders' own jobs (the job keeps them:
             // the gpu thread drops a module's as soon as it is done).
             const bool trace = trace_shaders_;
@@ -688,7 +716,7 @@ const Pipeline* Renderer::pipeline(const Registers& regs, const ShaderModule* vs
         }
     }
     const VkResult r = create_pipeline(ctx_.device, pipeline_cache_, k, p->layout, 0, &p->pipeline);
-    ++new_pipelines_;
+    if (is_new) ++new_pipelines_;
     if (trace_shaders_) {
         ++frame_costs_.pipelines;
         frame_costs_.pipeline_ms += now_ms() - start;
@@ -806,6 +834,41 @@ uint8_t Renderer::fighter_look(const Registers& regs, const ShaderModule* vs, ui
 
 void Renderer::draw(const Registers& regs, const Draw& d) {
     if (!replaying_) ++draws_;
+    // NFS probe: in a traced frame, NFS_SAVE_BEFORE="12,345" saves the colour target at NFS_SAVE_ADDR (hex)
+    // as it is before those draws (numbered from 0 within the frame) into $TTT2_CAPTURE.
+    if (tracing() && !replaying_) {
+        static uint64_t frame = UINT64_MAX;
+        static uint32_t n = 0;
+        if (frame != frame_number_) { frame = frame_number_; n = 0; }
+        static const char* list = std::getenv("NFS_SAVE_BEFORE");
+        static const char* addr = std::getenv("NFS_SAVE_ADDR");
+        static const char* dir = std::getenv("TTT2_CAPTURE");
+        if (list && addr && dir) {
+            char key[16];
+            std::snprintf(key, sizeof(key), ",%u,", n);
+            const std::string padded = std::string(",") + list + ",";
+            if (padded.find(key) != std::string::npos) {
+                const uint32_t want = static_cast<uint32_t>(std::strtoul(addr, nullptr, 16));
+                for (auto& t : targets_) {
+                    if (t->depth || t->address != want) continue;
+                    end_rendering();
+                    char name[80];
+                    std::snprintf(name, sizeof(name), "/f%llu_before_%05u_%08X_%03X.png", (unsigned long long)frame_number_, n, t->address, t->format);
+                    save_image(t->image, std::string(dir) + name);
+                }
+            }
+        }
+        if (std::getenv("NFS_LIST_TARGETS_AT") && std::strtoul(std::getenv("NFS_LIST_TARGETS_AT"), nullptr, 10) == n) {
+            for (auto& t : targets_)
+                std::fprintf(stderr, "target %08X fmt %03X %ux%u depth %d written %llu overwritten %llu scale %gx%g img %ux%u vkfmt %d\n",
+                             t->address, t->format, t->pitch, t->height, int(t->depth), (unsigned long long)t->written,
+                             (unsigned long long)t->overwritten, double(t->scale_x), double(t->scale_y), t->image.width,
+                             t->image.height, int(t->image.format));
+        }
+        std::fprintf(stderr, "trace: drawno %u", n);
+        std::fputc(10, stderr);
+        ++n;
+    }
     const auto r = [&](uint32_t address) { return regs[address]; };
     draw_video_chunks_ = 0;
     // Interpolation: every draw of a frame and of its replays, in order.
@@ -819,7 +882,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     const uint32_t instances = std::max<uint32_t>(d.num_instances, 1);
 
     // Primitive type: Vulkan topology, or a conversion through indices.
-    enum class Convert { kNone, kQuads, kQuadStrip, kLoop } convert = Convert::kNone;
+    enum class Convert { kNone, kQuads, kQuadStrip, kLoop, kFan } convert = Convert::kNone;
+#ifdef __APPLE__
+    const bool convert_fan = !ctx_.triangle_fans || std::getenv("NFS_MVK_NATIVE_FAN") == nullptr;
+#else
+    const bool convert_fan = !ctx_.triangle_fans;
+#endif
     VkPrimitiveTopology topology;
     uint32_t topology_class = 2;
     switch (r(reg::VGT_PRIMITIVE_TYPE)) {
@@ -828,7 +896,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     case 0x03: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; topology_class = 1; break;
     case 0x12: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; topology_class = 1; convert = Convert::kLoop; break;
     case 0x04: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
-    case 0x05: case 0x15: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; break;
+    case 0x05: case 0x15:
+        if (convert_fan) { topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; convert = Convert::kFan; }
+        else { topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; }
+        break;
     case 0x06: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
     case 0x13: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; convert = Convert::kQuads; break;
     case 0x14: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; convert = Convert::kQuadStrip; break;
@@ -856,7 +927,9 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     for (uint32_t t = 0; t < 8; ++t) {
         const uint32_t info = r(reg::CB_COLOR0_INFO + t * 4), base = r(reg::CB_COLOR0_BASE + t * 4);
         if (((target_mask >> (4 * t)) & 0xF) == 0 || ((info >> 2) & 0x3F) == 0 || base == 0) continue;
-        colors[t] = color_target(base, r(reg::CB_COLOR0_SIZE + t * 4), info);
+        const uint32_t size = r(reg::CB_COLOR0_SIZE + t * 4);
+        const uint32_t slice = r(reg::CB_COLOR0_VIEW + t * 4) & 0x7FF; // cube face / array layer
+        colors[t] = color_target(slice_base(base, size, info, slice), size, info);
         if (colors[t]) color_count = t + 1;
     }
     const uint32_t depth_control = r(reg::DB_DEPTH_CONTROL);
@@ -869,6 +942,65 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if (color_count == 0 && depth == nullptr && !stream_out) {
         // Nothing to write (every target masked off): no effect, nothing lost.
         return;
+    }
+    // NFS_SKIP_DRC_RENDER=1: skip draws targeting only the unused GamePad (DRC) color buffer
+    // (auto-learned from copy_to_scan_buffer(..., kScanDrc)). Runs before bind_textures/begin_pass
+    // so an open TV UI render pass is not split across DRC draws.
+    static const bool skip_drc = [] {
+        const char* e = std::getenv("NFS_SKIP_DRC_RENDER");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (skip_drc && drc_color_target_ != nullptr && !drc_target_sampled_ && !stream_out && color_count > 0) {
+        bool drc_only = true;
+        for (uint32_t i = 0; i < color_count; ++i) {
+            if (colors[i] != nullptr && colors[i] != drc_color_target_) {
+                drc_only = false;
+                break;
+            }
+        }
+        if (drc_only &&
+            (depth == nullptr || (depth->pitch == drc_color_target_->pitch && depth->height == drc_color_target_->height))) {
+            return;
+        }
+    }
+    // NFS_CUBE_THROTTLE=N (N >= 2): render the reflection cubemap pipeline (all discovered kDimCube
+    // color face/mip targets and any depth/shadow target used exclusively by them) every N-th frame.
+    static const uint32_t cube_throttle = [] {
+        const char* e = std::getenv("NFS_CUBE_THROTTLE");
+        const int v = e ? std::atoi(e) : 0;
+        return v >= 2 ? static_cast<uint32_t>(v) : 0u;
+    }();
+    bool is_cube_color_draw = false;
+    if (cube_throttle >= 2 && !cube_targets_.empty() && !stream_out) {
+        const bool skip_frame = frame_number_ > cube_discovery_frame_ + 1 && (frame_number_ % cube_throttle) != 0;
+        if (color_count > 0) {
+            is_cube_color_draw = true;
+            bool all_ready = true;
+            for (uint32_t i = 0; i < color_count; ++i) {
+                if (colors[i] == nullptr) continue;
+                if (!cube_targets_.count(colors[i])) {
+                    is_cube_color_draw = false;
+                    break;
+                }
+                if (!colors[i]->ever_drawn || colors[i]->written <= colors[i]->overwritten) all_ready = false;
+            }
+            if (is_cube_color_draw) {
+                if (depth != nullptr) const_cast<Target*>(depth)->cube_use_frame = frame_number_;
+                if (skip_frame && all_ready) {
+                    for (uint32_t i = 0; i < color_count; ++i) {
+                        if (colors[i]) const_cast<Target*>(colors[i])->gpu_frame = frame_number_;
+                    }
+                    if (depth != nullptr) const_cast<Target*>(depth)->gpu_frame = frame_number_;
+                    return;
+                }
+            } else if (depth != nullptr) {
+                const_cast<Target*>(depth)->non_cube_use_frame = frame_number_;
+            }
+        } else if (depth != nullptr && skip_frame && depth->cube_use_frame > depth->non_cube_use_frame &&
+                   depth->ever_drawn && depth->written > depth->overwritten) {
+            const_cast<Target*>(depth)->gpu_frame = frame_number_;
+            return;
+        }
     }
     // A replay drops stream-out writes (below), so a stream-out draw that
     // rasterises nothing (the fighters' skinning) is left with no effect; its
@@ -945,6 +1077,27 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         ++skipped_draws_;
         return;
     }
+    // NFS probe: NFS_PS_COST=<frame> measures each pixel shader's GPU cost by skipping it (see ps_cost_frame).
+    if (ps_cost_active()) {
+        uint64_t ph = 0;
+        program(r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, ph);
+        if (ps_cost_skip(ph)) {
+            ++skipped_draws_;
+            return;
+        }
+    }
+    // NFS probe: NFS_SKIP_PS="hash8,hash8" skips draws whose pixel shader hash starts with one of them.
+    if (static const char* skip_ps = std::getenv("NFS_SKIP_PS"); skip_ps != nullptr) {
+        uint64_t ph = 0;
+        program(r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, ph);
+        char key[24];
+        std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(ph));
+        key[8] = 0;
+        if (std::strstr(skip_ps, key) != nullptr) {
+            ++skipped_draws_;
+            return;
+        }
+    }
 
     // Textures, before the rendering pass: they may upload or copy.
     struct Bound {
@@ -954,6 +1107,48 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     };
     bool samples_target = false; // a texture that a render target's content came from
     Bound vs_textures[abi::kTextureSlots]{}, ps_textures[abi::kTextureSlots]{};
+    // NFS probe: NFS_NULL_PS=hash8 + NFS_NULL_TEX="4,15" binds the null (zero) texture to those 2D pixel
+    // shader slots of that shader's draws, to find which input misbehaves.
+    uint32_t nulled_ps_slots = 0;
+    // NFS MW U fix (like a Cemu graphic-pack workaround): its main deferred lighting pass (ps b931629f) adds
+    // tex3.rgb^2 from an RGBA8 G-buffer target whose memory the sky pass has already overwritten as RGBA16F;
+    // this renderer cannot reproduce that aliasing, and the term turns into screen-wide noise. Unbind it
+    // (the GPU reads zeros: no emissive add). Off by default since the DMA-fill fix (the noise came from
+    // uncleared targets); NFS_DROP_EMISSIVE=1 brings the old workaround back.
+    if (ps != nullptr && (ps->info.texture_mask & 0xE83Fu) == 0xE83Fu && std::getenv("NFS_DROP_EMISSIVE") != nullptr) {
+        uint64_t ph = 0;
+        program(r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, ph);
+        if ((ph >> 32) == 0xb931629fu) nulled_ps_slots |= 1u << 3;
+    }
+    uint32_t saved_ps_slots = 0; // NFS probe: NFS_SAVE_PS=hash8 + NFS_SAVE_TEX="3": save those bound textures (traced frame)
+    if (static const char* save_ps = std::getenv("NFS_SAVE_PS"); save_ps != nullptr && tracing()) {
+        uint64_t ph = 0;
+        program(r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, ph);
+        char key[24];
+        std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(ph));
+        if (std::strncmp(save_ps, key, 8) == 0) {
+            for (const char* p = std::getenv("NFS_SAVE_TEX"); p && *p;) {
+                saved_ps_slots |= 1u << std::strtoul(p, nullptr, 10);
+                const char* c = std::strchr(p, ',');
+                p = c ? c + 1 : nullptr;
+            }
+        }
+    }
+    if (static const char* null_ps = std::getenv("NFS_NULL_PS"); null_ps != nullptr) {
+        uint64_t ph = 0;
+        program(r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, ph);
+        char key[24];
+        std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(ph));
+        key[8] = 0;
+        if (std::strstr(null_ps, key) != nullptr) {
+            static const char* slots = std::getenv("NFS_NULL_TEX");
+            for (const char* p = slots; p && *p;) {
+                nulled_ps_slots |= 1u << std::strtoul(p, nullptr, 10);
+                const char* c = std::strchr(p, ',');
+                p = c ? c + 1 : nullptr;
+            }
+        }
+    }
     const auto bind_textures = [&](const ShaderModule* s, uint32_t resource_base, uint32_t sampler_base,
                                    uint32_t border_base, Bound* out) {
         for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
@@ -973,13 +1168,39 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 out[slot] = {null_texture().view, sampler(sampler_words, border, (s->info.shadow_mask >> slot) & 1), false};
                 continue;
             }
+            if (resource_base == resource::kPsTexture && (nulled_ps_slots >> slot) & 1) {
+                out[slot] = {null_texture().view, sampler(sampler_words, border, (s->info.shadow_mask >> slot) & 1), false};
+                continue;
+            }
             const Texture* t = texture(words);
             if (t == nullptr) {
                 report_once("draw skipped: texture could not be created, format", words[1] >> 26);
                 return false;
             }
-            out[slot] = {t->view, sampler(sampler_words, border, (s->info.shadow_mask >> slot) & 1), t->scale > 1};
+            if (resource_base == resource::kPsTexture && (saved_ps_slots >> slot) & 1) {
+                if (const char* dir = std::getenv("TTT2_CAPTURE")) {
+                    end_rendering();
+                    char name[96];
+                    std::snprintf(name, sizeof(name), "/f%llu_boundtex_slot%u_%08X_src%08X_%ux%u.png", (unsigned long long)frame_number_, slot, words[2] << 8,
+                                  t->source ? t->source->address : 0u, t->image.width, t->image.height);
+                    save_image(t->image, std::string(dir) + name);
+                    for (uint32_t layer = 1; layer < t->image.layers && layer < 6; ++layer) { // NFS probe: cube faces
+                        std::string face = std::string(dir) + name;
+                        face.insert(face.size() - 4, "_face" + std::to_string(layer));
+                        save_image(t->image, face, layer);
+                    }
+                    std::fprintf(stderr, "trace:   saved slot %u loaded %llu source written %llu", slot,
+                                 (unsigned long long)t->loaded, t->source ? (unsigned long long)t->source->written : 0ull);
+                    std::fputc(10, stderr);
+                }
+            }
+            out[slot] = {t->view, sampler(sampler_words, border, (s->info.shadow_mask >> slot) & 1),
+                         t->scale_x != 1.0f || t->scale_y != 1.0f};
             samples_target = samples_target || t->source != nullptr;
+            if (cube_throttle >= 2 && t->source != nullptr && t->source->depth) {
+                if (is_cube_color_draw) const_cast<Target*>(t->source)->cube_use_frame = frame_number_;
+                else const_cast<Target*>(t->source)->non_cube_use_frame = frame_number_;
+            }
         }
         return true;
     };
@@ -987,6 +1208,43 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         !bind_textures(ps, resource::kPsTexture, sampler::kPs, reg::TD_PS_SAMPLER_BORDER0_RED, ps_textures)) {
         ++skipped_draws_;
         return;
+    }
+
+    // NFS_PASS_MERGE=1: keep an open render pass alive when a draw only masks off
+    // a subset of the active color attachments (CB_TARGET_MASK == 0 for those slots)
+    // or disables depth/stencil entirely ((DB_DEPTH_CONTROL & 7) == 0). The pipeline's
+    // colorWriteMask is already 0 for masked slots and depth/stencil test+write are
+    // already dynamic VK_FALSE, so keeping the pass open avoids a TBDR tile store+load.
+    static const bool pass_merge = [] {
+        const char* e = std::getenv("NFS_PASS_MERGE");
+        if (e != nullptr) return e[0] == '1';
+        const char* e2 = std::getenv("NFS_PASS_MERGE2");
+        return e2 != nullptr && e2[0] == '1';
+    }();
+    if (pass_merge && rendering_) {
+        bool compatible = true;
+        for (uint32_t t = 0; t < 8; ++t) {
+            if (colors[t] != nullptr) {
+                if (colors[t] != pass_colors_[t]) { compatible = false; break; }
+            } else if (pass_colors_[t] != nullptr) {
+                if (((target_mask >> (4 * t)) & 0xF) != 0 || pass_colors_[t]->pending_clear) {
+                    compatible = false;
+                    break;
+                }
+            }
+        }
+        if (compatible) {
+            if (depth != nullptr && depth != pass_depth_) compatible = false;
+            if (depth == nullptr && pass_depth_ != nullptr && ((depth_control & 7) != 0 || pass_depth_->pending_clear)) {
+                compatible = false;
+            }
+        }
+        if (compatible) {
+            colors = pass_colors_;
+            color_count = 0;
+            for (uint32_t t = 0; t < 8; ++t) if (colors[t] != nullptr) color_count = t + 1;
+            depth = pass_depth_;
+        }
     }
 
     VkFormat formats[8]{};
@@ -1034,6 +1292,14 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
 
     // Per-draw constants.
     abi::DrawConstants dc{};
+    if (static const char* watch_ps = std::getenv("NFS_COUNT_PS"); watch_ps != nullptr && !replaying_) {
+        uint64_t ph = 0;
+        program(r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, ph);
+        char key[24];
+        std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(ph));
+        if (std::strncmp(watch_ps, key, 8) == 0)
+            std::fprintf(stderr, "psdraw f%llu %s%c", static_cast<unsigned long long>(frame_number_), key, 10);
+    }
     const bool record = logging_ && !replaying_;
     ConstantSources sources;
     uint32_t vb_address[16] = {}; // (guest addresses: video-memory copies replace some)
@@ -1092,24 +1358,53 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     dc.step_rate[0] = r(reg::VGT_INSTANCE_STEP_RATE_0);
     dc.step_rate[1] = r(reg::VGT_INSTANCE_STEP_RATE_0 + 4);
     // The pass's scale: its attachments are all upscaled or none is.
-    float pass_scale = 0;
+    float pass_scale_x = 0, pass_scale_y = 0;
     bool mixed_scales = false;
     const auto take_scale = [&](const Target* t) {
         if (t == nullptr) return;
-        if (pass_scale != 0 && pass_scale != t->scale) mixed_scales = true;
-        pass_scale = std::max(pass_scale, t->scale);
+        if ((pass_scale_x != 0 && pass_scale_x != t->scale_x) || (pass_scale_y != 0 && pass_scale_y != t->scale_y)) {
+            mixed_scales = true;
+        }
+        pass_scale_x = std::max(pass_scale_x, t->scale_x);
+        pass_scale_y = std::max(pass_scale_y, t->scale_y);
     };
     for (uint32_t i = 0; i < color_count; ++i) take_scale(colors[i]);
     take_scale(depth);
-    if (pass_scale == 0) pass_scale = 1;
+    if (pass_scale_x == 0) pass_scale_x = 1;
+    if (pass_scale_y == 0) pass_scale_y = 1;
+    // NFS: at a fractional scale (NFS_ASPECT=16:10 at Quality: 704 x 1.6667 = 1173.3 rows) the image is rounded up
+    // (1174) but the scaled viewport stopped at 1173.3, so its last row was never drawn and kept old memory; bloom and
+    // blur passes sampling the bottom edge spread it as a pink line across the picture near the bottom (tester,
+    // 2026-12-07). The pass scale is the image's own rows (columns) over the title's, so every row is drawn.
+    // Exact (unchanged) at the whole scales. NFS_EXACT_PASS_SCALE=0 = old.
+    static const bool exact_pass_scale = [] {
+        const char* e = std::getenv("NFS_EXACT_PASS_SCALE");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (exact_pass_scale && !mixed_scales) {
+        const Target* t = nullptr;
+        for (uint32_t i = 0; i < color_count; ++i) {
+            if (colors[i] != nullptr) { t = colors[i]; break; }
+        }
+        if (t == nullptr) t = depth;
+        if (t != nullptr && t->height > 0 && t->pitch > 0 && t->image.height > 0 && t->image.width > 0 &&
+            (t->scale_x != 1.0f || t->scale_y != 1.0f)) {
+            pass_scale_x = static_cast<float>(t->image.width) / static_cast<float>(t->pitch);
+            pass_scale_y = static_cast<float>(t->image.height) / static_cast<float>(t->height);
+        }
+    }
     if (mixed_scales) {
         report_once("draw into upscaled and title-sized targets at once, twice the scale",
-                    static_cast<uint32_t>(2 * pass_scale));
+                    static_cast<uint32_t>(2 * std::max(pass_scale_x, pass_scale_y)));
     }
     dc.alpha_ref = std::bit_cast<float>(r(reg::SX_ALPHA_REF));
-    dc.point_size = static_cast<float>((r(reg::PA_SU_POINT_SIZE) >> 16) & 0xFFFF) / 8.0f * pass_scale;
-    dc.pixel_scale = pass_scale;
-    dc.texture_scale = scale_;
+    dc.point_size = static_cast<float>((r(reg::PA_SU_POINT_SIZE) >> 16) & 0xFFFF) / 8.0f * pass_scale_y;
+    dc.pixel_scale = pass_scale_x;
+    dc.texture_scale = scale_x_;
+    dc.pixel_scale_x = pass_scale_x;
+    dc.pixel_scale_y = pass_scale_y;
+    dc.texture_scale_x = scale_x_;
+    dc.texture_scale_y = scale_y_;
     for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
         if (vs_textures[slot].scaled) dc.vs_scaled_textures |= 1u << slot;
         if (ps_textures[slot].scaled) dc.ps_scaled_textures |= 1u << slot;
@@ -1190,7 +1485,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 v = wide ? word : (i & 1 ? word >> 16 : word & 0xFFFF);
             } else if (wide) {
                 std::memcpy(&v, source + i * 4, 4);
-                if (swap == 2) v = __builtin_bswap32(v);
+                if (swap == 2) v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
                 else if (swap == 1) v = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
             } else {
                 uint16_t h;
@@ -1204,6 +1499,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         if (convert == Convert::kQuads) index_count = d.count / 4 * 6;
         else if (convert == Convert::kQuadStrip) index_count = d.count >= 4 ? (d.count - 2) / 2 * 6 : 0;
         else if (convert == Convert::kLoop) index_count = d.count + 1;
+        else if (convert == Convert::kFan) index_count = d.count >= 3 ? (d.count - 2) * 3 : 0;
         if (index_count == 0) return;
         uint32_t* out = reinterpret_cast<uint32_t*>(upload(VkDeviceSize{index_count} * 4, 4, index_offset));
         switch (convert) {
@@ -1272,6 +1568,24 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             for (uint32_t i = 0; i < d.count; ++i) out[i] = note_index(index(i));
             out[d.count] = index(0);
             break;
+        case Convert::kFan: {
+            uint32_t out_n = 0, run = 0, v0 = 0, prev = 0;
+            for (uint32_t i = 0; i < d.count; ++i) {
+                const uint32_t v = index(i);
+                if (restart && v == 0xFFFFFFFFu) { run = 0; continue; }
+                if (run == 0) { v0 = v; run = 1; }
+                else if (run == 1) { prev = v; run = 2; }
+                else {
+                    out[out_n++] = note_index(v0);
+                    out[out_n++] = note_index(prev);
+                    out[out_n++] = note_index(v);
+                    prev = v;
+                }
+            }
+            index_count = out_n;
+            if (index_count == 0) return;
+            break;
+        }
         }
     } else {
         first_index = 0;
@@ -1293,13 +1607,38 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     VkDeviceSize dc_offset = 0, check_offset = 0;
     std::memcpy(upload(sizeof(dc), ubo_align, dc_offset), &dc, sizeof(dc));
     if (check_draw) std::memcpy(upload(sizeof(reference), ubo_align, check_offset), &reference, sizeof(reference));
+    static const bool uniform_compact = [] {
+        const char* e = std::getenv("NFS_UNIFORM_COMPACT");
+        return e == nullptr || e[0] != '0';
+    }();
     VkDeviceSize reg_offset[2] = {};
-    if (vs->info.uses_registers) {
-        std::memcpy(upload(4096, ubo_align, reg_offset[0]), &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2], 4096);
-    }
-    if (ps->info.uses_registers) {
-        std::memcpy(upload(4096, ubo_align, reg_offset[1]), &regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2], 4096);
-    }
+    VkDeviceSize reg_range[2] = {};
+    const auto upload_registers = [&](int stage, const ShaderModule* s, const uint32_t* src) {
+        if (!s->info.uses_registers) return;
+        if (!uniform_compact) {
+            reg_range[stage] = 4096;
+            std::memcpy(upload(4096, ubo_align, reg_offset[stage]), src, 4096);
+            return;
+        }
+        const uint32_t count = s->info.register_count > 0 ? s->info.register_count : 256u;
+        const uint32_t bytes = count * 16;
+        reg_range[stage] = bytes;
+        // Reuse the previous draw's ring slice when the shader's read range is unchanged
+        // within the current chunk and submission.
+        if (last_reg_valid_[stage] && last_reg_chunk_[stage] == ring_.chunk() && bytes <= last_reg_bytes_[stage] &&
+            std::memcmp(src, last_reg_words_[stage], bytes) == 0) {
+            reg_offset[stage] = last_reg_offset_[stage];
+            return;
+        }
+        std::memcpy(upload(bytes, ubo_align, reg_offset[stage]), src, bytes);
+        std::memcpy(last_reg_words_[stage], src, bytes);
+        last_reg_bytes_[stage] = bytes;
+        last_reg_offset_[stage] = reg_offset[stage];
+        last_reg_chunk_[stage] = ring_.chunk();
+        last_reg_valid_[stage] = true;
+    };
+    upload_registers(0, vs, &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2]);
+    upload_registers(1, ps, &regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2]);
 
     // Stream-out data a run of stream-out draws wrote, read by the draws
     // after it (skinned vertices, text): a barrier first, outside the pass.
@@ -1326,7 +1665,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         if (pending) ++shadow_stats_.flushes;
     }
     if ((stream_out_pending_ && !writes_stream_out) || pending) {
-        if (rendering_) end_rendering();
+        if (rendering_) end_rendering("stream_out");
         else barrier();
         if (pending == 2) barrier(); // (the copies just recorded)
     }
@@ -1335,25 +1674,55 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     const auto begin_pass = [&] {
         if (!rendering_ || pass_depth_ != depth ||
             !std::equal(colors.begin(), colors.end(), pass_colors_.begin())) {
-            end_rendering();
+            end_rendering("target_change");
             uint32_t width = UINT32_MAX, height = UINT32_MAX;
+            uint32_t load_mask = 0;
             VkRenderingAttachmentInfo ca[8]{};
             for (uint32_t i = 0; i < color_count; ++i) {
                 ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 if (colors[i] == nullptr) continue;
                 ca[i].imageView = colors[i]->image.view;
                 ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-                ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                if (colors[i]->pending_clear) {
+                    ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    ca[i].clearValue = colors[i]->clear_value;
+                    const_cast<Target*>(colors[i])->pending_clear = false;
+                    const_cast<Target*>(colors[i])->pending_clear_aspect = 0;
+                } else {
+                    ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    load_mask |= 1u << i;
+                }
                 ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 width = std::min(width, colors[i]->image.width);
                 height = std::min(height, colors[i]->image.height);
             }
             VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            VkRenderingAttachmentInfo sa{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             if (depth) {
+                const VkImageAspectFlags pending_aspect =
+                    depth->pending_clear ? (depth->pending_clear_aspect ? depth->pending_clear_aspect : depth->image.aspect) : 0;
                 da.imageView = depth->image.view;
                 da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-                da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                if (pending_aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    da.clearValue = depth->clear_value;
+                } else {
+                    da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    load_mask |= 1u << 8;
+                }
                 da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                sa.imageView = depth->image.view;
+                sa.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                if (pending_aspect & VK_IMAGE_ASPECT_STENCIL_BIT) {
+                    sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    sa.clearValue = depth->clear_value;
+                } else {
+                    sa.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    load_mask |= 1u << 9;
+                }
+                sa.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                const_cast<Target*>(depth)->pending_clear = false;
+                const_cast<Target*>(depth)->pending_clear_aspect = 0;
                 width = std::min(width, depth->image.width);
                 height = std::min(height, depth->image.height);
             }
@@ -1364,13 +1733,16 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             info.colorAttachmentCount = color_count;
             info.pColorAttachments = ca;
             info.pDepthAttachment = depth ? &da : nullptr;
-            info.pStencilAttachment = depth && has_stencil(depth->image.format) ? &da : nullptr;
+            info.pStencilAttachment = depth && has_stencil(depth->image.format) ? &sa : nullptr;
             vkCmdBeginRendering(cmd(), &info);
+            ++passes_;
             rendering_ = true;
             pass_colors_ = colors;
             pass_depth_ = depth;
             pass_width_ = width;
             pass_height_ = height;
+            pass_draws_ = 0;
+            pass_load_mask_ = load_mask;
         }
     };
     begin_pass();
@@ -1396,8 +1768,8 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         w.pBufferInfo = &b;
     };
     write_buffer(abi::kDrawConstantsBinding, dc_offset, sizeof(dc));
-    if (vs->info.uses_registers) write_buffer(abi::kVsRegistersBinding, reg_offset[0], 4096);
-    if (ps->info.uses_registers) write_buffer(abi::kPsRegistersBinding, reg_offset[1], 4096);
+    if (vs->info.uses_registers) write_buffer(abi::kVsRegistersBinding, reg_offset[0], reg_range[0]);
+    if (ps->info.uses_registers) write_buffer(abi::kPsRegistersBinding, reg_offset[1], reg_range[1]);
     uint32_t image_count = 0;
     const auto write_textures = [&](const ShaderModule* s, const Bound* bound, uint32_t binding_base) {
         for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
@@ -1424,11 +1796,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     const float zscale = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0 + 16));
     const float zoffset = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0 + 20));
     VkViewport viewport{};
-    const float vscale = pass_scale;
-    viewport.x = (xoffset - xscale) * vscale;
-    viewport.width = 2.0f * xscale * vscale;
-    viewport.y = (yoffset - yscale) * vscale;
-    viewport.height = 2.0f * yscale * vscale;
+    viewport.x = (xoffset - xscale) * pass_scale_x;
+    viewport.width = 2.0f * xscale * pass_scale_x;
+    viewport.y = (yoffset - yscale) * pass_scale_y;
+    viewport.height = 2.0f * yscale * pass_scale_y;
     if (viewport.width <= 0.0f) {
         viewport.x += viewport.width;
         viewport.width = std::max(-viewport.width, 1.0f);
@@ -1451,14 +1822,15 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     // An edge takes the image pixels whose centres are inside it: e * scale
     // at the whole scales; at 1.5 the pixels a title pixel covers more than
     // half of (as the rasteriser's coverage of the scaled viewport).
-    const auto edge = [&](int32_t e) { return static_cast<int32_t>(std::ceil(e * pass_scale - 0.5f)); };
-    x0 = edge(x0);
-    y0 = edge(y0);
-    x1 = edge(x1);
-    y1 = edge(y1);
+    const auto edge = [&](int32_t e, float s) { return static_cast<int32_t>(std::ceil(e * s - 0.5f)); };
+    x0 = edge(x0, pass_scale_x);
+    y0 = edge(y0, pass_scale_y);
+    x1 = edge(x1, pass_scale_x);
+    y1 = edge(y1, pass_scale_y);
     x1 = std::min<int32_t>(x1, static_cast<int32_t>(pass_width_));
     y1 = std::min<int32_t>(y1, static_cast<int32_t>(pass_height_));
     VkRect2D scissor{{x0, y0}, {static_cast<uint32_t>(std::max(x1 - x0, 0)), static_cast<uint32_t>(std::max(y1 - y0, 0))}};
+    if (ps_cost_tiny()) scissor = {{0, 0}, {1, 1}}; // NFS probe: NFS_PS_COST TINY window
     vkCmdSetScissor(c, 0, 1, &scissor);
 
     const uint32_t mode = r(reg::PA_SU_SC_MODE_CNTL);
@@ -1489,7 +1861,6 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     vkCmdSetDepthTestEnable(c, has_depth && ((depth_control >> 1) & 1));
     vkCmdSetDepthWriteEnable(c, has_depth && ((depth_control >> 2) & 1));
     vkCmdSetDepthCompareOp(c, static_cast<VkCompareOp>((depth_control >> 4) & 7));
-    vkCmdSetDepthBoundsTestEnable(c, VK_FALSE);
     const bool stencil = has_stencil_aspect && (depth_control & 1);
     vkCmdSetStencilTestEnable(c, stencil);
     const bool backface = (depth_control >> 7) & 1;
@@ -1516,6 +1887,57 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         program(r(reg::SQ_PGM_START_VS) << 8, r(reg::SQ_PGM_START_VS + 4) << 3, vh);
         program(r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, ph);
         program(r(reg::SQ_PGM_START_FS) << 8, r(reg::SQ_PGM_START_FS + 4) << 3, fh);
+        // NFS probe: NFS_VSCB_VS=hash8 dumps the first 32 floats of that VS's uniform blocks 0..3 (traced frame).
+        if (const char* want = std::getenv("NFS_VSCB_VS"); want != nullptr) {
+            char k[24];
+            std::snprintf(k, sizeof(k), "%016llx", static_cast<unsigned long long>(vh));
+            if (std::strncmp(want, k, 8) == 0) {
+                for (uint32_t c = 0; c < 8; ++c) {
+                    const uint32_t base = reg::SQ_ALU_CONSTANT0_256 + c * 16;
+                    std::fprintf(stderr, "trace:   vsconst c%u = %g %g %g %g%c", c, std::bit_cast<float>(r(base)),
+                                 std::bit_cast<float>(r(base + 4)), std::bit_cast<float>(r(base + 8)),
+                                 std::bit_cast<float>(r(base + 12)), 10);
+                }
+                for (uint32_t i = 0; i < 2; ++i) { // vertex buffers 0..1 (fetch resources 160+)
+                    const uint32_t w0 = r(kResourceBase + (resource::kVsAttrib + i) * resource::kWords * 4);
+                    if (w0 == 0) continue;
+                    const uint8_t* g = cafe::guest_pointer(w0);
+                    std::fprintf(stderr, "trace:   vb%u @%08X:", i, w0);
+                    for (uint32_t j = 0; j < 24; ++j) {
+                        uint32_t v; std::memcpy(&v, g + j * 4, 4);
+                        v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+                        std::fprintf(stderr, " %g", std::bit_cast<float>(v));
+                    }
+                    std::fputc(10, stderr);
+                }
+                for (uint32_t b = 0; b < 4; ++b) {
+                    const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_VS_0 + b * 4) << 8;
+                    if (a == 0) continue;
+                    const uint8_t* g = cafe::guest_pointer(a);
+                    std::fprintf(stderr, "trace:   vscb%u @%08X:", b, a);
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        uint32_t v; std::memcpy(&v, g + i * 4, 4);
+                        v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+                        std::fprintf(stderr, " %g", std::bit_cast<float>(v));
+                    }
+                    std::fputc(10, stderr);
+                }
+            }
+        }
+        if (const char* want = std::getenv("NFS_PSCONST_PS"); want != nullptr) {
+            char k[24];
+            std::snprintf(k, sizeof(k), "%016llx", static_cast<unsigned long long>(ph));
+            if (std::strncmp(want, k, 8) == 0) {
+                for (uint32_t c = 0; c < 24; ++c) {
+                    const uint32_t base = reg::SQ_ALU_CONSTANT0_0 + c * 16;
+                    std::fprintf(stderr, "trace:   psconst c%u = %g %g %g %g (0x%08X 0x%08X 0x%08X 0x%08X)", c,
+                                 std::bit_cast<float>(r(base)), std::bit_cast<float>(r(base + 4)),
+                                 std::bit_cast<float>(r(base + 8)), std::bit_cast<float>(r(base + 12)), r(base),
+                                 r(base + 4), r(base + 8), r(base + 12));
+                    std::fputc(10, stderr);
+                }
+            }
+        }
         std::fprintf(stderr, "trace: draw prim 0x%X count %u%s inst %u vs %016llx ps %016llx fs %016llx\n",
                      r(reg::VGT_PRIMITIVE_TYPE), d.count, indexed ? " indexed" : "", instances,
                      static_cast<unsigned long long>(vh), static_cast<unsigned long long>(ph),
@@ -1531,8 +1953,9 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                          (r(reg::CB_COLOR_CONTROL) >> (8 + i)) & 1 ? "on" : "off", r(reg::CB_BLEND0_CONTROL + i * 4));
         }
         if (depth) {
-            std::fprintf(stderr, "trace:   depth 0x%08X fmt 0x%03X %ux%u control 0x%08X\n", depth->address,
-                         depth->format, depth->pitch, depth->height, depth_control);
+            std::fprintf(stderr, "trace:   depth 0x%08X fmt 0x%03X %ux%u control 0x%08X refmask 0x%08X bf 0x%08X\n",
+                         depth->address, depth->format, depth->pitch, depth->height, depth_control,
+                         r(reg::DB_STENCILREFMASK), r(reg::DB_STENCILREFMASK_BF));
         }
         const auto trace_textures = [&](const ShaderModule* s, uint32_t base, const char* stage) {
             for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
@@ -1575,6 +1998,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         ctx_.cmd_push_descriptor_set(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->layout, 0, write_count, writes);
     }
     record_draw();
+    ++pass_draws_;
     if (writes_stream_out) {
         stream_out_pending_ = true;
         note_stream_writes(so_writes);
@@ -1582,20 +2006,24 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     video_chunks_touched_ |= draw_video_chunks_; // (an upload may have submitted since the copies)
     if (profiling_) {
         profile_mark("draw", colors[0] ? colors[0]->address : depth ? depth->address : 0,
-                     (colors[0] ? scaled(colors[0]->pitch, colors[0]->scale) : 0) << 16 |
-                         (colors[0] ? scaled(colors[0]->height, colors[0]->scale) : 0),
+                     (colors[0] ? scaled(colors[0]->pitch, colors[0]->scale_x) : 0) << 16 |
+                         (colors[0] ? scaled(colors[0]->height, colors[0]->scale_y) : 0),
                      d.count * std::max(instances, 1u));
     }
 
     const uint64_t now = stamp();
     for (uint32_t i = 0; i < color_count; ++i) {
-        if (colors[i]) {
-            const_cast<Target*>(colors[i])->written = now;
+        if (colors[i] && ((target_mask >> (4 * i)) & 0xF) != 0) {
+            Target* ct = const_cast<Target*>(colors[i]);
+            ct->written = now;
+            ct->ever_drawn = true;
             note_target_written(colors[i]);
         }
     }
     if (depth && ((depth_control >> 2) & 1 || stencil)) {
-        const_cast<Target*>(depth)->written = now;
+        Target* dt = const_cast<Target*>(depth);
+        dt->written = now;
+        dt->ever_drawn = true;
         note_target_written(depth);
     }
 }
@@ -1763,6 +2191,17 @@ void Renderer::trace_shader_frame() {
         }
     }
     longest_frame_ = std::max(longest_frame_, took);
+    if (took > 100.0) {
+        // Where a long frame's time went besides shaders: texture loads (detile + upload) and waits on the GPU.
+        std::fprintf(stderr, "frame %llu took %.1f ms: textures loaded %u (%.1f ms), GPU waits %llu (%.1f ms)%c",
+                     static_cast<unsigned long long>(frame_number_), took, frame_tex_loads_, frame_tex_ms_,
+                     static_cast<unsigned long long>(waits_ >= trace_waits_ ? waits_ - trace_waits_ : waits_),
+                     (wait_seconds_ >= trace_wait_s_ ? wait_seconds_ - trace_wait_s_ : wait_seconds_) * 1000.0, 10);
+    }
+    frame_tex_loads_ = 0;
+    frame_tex_ms_ = 0;
+    trace_waits_ = waits_;
+    trace_wait_s_ = wait_seconds_;
     if (c.any() || took > kLong[0]) {
         std::fprintf(stderr, "shaders: frame %llu took %.1f ms: translated %u (%.1f ms), loaded %u (%.1f ms), compiled %u (%.1f ms), "
                              "pipelines %u (%.1f ms), cached pipelines %u (%.1f ms), queued %u, waited for %u (%.1f ms), left out %u draws\n",
@@ -1789,6 +2228,139 @@ void Renderer::trace_shader_frame() {
                      static_cast<unsigned long long>(long_compile_frames_[0]), static_cast<unsigned long long>(long_compile_frames_[1]),
                      static_cast<unsigned long long>(long_compile_frames_[2]), static_cast<unsigned long long>(long_compile_frames_[3]),
                      longest_frame_);
+    }
+}
+
+
+// ------------------------------------------------------- NFS probe: pixel shader GPU cost
+// NFS_PS_COST=<seconds after the renderer started>: from then, count draws per pixel shader for 40 frames, then
+// step through windows of NFS_PS_COST_W frames (default 16): even windows are baselines, odd windows skip a set of
+// draws: ALL (every draw = the fixed non-draw floor), TINY (every draw scissored to 1x1: pixel work gone, vertex +
+// tiling kept), then the 24 busiest pixel shaders + NFS_PS_COST_LIST="hash8,hash8" - or, with
+// NFS_PS_COST_GROUPS=N, all shaders in N groups (by hash). A window's GPU busy ms per frame (first 4 frames dropped:
+// timestamps arrive a few submissions late) and its wall ms per frame are logged as "pscost:".
+namespace {
+struct PsCost {
+    struct Entry {
+        std::string name;
+        int kind = 0; // 0 = the shaders in set, 1 = all draws, 2 = 1x1 scissor on all draws
+        std::unordered_set<uint64_t> set;
+        uint64_t draws = 0; // per 40 frames
+    };
+    uint64_t start = UINT64_MAX, window = 16, groups = 0;
+    double at = -1, t0 = -1, wall_mark = 0;
+    std::unordered_map<uint64_t, uint64_t> draws; // shader -> draws during the count phase
+    std::vector<Entry> order;
+    const Entry* now = nullptr; // skipped now
+    double busy_mark = 0, base = 0, base_wall = 0;
+    uint64_t frame_mark = 0;
+};
+double ps_cost_clock() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+PsCost& ps_cost() {
+    static PsCost c = [] {
+        PsCost p;
+        if (const char* e = std::getenv("NFS_PS_COST")) p.at = std::strtod(e, nullptr);
+        if (const char* e = std::getenv("NFS_PS_COST_W")) p.window = std::max<uint64_t>(8, std::strtoull(e, nullptr, 10));
+        if (const char* e = std::getenv("NFS_PS_COST_GROUPS")) p.groups = std::strtoull(e, nullptr, 10);
+        return p;
+    }();
+    return c;
+}
+std::string ps_cost_key(uint64_t h) {
+    char k[24];
+    std::snprintf(k, sizeof k, "%016llx", static_cast<unsigned long long>(h));
+    k[8] = 0;
+    return k;
+}
+} // namespace
+
+bool Renderer::ps_cost_active() const { return ps_cost().start != UINT64_MAX && frame_number_ >= ps_cost().start; }
+
+bool Renderer::ps_cost_tiny() const {
+    const PsCost& c = ps_cost();
+    return c.now != nullptr && c.now->kind == 2;
+}
+
+bool Renderer::ps_cost_skip(uint64_t ps_hash) {
+    PsCost& c = ps_cost();
+    if (frame_number_ < c.start + 40) {
+        ++c.draws[ps_hash];
+        return false;
+    }
+    return c.now != nullptr && (c.now->kind == 1 || (c.now->kind == 0 && c.now->set.count(ps_hash)));
+}
+
+void Renderer::ps_cost_frame() {
+    PsCost& c = ps_cost();
+    if (c.at >= 0) {
+        const double t = ps_cost_clock();
+        if (c.t0 < 0) c.t0 = t;
+        if (t - c.t0 < c.at) return;
+        c.at = -1;
+        c.start = frame_number_ + 1;
+        std::fprintf(stderr, "pscost: counting from frame %llu\n", static_cast<unsigned long long>(c.start));
+    }
+    if (c.start == UINT64_MAX || frame_number_ < c.start + 39) return;
+    if (frame_number_ == c.start + 39) { // count phase over: choose the sets
+        std::vector<std::pair<uint64_t, uint64_t>> v(c.draws.begin(), c.draws.end());
+        uint64_t n = 0;
+        for (auto& x : v) n += x.second;
+        std::fprintf(stderr, "pscost: %zu pixel shaders, %.0f draws per frame\n", v.size(), n / 40.0);
+        c.order.push_back({"ALL", 1, {}, n});
+        c.order.push_back({"TINY", 2, {}, n});
+        if (c.groups > 0) {
+            std::sort(v.begin(), v.end());
+            for (uint64_t g = 0; g < c.groups; ++g) {
+                PsCost::Entry e{"group" + std::to_string(g), 0, {}, 0};
+                for (size_t i = g; i < v.size(); i += c.groups) {
+                    e.set.insert(v[i].first);
+                    e.draws += v[i].second;
+                    std::fprintf(stderr, "pscost: group%llu has %s\n", static_cast<unsigned long long>(g),
+                                 ps_cost_key(v[i].first).c_str());
+                }
+                c.order.push_back(std::move(e));
+            }
+        } else {
+            std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+            for (size_t i = 0; i < v.size() && i < 24; ++i) c.order.push_back({ps_cost_key(v[i].first), 0, {v[i].first}, v[i].second});
+            if (const char* list = std::getenv("NFS_PS_COST_LIST")) {
+                for (auto& x : v) {
+                    const std::string k = ps_cost_key(x.first);
+                    if (std::strstr(list, k.c_str()) == nullptr) continue;
+                    if (std::any_of(c.order.begin(), c.order.end(), [&](auto& e) { return e.name == k; })) continue;
+                    c.order.push_back({k, 0, {x.first}, x.second});
+                }
+            }
+        }
+        return;
+    }
+    const uint64_t f = frame_number_ - (c.start + 40); // frames into the measuring phase (this one just ended)
+    const uint64_t w = f / c.window, in = f % c.window;
+    if (in == 3) {
+        c.busy_mark = busy_total_;
+        c.wall_mark = ps_cost_clock();
+        c.frame_mark = frame_number_;
+    }
+    if (in + 1 < c.window) return;
+    const double frames = static_cast<double>(std::max<uint64_t>(1, frame_number_ - c.frame_mark));
+    const double ms = (busy_total_ - c.busy_mark) * 1000.0 / frames;
+    const double wall = (ps_cost_clock() - c.wall_mark) * 1000.0 / frames;
+    if (w % 2 == 0) {
+        c.base = ms;
+        c.base_wall = wall;
+        std::fprintf(stderr, "pscost: baseline %.1f ms (wall %.1f)\n", ms, wall);
+    } else {
+        const PsCost::Entry& e = c.order[(w - 1) / 2];
+        std::fprintf(stderr, "pscost: skip %-8s %4.0f draws/f: %.1f ms, saves %.1f (wall saves %.1f)\n", e.name.c_str(),
+                     e.draws / 40.0, ms, c.base - ms, c.base_wall - wall);
+    }
+    const uint64_t next = w + 1;
+    c.now = nullptr;
+    if (next > 2 * c.order.size()) {
+        std::fprintf(stderr, "pscost: done\n");
+        c.start = UINT64_MAX;
+    } else if (next % 2 == 1) {
+        c.now = &c.order[(next - 1) / 2];
     }
 }
 

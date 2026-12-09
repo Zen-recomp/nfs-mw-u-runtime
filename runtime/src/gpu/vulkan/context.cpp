@@ -1,5 +1,9 @@
 #include "gpu/vulkan/context.h"
 
+#ifdef __APPLE__
+#include <vulkan/vulkan_metal.h>
+#endif
+
 #include "cafe/layout.h"
 #include "cafe/runtime.h"
 
@@ -66,15 +70,19 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
             })) {
             extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
         }
+        // MoltenVK (macOS) is a "portability" driver: since loader 1.3.216 it is only listed when asked for.
+        portability_enumeration = has_extension(available, "VK_KHR_portability_enumeration");
+        if (portability_enumeration) extensions.push_back("VK_KHR_portability_enumeration");
     }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "Tekken Tag Tournament 2";
+    app.pApplicationName = "Need for Speed Most Wanted U";
     app.pEngineName = "ttt2";
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     ici.ppEnabledExtensionNames = extensions.data();
+    if (portability_enumeration) ici.flags |= 0x00000001; // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
     ici.enabledLayerCount = static_cast<uint32_t>(layers.size());
     ici.ppEnabledLayerNames = layers.data();
     VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
@@ -202,6 +210,7 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
     VkPhysicalDeviceVulkan12Features e12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     e12.bufferDeviceAddress = VK_TRUE;
     e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
+    mirror_clamp_to_edge = f12.samplerMirrorClampToEdge != VK_FALSE;
     e12.timelineSemaphore = f12.timelineSemaphore;
     e12.pNext = &e13;
     VkPhysicalDeviceCustomBorderColorFeaturesEXT eborder{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
@@ -242,6 +251,7 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
     ef.fragmentStoresAndAtomics = af.fragmentStoresAndAtomics;
     ef.shaderImageGatherExtended = af.shaderImageGatherExtended;
     ef.depthBounds = af.depthBounds;
+    depth_bounds = af.depthBounds != VK_FALSE;
     ef.shaderStorageImageWriteWithoutFormat = af.shaderStorageImageWriteWithoutFormat;
     storage_without_format = af.shaderStorageImageWriteWithoutFormat;
 
@@ -268,6 +278,54 @@ void Context::init(const std::vector<const char*>& instance_extensions) {
         eds.pNext = e2.pNext;
         e2.pNext = &eds;
     }
+
+    // A portability driver (MoltenVK) must have VK_KHR_portability_subset enabled and its
+    // supported features explicitly chained so swizzled views, comparison samplers, etc. are valid.
+    struct PortabilitySubsetFeaturesKHR {
+        VkStructureType sType;
+        void* pNext;
+        VkBool32 constantAlphaColorBlendFactors;
+        VkBool32 events;
+        VkBool32 imageViewFormatReinterpretation;
+        VkBool32 imageViewFormatSwizzle;
+        VkBool32 imageView2DOn3DImage;
+        VkBool32 multisampleArrayImage;
+        VkBool32 mutableComparisonSamplers;
+        VkBool32 pointPolygons;
+        VkBool32 samplerMipLodBias;
+        VkBool32 separateStencilMaskRef;
+        VkBool32 shaderSampleRateInterpolationFunctions;
+        VkBool32 tessellationIsolines;
+        VkBool32 tessellationPointMode;
+        VkBool32 triangleFans;
+        VkBool32 vertexAttributeAccessBeyondStride;
+    } portability{static_cast<VkStructureType>(1000163000)};
+    if (has_extension(available, "VK_KHR_portability_subset")) {
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &portability;
+        vkGetPhysicalDeviceFeatures2(physical, &query);
+        point_polygons = portability.pointPolygons != VK_FALSE;
+        triangle_fans = portability.triangleFans != VK_FALSE;
+        device_extensions.push_back("VK_KHR_portability_subset");
+        portability.pNext = e2.pNext;
+        e2.pNext = &portability;
+    }
+
+#ifdef __APPLE__
+    // VK_EXT_metal_objects lets us export MTLDevice, MTLCommandQueue, MTLTexture,
+    // and MTLSharedEvent handles from MoltenVK so MetalFX can upscale at present time.
+    VkExportMetalObjectCreateInfoEXT export_device{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT};
+    VkExportMetalObjectCreateInfoEXT export_queue{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT};
+    if (has_extension(available, VK_EXT_METAL_OBJECTS_EXTENSION_NAME)) {
+        metal_objects = true;
+        device_extensions.push_back(VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
+        export_device.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT;
+        export_queue.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_COMMAND_QUEUE_BIT_EXT;
+        export_queue.pNext = e2.pNext;
+        export_device.pNext = &export_queue;
+        e2.pNext = &export_device;
+    }
+#endif
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci[2]{};
