@@ -3,6 +3,7 @@
 
 #include "guest_format.h"
 #include "kernel.h"
+#include "gpu/gpu.h"
 #include "host/local_time.h"
 
 #include "cafe/export.h"
@@ -53,35 +54,52 @@ bool OSGetForegroundBucket(be<uint32_t>* base, be<uint32_t>* size) {
 
 GuestAddress OSBlockMove(GuestAddress dst, GuestAddress src, uint32_t size, bool) {
     std::memmove(dst.as<uint8_t>(), src.as<uint8_t>(), size);
+    ppc::resv::invalidate_range(dst.value, size);
     return dst;
 }
 
 GuestAddress OSBlockSet(GuestAddress dst, uint32_t value, uint32_t size) {
     std::memset(dst.as<uint8_t>(), static_cast<int>(value), size);
+    ppc::resv::invalidate_range(dst.value, size);
     return dst;
 }
 
 GuestAddress guest_memcpy(GuestAddress dst, GuestAddress src, uint32_t size) {
     std::memcpy(dst.as<uint8_t>(), src.as<uint8_t>(), size);
+    ppc::resv::invalidate_range(dst.value, size);
     return dst;
 }
 GuestAddress guest_memmove(GuestAddress dst, GuestAddress src, uint32_t size) {
     std::memmove(dst.as<uint8_t>(), src.as<uint8_t>(), size);
+    ppc::resv::invalidate_range(dst.value, size);
     return dst;
 }
 GuestAddress guest_memset(GuestAddress dst, int32_t value, uint32_t size) {
     std::memset(dst.as<uint8_t>(), value, size);
+    ppc::resv::invalidate_range(dst.value, size);
     return dst;
 }
 
-// The host's caches are coherent with everything the runtime does, so cache
-// maintenance has no effect; zeroing still has to happen.
-void DCFlushRange(uint32_t, uint32_t) {}
-void DCInvalidateRange(uint32_t, uint32_t) {}
+// The host's CPU caches are coherent, but the renderer caches decoded textures
+// from guest memory until notified of CPU/DMA writes or flushes.
+// On real Espresso hardware DCFlushRange/DCInvalidateRange/DCZeroRange include
+// a sync; ARM64 needs real memory fences so streamed data written before
+// DCFlushRange cannot be reordered past a subsequent plain "ready" store.
+void DCFlushRange(uint32_t address, uint32_t size) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (size != 0) gpu::textures_dirty(address, size);
+}
+void DCInvalidateRange(uint32_t address, uint32_t size) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (size != 0) gpu::textures_dirty(address, size);
+}
 void DCZeroRange(GuestAddress address, uint32_t size) {
     const uint32_t begin = address.value & ~31u;
     const uint32_t end = (address.value + size + 31) & ~31u;
     std::memset(guest_pointer(begin), 0, end - begin);
+    ppc::resv::invalidate_range(begin, end - begin);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (end > begin) gpu::textures_dirty(begin, end - begin);
 }
 void OSMemoryBarrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 void OSEnforceInorderIO() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -131,7 +149,10 @@ bool LCEnableDMA() { return true; }
 
 // Moves `blocks` 32-byte blocks between memory and the locked cache.
 void LCStoreDMABlocks(GuestAddress memory, GuestAddress cache, uint32_t blocks) {
-    std::memmove(memory.as<uint8_t>(), cache.as<uint8_t>(), (blocks == 0 ? 128 : blocks) * 32);
+    const uint32_t bytes = (blocks == 0 ? 128 : blocks) * 32;
+    std::memmove(memory.as<uint8_t>(), cache.as<uint8_t>(), bytes);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    gpu::textures_dirty(memory.value, bytes);
 }
 
 // ------------------------------------------------------------------- time
@@ -147,8 +168,9 @@ int64_t ticks_since_2000() {
            since_2000 % 1000000000 * static_cast<int64_t>(kTimerHz) / 1000000000;
 }
 
-int64_t OSGetTime() { return ticks_since_2000(); }
-int64_t OSGetSystemTime() { return static_cast<int64_t>(cafe_ppc_timebase()); }
+// Spin loops (the title's frame limiter) poll these: let queued guest threads run (guest lock).
+int64_t OSGetTime() { glock::yield_timed(); return ticks_since_2000(); }
+int64_t OSGetSystemTime() { glock::yield_timed(); return static_cast<int64_t>(cafe_ppc_timebase()); }
 uint32_t OSGetTick() { return static_cast<uint32_t>(cafe_ppc_timebase()); }
 
 // Days since 2000-01-01 <-> civil date (proleptic Gregorian).
@@ -217,9 +239,10 @@ static_assert(sizeof(SystemInfo) == 0x20);
 uint32_t g_system_info = 0;
 
 GuestAddress OSGetSystemInfo() {
+    KernelLock lock(kernel_mutex());
     if (g_system_info == 0) {
-        g_system_info = system_alloc(sizeof(SystemInfo), 8);
-        SystemInfo* info = guest<SystemInfo>(g_system_info);
+        const uint32_t addr = system_alloc(sizeof(SystemInfo), 8);
+        SystemInfo* info = guest<SystemInfo>(addr);
         info->bus_clock = kBusClock;
         info->core_clock = kCoreClock;
         info->ticks_since_2000 = static_cast<uint64_t>(ticks_since_2000() - OSGetSystemTime());
@@ -227,6 +250,7 @@ GuestAddress OSGetSystemInfo() {
         info->l2_cache_size[1] = 2048 * 1024;
         info->l2_cache_size[2] = 512 * 1024;
         info->core_to_bus_ratio = kCoreClock / kBusClock;
+        g_system_info = addr;
     }
     return GuestAddress{g_system_info};
 }

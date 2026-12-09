@@ -82,7 +82,7 @@ struct ScriptedPress {
 };
 
 struct ScriptedSpan {
-    enum Kind { kTouch, kMouse, kStick, kHold } kind;
+    enum Kind { kTouch, kMouse, kStick, kHold, kLStick } kind;
     double at, seconds;
     float x0, y0, x1, y1; // kTouch: in the GamePad's picture, 1280 x 720; kMouse: of the window; kStick: x0, y0
     uint32_t button;      // kHold
@@ -138,6 +138,9 @@ Script& load_script() {
             } else if (std::sscanf(name.c_str(), "mouse/%f/%f/%f/%f/%lf", &span.x0, &span.y0, &span.x1, &span.y1,
                                    &span.seconds) == 5) {
                 span.kind = ScriptedSpan::kMouse;
+                script.spans.push_back(span);
+            } else if (std::sscanf(name.c_str(), "lstick/%f/%f/%lf", &span.x0, &span.y0, &span.seconds) == 3) {
+                span.kind = ScriptedSpan::kLStick; // unattended driving: steer
                 script.spans.push_back(span);
             } else if (std::sscanf(name.c_str(), "rstick/%f/%f/%lf", &span.x0, &span.y0, &span.seconds) == 3) {
                 span.kind = ScriptedSpan::kStick;
@@ -317,8 +320,16 @@ GamepadState movement_state(GamepadState state) {
         if (neg && pos) state.buttons &= ~(negative | positive);
         return float(pos) - float(neg);
     };
-    state.left_x = digital_axis(vpad::kLeft, vpad::kRight, state.left_x);
-    state.left_y = digital_axis(vpad::kDown, vpad::kUp, state.left_y);
+    // NFS: the D-pad opens EasyDrive and the stick steers, so they stay apart (Tekken mirrored them for
+    // combat; TTT2_STICK_DPAD=1 restores that).
+    static const bool mirror = [] { const char* e = std::getenv("TTT2_STICK_DPAD"); return e && e[0] == '1'; }();
+    if (mirror) {
+        state.left_x = digital_axis(vpad::kLeft, vpad::kRight, state.left_x);
+        state.left_y = digital_axis(vpad::kDown, vpad::kUp, state.left_y);
+    } else {
+        state.left_x = std::clamp(state.left_x, -1.0f, 1.0f);
+        state.left_y = std::clamp(state.left_y, -1.0f, 1.0f);
+    }
     state.right_x = std::clamp(state.right_x, -1.0f, 1.0f);
     state.right_y = std::clamp(state.right_y, -1.0f, 1.0f);
 
@@ -337,8 +348,10 @@ GamepadState movement_state(GamepadState state) {
     stick_axis(state.right_y, vpad::kStickRDown, vpad::kStickRUp);
     // Combat's sub_03F52F20 matches the D-pad masks, not the VPAD stick
     // emulation flags. An LS-mode leverless therefore needs these bits too.
-    stick_axis(state.left_x, vpad::kLeft, vpad::kRight);
-    stick_axis(state.left_y, vpad::kDown, vpad::kUp);
+    if (mirror) {
+        stick_axis(state.left_x, vpad::kLeft, vpad::kRight);
+        stick_axis(state.left_y, vpad::kDown, vpad::kUp);
+    }
     return state;
 }
 
@@ -555,6 +568,10 @@ ScriptedHostInput scripted_host_input() {
     scripted_spans(ScriptedSpan::kStick, [&](const ScriptedSpan& s, float) {
         input.pad.right_x = s.x0;
         input.pad.right_y = s.y0;
+    });
+    scripted_spans(ScriptedSpan::kLStick, [&](const ScriptedSpan& s, float) {
+        input.pad.left_x = s.x0;
+        input.pad.left_y = s.y0;
     });
     scripted_spans(ScriptedSpan::kHold, [&](const ScriptedSpan& s, float) { input.pad.buttons |= s.button; });
     return input;

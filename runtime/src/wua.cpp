@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "wua.h"
 
 #include <algorithm>
@@ -96,7 +98,9 @@ std::vector<std::string> game_layers(ZArchiveReader& archive) {
         }
     }
     const auto game = std::find_if(folders.begin(), folders.end(), [&](const Folder& f) {
-        return archive.LookUp(f.name + "/code/Tekken.rpx") != ZARCHIVE_INVALID_NODE;
+        // NFS probe: the title's program is CAFE_RPX (e.g. Hawaii.rpx), Tekken.rpx otherwise.
+        const char* rpx = std::getenv("CAFE_RPX");
+        return archive.LookUp(f.name + "/code/" + (rpx ? rpx : "Tekken.rpx")) != ZARCHIVE_INVALID_NODE;
     });
     if (game == folders.end()) return {};
     // A folder not named as the game or its update holds all of it.
@@ -105,7 +109,19 @@ std::vector<std::string> game_layers(ZArchiveReader& archive) {
     const uint32_t unique = static_cast<uint32_t>(game->title->id);
     std::vector<const Folder*> parts;
     for (const Folder& f : folders) {
-        if (f.title && layered(*f.title) && static_cast<uint32_t>(f.title->id) == unique) parts.push_back(&f);
+        if (!f.title || !layered(*f.title) || static_cast<uint32_t>(f.title->id) != unique) continue;
+        // NFS probe: the port is translated from the base game (v0); a bundled update would replace its program
+        // (code/Hawaii.rpx v32: "SHA-256 mismatch"). It is left out unless NFS_WUA_UPDATE=1.
+        if ((f.title->id >> 32) == kUpdate && std::getenv("CAFE_RPX") && !std::getenv("NFS_WUA_UPDATE")) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "ttt2: the .wua also holds update %s: not used (the port is made from the base game)%c",
+                             f.name.c_str(), 10);
+            }
+            continue;
+        }
+        parts.push_back(&f);
     }
     std::stable_sort(parts.begin(), parts.end(), [](const Folder* a, const Folder* b) {
         const bool a_update = (a->title->id >> 32) == kUpdate, b_update = (b->title->id >> 32) == kUpdate;

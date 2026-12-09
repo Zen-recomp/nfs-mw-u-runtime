@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "host/thread_name.h"
 
 #include "cafe/export.h"
 #include "cafe/ppc_ops.h"
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -111,12 +113,75 @@ void finish(Thread* t, uint32_t exit_value) {
     wake(thread); // joiners
 }
 
+
+// NFS probe: NFS MW U breaks when its threads run truly in parallel (Cafe OS runs one thread per core at a
+// time; Tekken's runtime does not model that yet). Until a per-core scheduler exists, every host thread
+// that runs guest code is pinned to one CPU when CAFE_RPX is set (NFS_GUEST_CPU picks it, default 2).
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+extern "C" __declspec(dllimport) unsigned long long __stdcall SetThreadAffinityMask(void*, unsigned long long);
+#endif
+// NFS_GUEST_CPU=n: base host CPU (default 2). NFS_PIN_MODE=core: Cafe core k -> host CPU base+2k (one host
+// CPU per emulated core) CRASHES at boot 6/6 like unpinned: a cross-CPU race remains (atomics/locks); default
+// NFS_PIN_MODE=one: every guest thread on the base CPU (stable; ~0.5-0.9 of one core at 30 fps on the PC).
+void pin_guest_host_thread(int cafe_core) {
+#ifdef _WIN32
+    static const int base = [] {
+        if (!std::getenv("CAFE_RPX")) return -1;
+        const char* v = std::getenv("NFS_GUEST_CPU");
+        return v ? std::atoi(v) : 2;
+    }();
+    static const bool one = [] { const char* m = std::getenv("NFS_PIN_MODE"); return !(m && std::strcmp(m, "core") == 0); }();
+    if (base < 0) return;
+    // With the guest lock (portable: the Mac has no affinity API) pinning is off unless NFS_PIN_MODE asks for it.
+    static const bool pin_requested = std::getenv("NFS_PIN_MODE") != nullptr && std::strcmp(std::getenv("NFS_PIN_MODE"), "none") != 0;
+    if (glock::enabled() && !pin_requested) return;
+    const int core = cafe_core < 0 || cafe_core > 2 ? 1 : cafe_core;
+    const int cpu = one ? base : base + 2 * core;
+    SetThreadAffinityMask(GetCurrentThread(), 1ull << cpu);
+#else
+    (void)cafe_core;
+#endif
+}
+
+// NFS: NFS_LOCK_APART="CgsFileSystem,Load Thread" gives guest threads whose names contain one of these their own
+// guest lock (index 2, unused by the single lock and by g100), so the game's streaming threads load the world while
+// the main thread runs instead of queueing behind it (map pieces arriving late on the Mac's single-lock mode).
+int apart_lock(uint32_t name_address) {
+    static const std::string list = [] { const char* v = std::getenv("NFS_LOCK_APART"); return std::string(v ? v : ""); }();
+    if (list.empty() || name_address == 0) return -1;
+    const std::string_view name = guest_string(name_address);
+    size_t at = 0;
+    while (at <= list.size()) {
+        const size_t comma = std::min(list.find(',', at), list.size());
+        const std::string_view item(list.data() + at, comma - at);
+        if (!item.empty() && name.find(item) != std::string_view::npos) return 2;
+        at = comma + 1;
+    }
+    return -1;
+}
+
 void* host_main(void* argument) {
     Thread* t = static_cast<Thread*>(argument);
+    pin_guest_host_thread(t->core);
+    glock::t_lock = glock::lock_for_core(static_cast<int>(t->core));
+    if (const int apart = apart_lock(field<uint32_t>(t->guest, kName)); apart >= 0) {
+        glock::t_lock = apart;
+        std::fprintf(stderr, "ttt2: thread 0x%08X starts with its own guest lock%c", t->guest, 10);
+    }
+    if (const uint32_t name_addr = field<uint32_t>(t->guest, kName); name_addr != 0) {
+        const std::string_view n = guest_string(name_addr);
+        if (n.find("Audio") != std::string_view::npos || n.find("Sound") != std::string_view::npos ||
+            n.find("Snd") != std::string_view::npos || n.find("AX") != std::string_view::npos) {
+            glock::set_realtime(true);
+        }
+    }
+    glock::set_priority(field<int32_t>(t->guest, kBasePriority));
+    glock::acquire();
     // "OSThread address/core", for debuggers and profilers.
     char name[16];
     std::snprintf(name, sizeof(name), "%08X/%d", t->guest, t->core);
-    pthread_setname_np(pthread_self(), name);
+    cafe_set_thread_name(name);
     track_thread_cpu(name, t->guest);
     t_current = t;
     set_current_context(&t->ctx);
@@ -130,6 +195,7 @@ void* host_main(void* argument) {
     }
     untrack_thread_cpu();
     finish(t, exit_value);
+    while (glock::held()) glock::release();
     return nullptr;
 }
 
@@ -147,6 +213,7 @@ void start_host_thread(Thread* t) {
 
 // Runs deferred guest work (thread deallocators) in its own context.
 void* system_thread_main(void*) {
+    pin_guest_host_thread(2);
     Thread* t = g_system_thread;
     track_thread_cpu(nullptr, t->guest);
     t_current = t;
@@ -159,7 +226,10 @@ void* system_thread_main(void*) {
             work = std::move(g_deferred.front());
             g_deferred.pop_front();
         }
-        work(t->ctx);
+        {
+            glock::Scope scope;
+            work(t->ctx);
+        }
     }
     return nullptr;
 }
@@ -185,6 +255,7 @@ Thread* make_internal_thread(const char* name, uint32_t stack_size, int core) {
 } // namespace
 
 void bind_current_thread(Thread* t) {
+    pin_guest_host_thread(t->core);
     t_current = t;
     set_current_context(&t->ctx);
 }
@@ -209,8 +280,44 @@ Thread* create_internal_thread(const char* name, int core) {
     return make_internal_thread(name, 0x10000, core);
 }
 
+
+// NFS probe: NFS_DUMP_THREADS="60,90" prints every guest thread (name, state, LR, guest stack backtrace)
+// at those seconds after start - for finding what a stalled title waits on.
+void start_thread_dumper() {
+    const char* spec = std::getenv("NFS_DUMP_THREADS");
+    if (!spec) return;
+    std::string times = spec;
+    std::thread([times] {
+        const auto start = std::chrono::steady_clock::now();
+        size_t pos = 0;
+        while (pos < times.size()) {
+            const double at = std::atof(times.c_str() + pos);
+            const size_t comma = times.find(',', pos);
+            pos = comma == std::string::npos ? times.size() : comma + 1;
+            std::this_thread::sleep_until(start + std::chrono::milliseconds(int64_t(at * 1000)));
+            KernelLock lock(g_kernel);
+            std::fprintf(stderr, "=== threads at %.0f s ===\n", at);
+            for (const auto& [guest_thread, t] : g_threads) {
+                const uint32_t name = field<uint32_t>(guest_thread, kName);
+                std::fprintf(stderr, "thread %08X '%s' state %u core %d finished %d lr %08X sp %08X bt:", guest_thread,
+                             name ? reinterpret_cast<const char*>(guest_pointer(name)) : "?", state_of(guest_thread),
+                             t->core, int(t->finished), t->ctx.lr, t->ctx.r[1]);
+                uint32_t sp = t->ctx.r[1];
+                for (int depth = 0; depth < 12 && sp && sp < 0x50000000u; ++depth) {
+                    const uint32_t next = field<uint32_t>(sp, 0);
+                    if (!next || next <= sp) break;
+                    std::fprintf(stderr, " %08X", static_cast<uint32_t>(field<uint32_t>(next, 4)));
+                    sp = next;
+                }
+                std::fputc('\n', stderr);
+            }
+        }
+    }).detach();
+}
+
 int run_main_thread(uint32_t entry, uint32_t argc, uint32_t argv, uint32_t stack_size,
                     uint32_t sda_base, uint32_t sda2_base) {
+    start_thread_dumper();
     g_sda_base = sda_base;
     g_sda2_base = sda2_base;
     {
@@ -363,7 +470,18 @@ bool OSIsThreadTerminated(GuestAddress thread) {
 }
 
 void OSSetThreadName(GuestAddress thread, uint32_t name) {
-    field<uint32_t>(thread.value, kName) = name;
+    {
+        KernelLock lock(g_kernel);
+        field<uint32_t>(thread.value, kName) = name;
+    }
+    // A running thread naming itself: move it to its own lock now (host_main covers threads named before they start).
+    if (const int apart = apart_lock(name); apart >= 0 && t_current && t_current->guest == thread.value &&
+                                           glock::t_lock != apart) {
+        const int depth = glock::release_all();
+        glock::t_lock = apart;
+        glock::acquire_n(depth);
+        std::fprintf(stderr, "ttt2: thread 0x%08X has its own guest lock%c", thread.value, 10);
+    }
     if (trace_threads()) {
         std::fprintf(stderr, "ttt2: thread 0x%08X is \"%.*s\"\n", thread.value,
                      static_cast<int>(guest_string(name).size()), guest_string(name).data());
@@ -373,27 +491,43 @@ void OSSetThreadName(GuestAddress thread, uint32_t name) {
 bool OSSetThreadPriority(GuestAddress thread, int32_t priority) {
     if (priority < 0 || priority > 31) return false;
     if (trace_threads()) std::fprintf(stderr, "ttt2: thread 0x%08X priority %d\n", thread.value, priority);
+    KernelLock lock(g_kernel);
     field<int32_t>(thread.value, kBasePriority) = priority;
     field<int32_t>(thread.value, kEffectivePriority) = priority;
+    if (t_current && t_current->guest == thread.value) glock::set_priority(priority);
     return true;
 }
 
 int32_t OSGetThreadPriority(GuestAddress thread) {
+    KernelLock lock(g_kernel);
     return field<int32_t>(thread.value, kBasePriority);
 }
 
 bool OSSetThreadAffinity(GuestAddress thread, uint32_t affinity) {
     if (trace_threads()) std::fprintf(stderr, "ttt2: thread 0x%08X affinity 0x%X\n", thread.value, affinity);
-    uint8_t& attr = *guest<uint8_t>(thread.value + kAttr);
-    attr = static_cast<uint8_t>((attr & ~kAffinityMask) | (affinity & kAffinityMask));
-    KernelLock lock(g_kernel);
-    if (Thread* t = thread_for(thread.value)) {
-        t->core = core_for(attr, t->core);
+    int new_lock = -1;
+    {
+        KernelLock lock(g_kernel);
+        uint8_t& attr = *guest<uint8_t>(thread.value + kAttr);
+        attr = static_cast<uint8_t>((attr & ~kAffinityMask) | (affinity & kAffinityMask));
+        if (Thread* t = thread_for(thread.value)) {
+            t->core = core_for(attr, t->core);
+            field<uint32_t>(thread.value, kUpir) = static_cast<uint32_t>(t->core);
+            if (t == t_current && apart_lock(field<uint32_t>(thread.value, kName)) < 0) {
+                new_lock = glock::lock_for_core(t->core);
+            }
+        }
+    }
+    if (new_lock >= 0 && glock::t_lock != new_lock) {
+        const int depth = glock::release_all();
+        glock::t_lock = new_lock;
+        glock::acquire_n(depth);
     }
     return true;
 }
 
 uint32_t OSGetThreadAffinity(GuestAddress thread) {
+    KernelLock lock(g_kernel);
     return *guest<uint8_t>(thread.value + kAttr) & kAffinityMask;
 }
 
@@ -402,6 +536,7 @@ void OSSetThreadSpecific(uint32_t slot, uint32_t value) {
 }
 
 uint32_t OSSetThreadDeallocator(GuestAddress thread, uint32_t deallocator) {
+    KernelLock lock(g_kernel);
     be<uint32_t>& slot = field<uint32_t>(thread.value, kDeallocator);
     const uint32_t previous = slot;
     slot = deallocator;
@@ -414,7 +549,10 @@ void OSSleepTicks(uint64_t ticks) {
     wait_until_for(lock, kWaitNothing, ns, [] { return false; });
 }
 
-void OSYieldThread() { std::this_thread::yield(); }
+void OSYieldThread() {
+    if (glock::enabled()) glock::yield_spin();
+    else std::this_thread::yield();
+}
 
 // Called before exit; other threads must stop touching shared state. The
 // process exits right after, so there is nothing to block on.

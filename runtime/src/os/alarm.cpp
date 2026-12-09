@@ -72,6 +72,9 @@ void* alarm_main(void*) {
         const uint64_t period = field<uint64_t>(alarm, 0x28);
         if (period != 0) arm(alarm, field<uint64_t>(alarm, 0x18) + period);
         const uint32_t handler = field<uint32_t>(alarm, 0x0C);
+        lock.unlock();
+        glock::acquire(); // lock order: guest, then kernel
+        lock.lock();
         acquire_interrupt_lock(lock, t);
         lock.unlock();
         // handler(alarm, interrupted context)
@@ -79,6 +82,9 @@ void* alarm_main(void*) {
         lock.lock();
         bool held = false;
         release_interrupt_lock_for_wait(t, held);
+        lock.unlock();
+        glock::release();
+        lock.lock();
     }
     return nullptr;
 }

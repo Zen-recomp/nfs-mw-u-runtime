@@ -172,6 +172,14 @@ Resolved resolve(std::string_view path) {
         r.save_parts.assign(parts.begin() + 2, parts.end());
         return r;
     }
+    // NFS probe: the console's system storage (shared-data titles such as the Mii resources, 0005001B10056000,
+    // that NFS MW U's Origin page needs) from a folder "mlc01" next to the save folder: copy it from the Wii U.
+    if (iequals(parts[1], "storage_mlc01") || iequals(parts[1], "storage_mlc")) {
+        r.area = Area::kSave;
+        r.save_parts = {"..", "mlc01"};
+        r.save_parts.insert(r.save_parts.end(), parts.begin() + 2, parts.end());
+        return r;
+    }
     if (iequals(parts[1], "content") || iequals(parts[1], "code") || iequals(parts[1], "meta")) {
         r.area = Area::kGame;
         for (size_t i = 1; i < parts.size(); ++i) {
@@ -394,7 +402,7 @@ void open_game(const fs::path& source) {
     g_source.archive.reset(ZArchiveReader::OpenFromFile(source));
     if (!g_source.archive) fatal("cannot open game archive %s", source.string().c_str());
     g_source.layers = wua::game_layers(*g_source.archive);
-    if (g_source.layers.empty()) fatal("%s does not contain a title with code/Tekken.rpx", source.string().c_str());
+    if (g_source.layers.empty()) fatal("%s does not contain a title with code/%s", source.string().c_str(), std::getenv("CAFE_RPX") ? std::getenv("CAFE_RPX") : "Tekken.rpx");
     if (g_source.layers.size() > 1) {
         std::string order;
         for (const std::string& layer : g_source.layers) order += (order.empty() ? "" : " over ") + layer;

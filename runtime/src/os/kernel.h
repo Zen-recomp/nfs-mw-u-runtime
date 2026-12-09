@@ -11,6 +11,7 @@
 #include "cafe/guest.h"
 #include "cafe/ppc_context.h"
 #include "host/timed_wait.h"
+#include "guest_lock.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -36,6 +37,7 @@ constexpr uint32_t kSuspend = 0x328;
 constexpr uint32_t kEffectivePriority = 0x32C;
 constexpr uint32_t kBasePriority = 0x330;
 constexpr uint32_t kExitValue = 0x334;
+constexpr uint32_t kQueue = 0x35C; // OSThreadQueue* the thread is currently sleeping on
 constexpr uint32_t kStackBase = 0x394; // upper end
 constexpr uint32_t kStackEnd = 0x398;  // lower end
 constexpr uint32_t kEntry = 0x39C;
@@ -129,7 +131,20 @@ void wait_until(KernelLock& lock, uint32_t key, Predicate ready) {
     if (ready()) return;
     bool held = false;
     release_interrupt_lock_for_wait(self, held);
-    wait_channel(key).wait(lock, ready);
+    const bool guest_key = self != nullptr && self->guest != 0 && key >= 0x10000000u;
+    if (guest_key) field<uint32_t>(self->guest, osthread::kQueue) = key;
+    // Guest lock: given up while blocked; taken back without the kernel lock held (lock order: guest, then kernel).
+    int depth = glock::release_all();
+    for (;;) {
+        wait_channel(key).wait(lock, ready);
+        if (depth == 0) break;
+        lock.unlock();
+        glock::acquire_n(depth);
+        lock.lock();
+        if (ready()) break;
+        depth = glock::release_all();
+    }
+    if (guest_key) field<uint32_t>(self->guest, osthread::kQueue) = 0;
     reacquire_interrupt_lock_after_wait(lock, self, held);
 }
 
@@ -139,7 +154,30 @@ bool wait_until_for(KernelLock& lock, uint32_t key, uint64_t nanoseconds, Predic
     if (ready()) return true;
     bool held = false;
     release_interrupt_lock_for_wait(self, held);
-    const bool result = host::timed_wait(wait_channel(key), lock, std::chrono::nanoseconds(nanoseconds), ready);
+    const bool guest_key = self != nullptr && self->guest != 0 && key >= 0x10000000u;
+    if (guest_key) field<uint32_t>(self->guest, osthread::kQueue) = key;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanoseconds);
+    int depth = glock::release_all();
+    bool result = false;
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        result = now < deadline ? host::timed_wait(wait_channel(key), lock, deadline - now, ready) : ready();
+        if (depth == 0) break;
+        lock.unlock();
+        glock::acquire_n(depth);
+        lock.lock();
+        // If ready() became true while re-acquiring glock, treat the wait as succeeded
+        // so a signalled handoff is never dropped as a spurious timeout.
+        if (ready()) {
+            result = true;
+            break;
+        }
+        if (!result) {
+            break;
+        }
+        depth = glock::release_all();
+    }
+    if (guest_key) field<uint32_t>(self->guest, osthread::kQueue) = 0;
     reacquire_interrupt_lock_after_wait(lock, self, held);
     return result;
 }

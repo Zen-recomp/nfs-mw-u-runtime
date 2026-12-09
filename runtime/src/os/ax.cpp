@@ -67,6 +67,7 @@ struct Voice {
     bool running = false;
     uint16_t format = kPcm16;
     bool loop = false;
+    uint32_t loops = 0; // times the voice wrapped to its loop start (AXGetVoiceLoopCount)
     uint32_t samples = 0; // guest address of the sample data
     // In samples (ADPCM: decoded samples, frame headers excluded).
     uint64_t loop_start = 0, end = 0;
@@ -165,6 +166,7 @@ float next_sample(Voice& v) {
     if (v.cursor >= v.end) {
         if (v.loop) {
             v.cursor = v.loop_start;
+            ++v.loops;
             if (v.format == kAdpcm) {
                 v.pred_scale = v.loop_pred_scale;
                 v.yn1 = v.loop_yn1;
@@ -199,6 +201,14 @@ void ramp(ChannelMix& m) {
     if (m.delta != 0.0f) m.volume = std::clamp(m.volume + m.delta * kRendererSamples, 0.0f, 2.0f);
 }
 
+// NFS sends most voices (engine, effects) ONLY to the aux (effect) buses: main volume 0. Until the aux
+// effect chain is mixed properly, NFS_AUX_DRY (default on, =0 off) adds the aux sends to the main bus dry
+// (no reverb) so those sounds are heard at all.
+bool aux_dry() {
+    static const bool on = [] { const char* e = std::getenv("NFS_AUX_DRY"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+
 void mix_voice(Voice& v) {
     float samples[kOutputSamples];
     const double step = v.ratio / 65536.0 * (double{kRendererSamples} / kOutputSamples);
@@ -218,7 +228,11 @@ void mix_voice(Voice& v) {
     for (int c = 0; c < kTvChannels; ++c) {
         ChannelMix& m = v.tv[c][0];
         if (m.volume != 0.0f || m.delta != 0.0f) m.volume = std::clamp(mix_into(g_tv_bus[c], samples, m), 0.0f, 2.0f);
-        for (int b = 1; b < kBuses; ++b) ramp(v.tv[c][b]);
+        for (int b = 1; b < kBuses; ++b) {
+            ChannelMix& a = v.tv[c][b];
+            if (aux_dry() && (a.volume != 0.0f || a.delta != 0.0f)) a.volume = std::clamp(mix_into(g_tv_bus[c], samples, a), 0.0f, 2.0f);
+            else ramp(a);
+        }
     }
     for (int d = 0; d < 2; ++d) {
         for (int c = 0; c < kDrcChannels; ++c) {
@@ -226,7 +240,11 @@ void mix_voice(Voice& v) {
             if (m.volume != 0.0f || m.delta != 0.0f) {
                 m.volume = std::clamp(mix_into(g_drc_bus[d][c], samples, m), 0.0f, 2.0f);
             }
-            for (int b = 1; b < kBuses; ++b) ramp(v.drc[d][c][b]);
+            for (int b = 1; b < kBuses; ++b) {
+                ChannelMix& a = v.drc[d][c][b];
+                if (aux_dry() && (a.volume != 0.0f || a.delta != 0.0f)) a.volume = std::clamp(mix_into(g_drc_bus[d][c], samples, a), 0.0f, 2.0f);
+                else ramp(a);
+            }
         }
     }
 }
@@ -261,19 +279,35 @@ void run_final_mix(Thread* t, int device, uint32_t callback, float* out) {
     field<uint16_t>(mix.param, 0x0A) = static_cast<uint16_t>(mix.channels);
     if (callback) call_guest(t->ctx, callback, {mix.param});
     if (out == nullptr) return;
-    // The TV is a stereo device (AXGetDeviceMode): channels 0 and 1.
+    // The TV is a stereo device (AXGetDeviceMode) unless NFS_SURROUND=1: then 6 channels in AX order
+    // L R SL SR C LFE, written out in SDL 5.1 order FL FR FC LFE BL BR (as Cemu does).
     const float master = g_master_volume / 32768.0f / 32768.0f;
-    const auto* left = guest<be<int32_t>>(mix.samples);
-    const auto* right = guest<be<int32_t>>(mix.samples + kOutputSamples * 4);
-    for (uint32_t i = 0; i < kOutputSamples; ++i) {
-        out[2 * i] = std::clamp(static_cast<float>(int32_t{left[i]}) * master, -1.0f, 1.0f);
-        out[2 * i + 1] = std::clamp(static_cast<float>(int32_t{right[i]}) * master, -1.0f, 1.0f);
+    const uint32_t oc = host::audio_channels();
+    static const int kSdlFrom[6] = {0, 1, 4, 5, 2, 3};
+    for (uint32_t ch = 0; ch < oc; ++ch) {
+        const auto* src = guest<be<int32_t>>(mix.samples + (oc == 6 ? kSdlFrom[ch] : ch) * kOutputSamples * 4);
+        for (uint32_t i = 0; i < kOutputSamples; ++i)
+            out[oc * i + ch] = std::clamp(static_cast<float>(int32_t{src[i]}) * master, -1.0f, 1.0f);
+    }
+    static const bool surround_diag = [] {
+        const char* e = std::getenv("NFS_SURROUND_DIAG");
+        return e != nullptr && e[0] != '0';
+    }();
+    if (oc == 6 && surround_diag) {
+        static float peak[6];
+        static uint32_t n;
+        for (uint32_t i = 0; i < 6 * kOutputSamples; ++i) peak[i % 6] = std::max(peak[i % 6], std::fabs(out[i]));
+        if (++n % 3333 == 0) {
+            std::fprintf(stderr, "nfs: surround peaks FL %.3f FR %.3f FC %.3f LFE %.3f BL %.3f BR %.3f%c", peak[0], peak[1],
+                         peak[2], peak[3], peak[4], peak[5], 10);
+            std::fill(peak, peak + 6, 0.0f);
+        }
     }
     if (g_trace) {
         static uint64_t frames;
         if (++frames % 333 == 0) {
             float peak = 0;
-            for (uint32_t i = 0; i < 2 * kOutputSamples; ++i) peak = std::max(peak, std::fabs(out[i]));
+            for (uint32_t i = 0; i < oc * kOutputSamples; ++i) peak = std::max(peak, std::fabs(out[i]));
             AX_TRACE("output peak %.3f\n", peak);
         }
     }
@@ -311,12 +345,39 @@ void wait_for_frame(std::chrono::steady_clock::time_point& next) {
     if (std::chrono::steady_clock::now() - next > kFramePeriod * 10) next = std::chrono::steady_clock::now();
 }
 
+} // namespace
+} // namespace cafe::os
+void nfs_run_aux_callbacks(cafe::PPCContext& ctx); // nfs_ax.cpp (NFS probe)
+// Adds what an aux callback left in its buffer (96 s32 big-endian samples at 32 kHz) to a device bus
+// (144 at 48 kHz): EA's software mixer (the engine sound) writes its output there. NFS_AUX_RETURN=0 off.
+void nfs_add_aux_return(int device, uint32_t channel, uint32_t guest_samples);
+void nfs_add_aux_return(int device, uint32_t channel, uint32_t guest_samples) {
+    using namespace cafe::os;
+    static const bool on = [] { const char* e = std::getenv("NFS_AUX_RETURN"); return e == nullptr || e[0] != '0'; }();
+    if (!on) return;
+    float* bus = device == 0 ? (channel < kTvChannels ? g_tv_bus[channel] : nullptr)
+                             : (channel < kDrcChannels ? g_drc_bus[0][channel] : nullptr);
+    if (bus == nullptr) return;
+    const auto* in = cafe::guest<cafe::be<int32_t>>(guest_samples);
+    for (uint32_t i = 0; i < kOutputSamples; ++i) {
+        const float pos = static_cast<float>(i) * (float(kRendererSamples) / kOutputSamples);
+        const uint32_t a = static_cast<uint32_t>(pos), b = std::min(a + 1, kRendererSamples - 1);
+        const float f = pos - static_cast<float>(a);
+        bus[i] += static_cast<float>(int32_t{in[a]}) * (1.0f - f) + static_cast<float>(int32_t{in[b]}) * f;
+    }
+    { static uint64_t n = 0; static int32_t peak = 0;
+      for (uint32_t i = 0; i < kRendererSamples; ++i) { const int32_t v = int32_t{in[i]}; peak = std::max(peak, v < 0 ? -v : v); }
+      if (++n % 20000 == 0) { std::fprintf(stderr, "nfs: aux return dev %d peak %d (%llu buffers)%c", device, peak, static_cast<unsigned long long>(n), 10); peak = 0; } }
+}
+namespace cafe::os {
+namespace {
 void* ax_main(void*) {
     Thread* t = g_ax_thread;
     bind_current_thread(t);
     track_thread_cpu(nullptr, t->guest);
+    glock::set_realtime(true);
     auto next = std::chrono::steady_clock::now();
-    float output[2 * kOutputSamples];
+    float output[6 * kOutputSamples];
     for (;;) {
         wait_for_frame(next);
         uint32_t callback, callback2, final_mix[2];
@@ -329,19 +390,24 @@ void* ax_main(void*) {
             final_mix[0] = g_final_mix_callbacks[0];
             final_mix[1] = g_final_mix_callbacks[1];
         }
-        // Frame callbacks run as AX's interrupt handler would.
-        KernelLock lock(kernel_mutex());
-        acquire_interrupt_lock(lock, t);
-        lock.unlock();
-        if (callback) call_guest(t->ctx, callback, {});
-        if (callback2) call_guest(t->ctx, callback2, {});
-        lock.lock();
-        bool held = false;
-        release_interrupt_lock_for_wait(t, held);
-        lock.unlock();
-        // Final mix callbacks run on AX's own thread, outside the interrupt.
-        run_final_mix(t, 0, final_mix[0], output);
-        run_final_mix(t, 1, final_mix[1], nullptr);
+        {
+            // Frame callbacks run as AX's interrupt handler would.
+            glock::Scope guest_scope; // guest code below (lock order: guest, then kernel)
+            KernelLock lock(kernel_mutex());
+            acquire_interrupt_lock(lock, t);
+            lock.unlock();
+            if (callback) call_guest(t->ctx, callback, {});
+            if (callback2) call_guest(t->ctx, callback2, {});
+            nfs_run_aux_callbacks(t->ctx);
+            lock.lock();
+            bool held = false;
+            release_interrupt_lock_for_wait(t, held);
+            lock.unlock();
+            // Final mix callbacks run on AX's own thread, outside the interrupt.
+            run_final_mix(t, 0, final_mix[0], output);
+            run_final_mix(t, 1, final_mix[1], nullptr);
+        }
+        // Release the guest lock before host audio encoding (Aften AC-3), SDL queueing, and dump disk I/O.
         host::queue_audio(output, kOutputSamples);
     }
     return nullptr;
@@ -426,6 +492,19 @@ void AXFreeVoice(uint32_t vpb) {
         v->running = false;
         publish_state(*v);
     }
+}
+
+// NFS probe: the movie player syncs to its soundtrack voice through these.
+uint32_t AXIsVoiceRunning(uint32_t vpb) {
+    std::lock_guard lock(g_ax_mutex);
+    const Voice* v = voice_of(vpb);
+    return v != nullptr && v->running ? 1u : 0u;
+}
+
+uint32_t AXGetVoiceLoopCount(uint32_t vpb) {
+    std::lock_guard lock(g_ax_mutex);
+    const Voice* v = voice_of(vpb);
+    return v != nullptr ? v->loops : 0u;
 }
 
 void AXSetVoiceState(uint32_t vpb, uint32_t state) {
@@ -582,12 +661,14 @@ uint32_t AXRegisterCallback(uint32_t callback) {
     std::lock_guard lock(g_ax_mutex);
     const uint32_t previous = g_frame_callback;
     g_frame_callback = callback;
+    std::fprintf(stderr, "ax: callback %08X", callback); std::fputc(10, stderr);
     return previous;
 }
 uint32_t AXRegisterFrameCallback(uint32_t callback) {
     std::lock_guard lock(g_ax_mutex);
     const uint32_t previous = g_frame_callback2;
     g_frame_callback2 = callback;
+    std::fprintf(stderr, "ax: frame callback %08X", callback); std::fputc(10, stderr);
     return previous;
 }
 // Effects on the aux buses are not run: no voice of this title sends to them.
@@ -611,7 +692,8 @@ int32_t AXRegisterDeviceFinalMixCallback(uint32_t device, uint32_t callback) {
 
 // TV and GamePad outputs, stereo (mode 0 = stereo for TV).
 int32_t AXGetDeviceMode(uint32_t device, be<uint32_t>* mode) {
-    if (mode) *mode = 0;
+    // NFS_SURROUND=1: TV reports AX_MODE_6CH (3), so the title mixes 5.1.
+    if (mode) *mode = (device == 0 && host::audio_channels() == 6) ? 3u : 0u;
     return device <= 1 ? 0 : -1;
 }
 uint32_t AXGetMode() { return 0; }
@@ -638,6 +720,8 @@ CAFE_EXPORT(snd_core, AXIsInit, AXIsInit);
 CAFE_EXPORT(snd_core, AXAcquireVoice, AXAcquireVoice);
 CAFE_EXPORT(snd_core, AXFreeVoice, AXFreeVoice);
 CAFE_EXPORT(snd_core, AXSetVoiceState, AXSetVoiceState);
+CAFE_EXPORT(snd_core, AXIsVoiceRunning, AXIsVoiceRunning);
+CAFE_EXPORT(snd_core, AXGetVoiceLoopCount, AXGetVoiceLoopCount);
 CAFE_EXPORT(snd_core, AXSetVoiceOffsets, AXSetVoiceOffsets);
 CAFE_EXPORT(snd_core, AXGetVoiceOffsets, AXGetVoiceOffsets);
 CAFE_EXPORT(snd_core, AXCheckVoiceOffsets, AXCheckVoiceOffsets);

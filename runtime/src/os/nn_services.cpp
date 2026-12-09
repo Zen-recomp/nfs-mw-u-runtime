@@ -10,6 +10,7 @@
 #include "cafe/export.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -71,8 +72,22 @@ Result act_principal_id_ex(be<uint32_t>* id, uint8_t) {
     if (id) *id = 0;
     return kNoNetworkAccount;
 }
+// The player's account name (shown by the game): NFS_PLAYER_NAME, default "Zen". Account ids use letters, digits,
+// '-', '_' and '.' (max 16); other characters are dropped.
 Result act_account_id(char* out) {
-    if (out) std::strcpy(out, "TTT2Player");
+    if (!out) return kSuccess;
+    const char* env = std::getenv("NFS_PLAYER_NAME");
+    size_t n = 0;
+    if (env) {
+        for (const char* c = env; *c && n < 16; ++c) {
+            const char ch = *c;
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' ||
+                ch == '_' || ch == '.')
+                out[n++] = ch;
+        }
+    }
+    if (n == 0) { std::strcpy(out, "Zen"); return kSuccess; }
+    out[n] = 0;
     return kSuccess;
 }
 Result act_country(char* out) {

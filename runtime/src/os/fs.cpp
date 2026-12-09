@@ -4,7 +4,9 @@
 
 #include "kernel.h"
 
+#include "gpu/gpu.h"
 #include "cafe/export.h"
+#include "cafe/ppc_ops.h"
 #include "cafe/vfs.h"
 
 #include <chrono>
@@ -106,10 +108,33 @@ int32_t read_common(GuestAddress client, uint8_t* destination, uint32_t size, ui
     if (size == 0 || count == 0) return finish(client, 0, mask, "read");
     uint64_t transferred = 0;
     const double begin = g_trace ? seconds() : 0.0;
+    // Release the guest lock around host file I/O + .wua zstd decompression so
+    // streaming reads do not freeze MAIN, physics, or audio on NFS_LOCK_SPLIT=one.
+    static const bool io_unlock = [] {
+        const char* e = std::getenv("NFS_IO_UNLOCK_FS") ? std::getenv("NFS_IO_UNLOCK_FS") : std::getenv("NFS_IO_UNLOCK");
+        // Default: on only with the single guest lock. With per-core locks (g100) releasing here lets the
+        // game's cross-core races through (PC: guest memory faults in 8-130 s; 2026-12-06 bisect).
+        if (e == nullptr) return glock::is_single_lock();
+        return e[0] != '0';
+    }();
+    const bool can_unlock = io_unlock && !(current_thread() && current_thread()->interrupts_disabled);
+    const int glock_depth = can_unlock ? glock::release_all() : 0;
+    std::unique_lock<std::mutex> reloc_lock(glock::reloc_io_mutex(), std::defer_lock);
+    if (glock::reloc_guard_enabled()) reloc_lock.lock();
     const auto status = vfs::read_file(handle, destination, uint64_t{size} * count, position, transferred);
+    if (reloc_lock.owns_lock()) reloc_lock.unlock();
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (glock_depth > 0) glock::acquire_n(glock_depth);
+    if (transferred > 0) {
+        ppc::resv::invalidate_range(static_cast<uint32_t>(destination - guest_pointer(0)),
+                                    static_cast<uint32_t>(transferred));
+        gpu::textures_dirty(static_cast<uint32_t>(destination - guest_pointer(0)),
+                            static_cast<uint32_t>(transferred));
+    }
     if (g_trace) {
-        std::fprintf(stderr, "fs: %8.3f read %d %llu bytes in %.1f ms\n", begin, handle,
-                     static_cast<unsigned long long>(transferred), (seconds() - begin) * 1000.0);
+        std::fprintf(stderr, "fs: %8.3f read %d %llu bytes in %.1f ms dst=%08X thr=%08X\n", begin, handle,
+                     static_cast<unsigned long long>(transferred), (seconds() - begin) * 1000.0,
+                     static_cast<uint32_t>(destination - guest_pointer(0)), current_thread()->guest);
     }
     if (status != vfs::kOk) return finish(client, status, mask, "read");
     return finish(client, static_cast<int32_t>(transferred / size), mask, "read");
