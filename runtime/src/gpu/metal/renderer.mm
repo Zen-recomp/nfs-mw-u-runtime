@@ -1,0 +1,4806 @@
+// The native Metal backend (TTT2_GPU=metal, macOS): renders the command
+// processor's work with Metal directly, with no Vulkan and no MoltenVK in
+// between. Built up in milestones next
+// to the Vulkan renderer (gpu/vulkan/*), whose structure and fixes it ports:
+//
+//   1. the window, render targets, clears, scan-buffer copies and
+//      presentation, paced like gpu/vulkan/metal_present.mm;
+//   2. textures from guest memory (gpu/tiling.h detiling) and from render
+//      targets, samplers;
+//   3. draws: our Latte translator's GLSL -> SPIR-V (shaderc, with the
+//      Vulkan renderer's disk cache) -> MSL (SPIRV-Cross, in process) ->
+//      MTLLibrary; pipelines and depth-stencil states keyed on the register
+//      state. Shaders read guest memory through device addresses (latte/
+//      shader_abi.h): guest memory is one MTLBuffer per region here
+//      (newBufferWithBytesNoCopy) and its gpuAddress is what they get.
+//
+// Not yet (the Vulkan renderer's files to port next): surface copies
+// (copy_surface, resolve, depth conversion), depth/stencil read as
+// textures (shadows), write-backs (exposure), stream-out video-memory
+// shadows and the overlay.
+//
+// Synchronous with the command processor like the Vulkan renderer: work is
+// encoded into one command buffer, committed at flush() and waited for at
+// sync()/wait_for(), so whatever the guest can observe follows the GPU work
+// it depends on.
+
+#include "gpu/backend.h"
+#include "gpu/latte.h"
+#include "gpu/tiling.h"
+#include "gpu/vulkan/formats.h" // the GX2 -> format rules, shared with the Vulkan renderer
+#include "latte/program.h"
+#include "latte/shader_abi.h"
+#include "latte/translate.h"
+
+#include "cafe/layout.h"
+#include "cafe/runtime.h"
+#include "gx2/internal.h"
+#include "gx2/types.h"
+#include "host/display_settings.h"
+#include "host/window.h"
+#include "nfs_aspect.h"
+#include "nfs_graphics.h"
+
+#include <shaderc/shaderc.h>
+#include <spirv_cross/spirv_cross_c.h>
+
+namespace cafe::gpu::vk {
+uint32_t slice_base(uint32_t base_reg, uint32_t size_reg, uint32_t info_reg, uint32_t slice); // targets.cpp
+}
+
+#import <Metal/Metal.h>
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
+#endif
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+#import <MetalFX/MTLFXFrameInterpolator.h>
+// The spatial-only runtime predates the camera publisher. No symbol is used on that build.
+struct NfsCameraSnapshot;
+NfsCameraSnapshot nfs_camera_latest();
+#endif
+#import <QuartzCore/CAMetalLayer.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <execinfo.h>
+#include <vector>
+
+namespace cafe::gpu {
+namespace mtl {
+namespace {
+
+using namespace latte;
+namespace abi = latte::abi;
+
+double now_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+uint64_t fnv(const void* data, size_t size, uint64_t h = 0xCBF29CE484222325ull) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+
+void report_once(const char* what, uint32_t value) {
+    static std::vector<std::pair<std::string, uint32_t>> seen;
+    for (const auto& s : seen) {
+        if (s.first == what && s.second == value) return;
+    }
+    seen.emplace_back(what, value);
+    std::fprintf(stderr, "ttt2: gpu: %s (0x%X) (Metal)\n", what, value);
+}
+
+// The title's size in image pixels at `scale`, as gpu/vulkan/renderer.h's scaled().
+uint32_t scaled(uint32_t n, float scale) {
+    const double v = static_cast<double>(n) * scale;
+    const double r = std::round(v);
+    return std::fabs(v - r) < 1e-3 ? static_cast<uint32_t>(r) : static_cast<uint32_t>(std::ceil(v));
+}
+
+// Address of the level a color/depth buffer view renders to (gpu/vulkan/targets.cpp).
+uint32_t view_address(const gx2::Surface& s, uint32_t view_mip) {
+    uint32_t address = s.image;
+    if (view_mip != 0) {
+        address = s.mipmaps;
+        if (view_mip > 1) address += s.mip_level_offset[view_mip - 1];
+    }
+    if (gx2::is_macro_tiled(s.tile_mode) && view_mip < ((s.swizzle >> 16) & 0xFF)) address ^= s.swizzle & 0xFFFF;
+    return address;
+}
+
+uint32_t strip_swizzle(uint32_t address, uint32_t tile_mode) {
+    return gx2::is_macro_tiled(tile_mode) ? address & ~0x700u : address;
+}
+
+uint32_t field(uint32_t v, uint32_t shift, uint32_t bits) { return (v & ((1u << bits) - 1)) << shift; }
+
+// The color buffer registers of a surface's level (gpu/vulkan/targets.cpp).
+void surface_level_registers(const gx2::Surface& s, uint32_t level, uint32_t& base, uint32_t& size, uint32_t& info) {
+    const gx2::SurfaceInfo li = gx2::surface_info(s, level);
+    base = view_address(s, level) >> 8;
+    size = field(li.pitch / 8 - 1, 0, 10) | field(li.pitch * li.height / 64 - 1, 10, 20);
+    const uint32_t type = gx2::surface_format::type(s.format);
+    uint32_t number = 0;
+    switch (type) {
+    case gx2::surface_format::kTypeSnorm: number = 1; break;
+    case gx2::surface_format::kTypeUint: number = 4; break;
+    case gx2::surface_format::kTypeSint: number = 5; break;
+    case gx2::surface_format::kTypeSrgb: number = 6; break;
+    case gx2::surface_format::kTypeFloat: number = 7; break;
+    default: break;
+    }
+    info = field(s.format & 0x3F, 2, 6) | field(li.tile_mode, 8, 4) | field(number, 12, 3);
+}
+
+uint32_t db_format_of(uint32_t format) {
+    switch (format) {
+    case gx2::surface_format::kUnormR16: return 1;
+    case gx2::surface_format::kFloatR32: return 6;
+    case gx2::surface_format::kFloatD24S8: return 5;
+    case gx2::surface_format::kFloatX8X24: return 7;
+    default: return 3;
+    }
+}
+
+// The Vulkan format the shared rules chose, as Metal's (MoltenVK's mapping, for the formats GX2 surfaces use).
+MTLPixelFormat metal_format(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: return MTLPixelFormatR8Unorm;
+    case VK_FORMAT_R8_SNORM: return MTLPixelFormatR8Snorm;
+    case VK_FORMAT_R8_UINT: return MTLPixelFormatR8Uint;
+    case VK_FORMAT_R8_SINT: return MTLPixelFormatR8Sint;
+    case VK_FORMAT_R8_SRGB: return MTLPixelFormatR8Unorm_sRGB;
+    case VK_FORMAT_R8G8_UNORM: return MTLPixelFormatRG8Unorm;
+    case VK_FORMAT_R8G8_SNORM: return MTLPixelFormatRG8Snorm;
+    case VK_FORMAT_R8G8_UINT: return MTLPixelFormatRG8Uint;
+    case VK_FORMAT_R8G8_SINT: return MTLPixelFormatRG8Sint;
+    case VK_FORMAT_R8G8_SRGB: return MTLPixelFormatRG8Unorm_sRGB;
+    case VK_FORMAT_B5G6R5_UNORM_PACK16: return MTLPixelFormatB5G6R5Unorm;
+    case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return MTLPixelFormatA1BGR5Unorm;
+    case VK_FORMAT_R4G4B4A4_UNORM_PACK16: return MTLPixelFormatABGR4Unorm;
+    case VK_FORMAT_R16_UNORM: return MTLPixelFormatR16Unorm;
+    case VK_FORMAT_R16_SNORM: return MTLPixelFormatR16Snorm;
+    case VK_FORMAT_R16_UINT: return MTLPixelFormatR16Uint;
+    case VK_FORMAT_R16_SINT: return MTLPixelFormatR16Sint;
+    case VK_FORMAT_R16_SFLOAT: return MTLPixelFormatR16Float;
+    case VK_FORMAT_R32_UINT: return MTLPixelFormatR32Uint;
+    case VK_FORMAT_R32_SINT: return MTLPixelFormatR32Sint;
+    case VK_FORMAT_R32_SFLOAT: return MTLPixelFormatR32Float;
+    case VK_FORMAT_R16G16_UNORM: return MTLPixelFormatRG16Unorm;
+    case VK_FORMAT_R16G16_SNORM: return MTLPixelFormatRG16Snorm;
+    case VK_FORMAT_R16G16_UINT: return MTLPixelFormatRG16Uint;
+    case VK_FORMAT_R16G16_SINT: return MTLPixelFormatRG16Sint;
+    case VK_FORMAT_R16G16_SFLOAT: return MTLPixelFormatRG16Float;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return MTLPixelFormatRG11B10Float;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return MTLPixelFormatRGB10A2Unorm;
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return MTLPixelFormatRGB10A2Uint;
+    case VK_FORMAT_R8G8B8A8_UNORM: return MTLPixelFormatRGBA8Unorm;
+    case VK_FORMAT_R8G8B8A8_SNORM: return MTLPixelFormatRGBA8Snorm;
+    case VK_FORMAT_R8G8B8A8_UINT: return MTLPixelFormatRGBA8Uint;
+    case VK_FORMAT_R8G8B8A8_SINT: return MTLPixelFormatRGBA8Sint;
+    case VK_FORMAT_R8G8B8A8_SRGB: return MTLPixelFormatRGBA8Unorm_sRGB;
+    case VK_FORMAT_R32G32_UINT: return MTLPixelFormatRG32Uint;
+    case VK_FORMAT_R32G32_SINT: return MTLPixelFormatRG32Sint;
+    case VK_FORMAT_R32G32_SFLOAT: return MTLPixelFormatRG32Float;
+    case VK_FORMAT_R16G16B16A16_UNORM: return MTLPixelFormatRGBA16Unorm;
+    case VK_FORMAT_R16G16B16A16_SNORM: return MTLPixelFormatRGBA16Snorm;
+    case VK_FORMAT_R16G16B16A16_UINT: return MTLPixelFormatRGBA16Uint;
+    case VK_FORMAT_R16G16B16A16_SINT: return MTLPixelFormatRGBA16Sint;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return MTLPixelFormatRGBA16Float;
+    case VK_FORMAT_R32G32B32A32_UINT: return MTLPixelFormatRGBA32Uint;
+    case VK_FORMAT_R32G32B32A32_SINT: return MTLPixelFormatRGBA32Sint;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return MTLPixelFormatRGBA32Float;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return MTLPixelFormatBC1_RGBA;
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return MTLPixelFormatBC1_RGBA_sRGB;
+    case VK_FORMAT_BC2_UNORM_BLOCK: return MTLPixelFormatBC2_RGBA;
+    case VK_FORMAT_BC2_SRGB_BLOCK: return MTLPixelFormatBC2_RGBA_sRGB;
+    case VK_FORMAT_BC3_UNORM_BLOCK: return MTLPixelFormatBC3_RGBA;
+    case VK_FORMAT_BC3_SRGB_BLOCK: return MTLPixelFormatBC3_RGBA_sRGB;
+    case VK_FORMAT_BC4_UNORM_BLOCK: return MTLPixelFormatBC4_RUnorm;
+    case VK_FORMAT_BC4_SNORM_BLOCK: return MTLPixelFormatBC4_RSnorm;
+    case VK_FORMAT_BC5_UNORM_BLOCK: return MTLPixelFormatBC5_RGUnorm;
+    case VK_FORMAT_BC5_SNORM_BLOCK: return MTLPixelFormatBC5_RGSnorm;
+    // Depth: Apple GPUs have no 24-bit depth; the shared rules already pick 32-bit float for it.
+    case VK_FORMAT_D16_UNORM: return MTLPixelFormatDepth16Unorm;
+    case VK_FORMAT_D32_SFLOAT: return MTLPixelFormatDepth32Float;
+    case VK_FORMAT_D32_SFLOAT_S8_UINT: return MTLPixelFormatDepth32Float_Stencil8;
+    default: return MTLPixelFormatInvalid;
+    }
+}
+
+bool has_stencil(MTLPixelFormat f) { return f == MTLPixelFormatDepth32Float_Stencil8; }
+
+bool is_integer(MTLPixelFormat f) {
+    switch (f) {
+    case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
+    case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGBA8Sint: case MTLPixelFormatR16Uint: case MTLPixelFormatR16Sint:
+    case MTLPixelFormatRG16Uint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRGBA16Sint: case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint:
+    case MTLPixelFormatRGB10A2Uint:
+        return true;
+    default: return false;
+    }
+}
+
+MTLBlendFactor blend_factor(uint32_t f) {
+    switch (f) {
+    case 0: return MTLBlendFactorZero;
+    case 1: return MTLBlendFactorOne;
+    case 2: return MTLBlendFactorSourceColor;
+    case 3: return MTLBlendFactorOneMinusSourceColor;
+    case 4: return MTLBlendFactorSourceAlpha;
+    case 5: return MTLBlendFactorOneMinusSourceAlpha;
+    case 6: return MTLBlendFactorDestinationAlpha;
+    case 7: return MTLBlendFactorOneMinusDestinationAlpha;
+    case 8: return MTLBlendFactorDestinationColor;
+    case 9: return MTLBlendFactorOneMinusDestinationColor;
+    case 10: return MTLBlendFactorSourceAlphaSaturated;
+    case 13: return MTLBlendFactorBlendColor;
+    case 14: return MTLBlendFactorOneMinusBlendColor;
+    case 15: return MTLBlendFactorSource1Color;
+    case 16: return MTLBlendFactorOneMinusSource1Color;
+    case 17: return MTLBlendFactorSource1Alpha;
+    case 18: return MTLBlendFactorOneMinusSource1Alpha;
+    case 19: return MTLBlendFactorBlendAlpha;
+    case 20: return MTLBlendFactorOneMinusBlendAlpha;
+    default:
+        report_once("unsupported blend factor", f);
+        return MTLBlendFactorOne;
+    }
+}
+
+MTLBlendOperation blend_op(uint32_t f) {
+    switch (f) {
+    case 1: return MTLBlendOperationSubtract;
+    case 2: return MTLBlendOperationMin;
+    case 3: return MTLBlendOperationMax;
+    case 4: return MTLBlendOperationReverseSubtract;
+    default: return MTLBlendOperationAdd;
+    }
+}
+
+// ---------------------------------------------------------------- texture resources (gpu/vulkan/textures.cpp)
+
+struct Resource {
+    uint32_t dim, tile_mode, width, height, depth, format, base, mips, base_level, last_level, first_slice, last_slice;
+    uint32_t pitch;
+    bool depth_tiles;
+    uint32_t sel[4];
+};
+
+Resource decode_resource(const uint32_t* w) {
+    Resource r{};
+    r.dim = w[0] & 7;
+    r.tile_mode = (w[0] >> 3) & 0xF;
+    r.depth_tiles = (w[0] >> 7) & 1;
+    r.width = ((w[0] >> 19) & 0x1FFF) + 1;
+    r.pitch = (((w[0] >> 8) & 0x7FF) + 1) * 8;
+    r.height = (w[1] & 0x1FFF) + 1;
+    r.depth = ((w[1] >> 13) & 0x1FFF) + 1;
+    r.format = vk::texture_surface_format(w[1], w[4]);
+    r.base = w[2] << 8;
+    r.mips = w[3] << 8;
+    for (int i = 0; i < 4; ++i) r.sel[i] = (w[4] >> (16 + 3 * i)) & 7;
+    r.base_level = (w[4] >> 28) & 0xF;
+    r.last_level = w[5] & 0xF;
+    r.first_slice = (w[5] >> 4) & 0x1FFF;
+    r.last_slice = (w[5] >> 17) & 0x1FFF;
+    if (r.dim == gx2::kDim1D || r.dim == gx2::kDim1DArray) r.height = 1;
+    if (r.dim == gx2::kDimCube) r.depth *= 6;
+    if (r.dim == gx2::kDim1D || r.dim == gx2::kDim2D || r.dim == gx2::kDim2DMsaa) r.depth = 1;
+    if (r.dim == gx2::kDim2DMsaa || r.dim == gx2::kDim2DMsaaArray) r.last_level = 0;
+    return r;
+}
+
+gx2::Surface surface_of(const Resource& r) {
+    gx2::Surface s{};
+    s.dim = r.dim == gx2::kDim2DMsaa ? gx2::kDim2D : r.dim == gx2::kDim2DMsaaArray ? gx2::kDim2DArray : r.dim;
+    s.width = r.width;
+    s.height = r.height;
+    s.depth = r.depth;
+    s.mip_levels = r.last_level + 1;
+    s.format = r.format;
+    s.use = gx2::surface_use::kTexture | (r.depth_tiles ? gx2::surface_use::kDepthBuffer : 0);
+    s.tile_mode = r.tile_mode;
+    s.swizzle = gx2::is_macro_tiled(r.tile_mode) ? (r.base & 0x700) : 0;
+    s.image = gx2::is_macro_tiled(r.tile_mode) ? r.base & ~0x700u : r.base;
+    s.mipmaps = gx2::is_macro_tiled(r.tile_mode) ? r.mips & ~0x700u : r.mips;
+    gx2::calc_surface_size_and_alignment(s);
+    if (r.tile_mode <= 1 && r.pitch > s.pitch) {
+        const uint32_t slices = r.dim == gx2::kDimCube ? std::max(6u, r.depth) : std::max(1u, r.depth);
+        const uint32_t bpp = gx2::surface_info(s, 0).bpp;
+        s.image_size = std::max<uint32_t>(s.image_size, r.pitch * r.height * slices * (bpp / 8));
+        s.pitch = r.pitch;
+    }
+    return s;
+}
+
+MTLTextureType texture_type(uint32_t dim) {
+    switch (dim) {
+    case gx2::kDim1D: return MTLTextureType1D;
+    case gx2::kDim3D: return MTLTextureType3D;
+    case gx2::kDimCube: return MTLTextureTypeCube;
+    case gx2::kDim1DArray: return MTLTextureType1DArray;
+    case gx2::kDim2DArray: case gx2::kDim2DMsaaArray: return MTLTextureType2DArray;
+    default: return MTLTextureType2D;
+    }
+}
+
+MTLTextureSwizzle swizzle_of(const vk::FormatInfo& f, uint32_t sel) {
+    const auto from_vk = [](VkComponentSwizzle c, MTLTextureSwizzle identity) {
+        switch (c) {
+        case VK_COMPONENT_SWIZZLE_R: return MTLTextureSwizzleRed;
+        case VK_COMPONENT_SWIZZLE_G: return MTLTextureSwizzleGreen;
+        case VK_COMPONENT_SWIZZLE_B: return MTLTextureSwizzleBlue;
+        case VK_COMPONENT_SWIZZLE_A: return MTLTextureSwizzleAlpha;
+        case VK_COMPONENT_SWIZZLE_ZERO: return MTLTextureSwizzleZero;
+        case VK_COMPONENT_SWIZZLE_ONE: return MTLTextureSwizzleOne;
+        default: return identity;
+        }
+    };
+    static constexpr MTLTextureSwizzle kRgba[] = {MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+                                                  MTLTextureSwizzleAlpha};
+    switch (sel) {
+    case 0: return from_vk(f.swizzle.r, kRgba[0]);
+    case 1: return from_vk(f.swizzle.g, kRgba[1]);
+    case 2: return from_vk(f.swizzle.b, kRgba[2]);
+    case 3: return from_vk(f.swizzle.a, kRgba[3]);
+    case 4: return MTLTextureSwizzleZero;
+    default: return MTLTextureSwizzleOne;
+    }
+}
+
+// ---------------------------------------------------------------- shader cache (gpu/vulkan/draw.cpp's)
+
+std::filesystem::path cache_directory() {
+    static const std::filesystem::path dir = [] {
+        std::filesystem::path d;
+        if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) d = x;
+        else if (const char* h = std::getenv("HOME")) d = std::filesystem::path(h) / ".cache";
+        else return std::filesystem::path();
+        d /= "ttt2";
+        std::error_code ec;
+        std::filesystem::create_directories(d / "spirv", ec);
+        std::filesystem::create_directories(d / "msl", ec);
+        return d;
+    }();
+    return dir;
+}
+
+std::vector<uint32_t> load_cached_spirv(uint64_t key) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%016llx.spv", static_cast<unsigned long long>(key));
+    std::ifstream in(cache_directory() / "spirv" / name, std::ios::binary | std::ios::ate);
+    if (!in || in.tellg() < 20 || in.tellg() % 4 != 0) return {};
+    std::vector<uint32_t> code(static_cast<size_t>(in.tellg()) / 4);
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(code.size() * 4));
+    return in && code[0] == 0x07230203u ? code : std::vector<uint32_t>{};
+}
+
+void store_cached_spirv(uint64_t key, const std::vector<uint32_t>& code) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%016llx.spv", static_cast<unsigned long long>(key));
+    std::ofstream(cache_directory() / "spirv" / name, std::ios::binary)
+        .write(reinterpret_cast<const char*>(code.data()), static_cast<std::streamsize>(code.size() * 4));
+}
+
+// NFS_METAL_SPIRV_OPT=1: optimized SPIR-V (own disk-cache keys).
+bool spirv_optimized() {
+    static const bool on = std::getenv("NFS_METAL_SPIRV_OPT") != nullptr;
+    return on;
+}
+
+std::vector<uint32_t> compile_spirv(shaderc_compiler_t compiler, bool vertex, const std::string& glsl, uint64_t hash) {
+    shaderc_compile_options_t options = shaderc_compile_options_initialize();
+    shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+    shaderc_compile_options_set_optimization_level(
+        options, spirv_optimized() ? shaderc_optimization_level_performance : shaderc_optimization_level_zero);
+    shaderc_compilation_result_t result =
+        shaderc_compile_into_spv(compiler, glsl.data(), glsl.size(), vertex ? shaderc_vertex_shader : shaderc_fragment_shader,
+                                 vertex ? "vs" : "ps", "main", options);
+    shaderc_compile_options_release(options);
+    std::vector<uint32_t> spirv;
+    if (shaderc_result_get_compilation_status(result) == shaderc_compilation_status_success) {
+        const auto* bytes = reinterpret_cast<const uint32_t*>(shaderc_result_get_bytes(result));
+        spirv.assign(bytes, bytes + shaderc_result_get_length(result) / 4);
+    } else {
+        std::fprintf(stderr, "ttt2: gpu: cannot compile %s %016llx (Metal):\n%s\n", vertex ? "vs" : "ps",
+                     static_cast<unsigned long long>(hash), shaderc_result_get_error_message(result));
+    }
+    shaderc_result_release(result);
+    return spirv;
+}
+
+// SPIR-V -> MSL with our binding layout as Metal indices (latte/shader_abi.h): buffer 0 the draw constants,
+// buffer 1 the stage's uniform registers, texture/sampler n the stage's slot n. `points`: the vertex stage
+// writes the point size (only allowed for point pipelines).
+std::string spirv_to_msl(const std::vector<uint32_t>& spirv, bool vertex, bool points, std::string& entry) {
+    spvc_context ctx = nullptr;
+    if (spvc_context_create(&ctx) != SPVC_SUCCESS) return {};
+    std::string out;
+    spvc_parsed_ir ir = nullptr;
+    spvc_compiler comp = nullptr;
+    spvc_compiler_options opts = nullptr;
+    const SpvExecutionModel model = vertex ? SpvExecutionModelVertex : SpvExecutionModelFragment;
+    if (spvc_context_parse_spirv(ctx, spirv.data(), spirv.size(), &ir) == SPVC_SUCCESS &&
+        spvc_context_create_compiler(ctx, SPVC_BACKEND_MSL, ir, SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &comp) == SPVC_SUCCESS &&
+        spvc_compiler_create_compiler_options(comp, &opts) == SPVC_SUCCESS) {
+        spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_VERSION, SPVC_MAKE_MSL_VERSION(3, 1, 0));
+        spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_FLIP_VERTEX_Y, SPVC_TRUE); // (as MoltenVK)
+        spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_MSL_ENABLE_POINT_SIZE_BUILTIN, points ? SPVC_TRUE : SPVC_FALSE);
+        spvc_compiler_install_compiler_options(comp, opts);
+        const auto bind = [&](uint32_t binding, uint32_t buffer, uint32_t texture, uint32_t sampler) {
+            spvc_msl_resource_binding_2 b;
+            spvc_msl_resource_binding_init_2(&b);
+            b.stage = model;
+            b.desc_set = 0;
+            b.binding = binding;
+            b.msl_buffer = buffer;
+            b.msl_texture = texture;
+            b.msl_sampler = sampler;
+            spvc_compiler_msl_add_resource_binding_2(comp, &b);
+        };
+        bind(abi::kDrawConstantsBinding, 0, 0, 0);
+        bind(vertex ? abi::kVsRegistersBinding : abi::kPsRegistersBinding, 1, 0, 0);
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            bind((vertex ? abi::kVsTextureBinding : abi::kPsTextureBinding) + slot, 0, slot, slot);
+        }
+        const char* source = nullptr;
+        if (spvc_compiler_compile(comp, &source) == SPVC_SUCCESS && source != nullptr) {
+            out = source;
+            entry = spvc_compiler_get_cleansed_entry_point_name(comp, "main", model);
+        } else {
+            std::fprintf(stderr, "ttt2: gpu: SPIRV-Cross: %s\n", spvc_context_get_last_error_string(ctx));
+        }
+    }
+    spvc_context_destroy(ctx);
+    return out;
+}
+
+// ---------------------------------------------------------------- state
+
+// A color or depth buffer the GPU renders into (gpu/vulkan/renderer.h's Target, growing per milestone).
+struct Target {
+    uint32_t address = 0, format = 0, pitch = 0, height = 0, tile_mode = 0, base_reg = 0;
+    bool depth = false;
+    bool ever_drawn = false, cube_face = false, drc_observed = false;
+    mutable bool cube_depth = false, shared_depth = false;
+    float scale_x = 1, scale_y = 1;
+    id<MTLTexture> texture = nil;
+    Target* copy_peer = nullptr;        // an exclusive pair, with one original allocation held in reserve
+    id<MTLTexture> copy_spare = nil;
+    int shadow_band = -1;
+    bool band_live = false;             // the atlas holds this target's current pixels
+    uint64_t written = 0, overwritten = 0;
+    mutable uint64_t sampled_in_pass = 0; // direct texture reads, for learning wide pass transitions
+    uint32_t end = 0;
+    bool pending_clear = false;
+    bool clear_depth = false, clear_stencil = false;
+    MTLClearColor clear_color{};
+    double clear_depth_value = 1;
+    uint32_t clear_stencil_value = 0;
+    std::unordered_map<uint32_t, id<MTLTexture>> views; // the image read as another format of its size
+    bool write_back = false;        // small and stored as in guest memory: copied back after it is drawn
+    bool write_back_queued = false;
+};
+
+struct Attachments {
+    std::array<Target*, 8> colors{};
+    Target* depth = nullptr;
+    bool operator==(const Attachments&) const = default;
+
+    std::array<uint32_t, 2> extent() const {
+        std::array<uint32_t, 2> size{UINT32_MAX, UINT32_MAX};
+        const auto include = [&](Target* t) {
+            if (!t) return;
+            size[0] = std::min<uint32_t>(size[0], t->texture.width);
+            size[1] = std::min<uint32_t>(size[1], t->texture.height);
+        };
+        for (Target* t : colors) include(t);
+        include(depth);
+        if (size[0] == UINT32_MAX) return {1, 1};
+        return size;
+    }
+
+    // Metal fixes both the attachment slots and the render area for the lifetime of an encoder.
+    bool can_extend(const Attachments& smaller, uint64_t previous_pass = 0) const {
+        const auto slot_ok = [previous_pass](Target* physical, Target* logical) {
+            if (logical) return physical == logical;
+            return !physical || (!physical->pending_clear &&
+                                 (!previous_pass || physical->sampled_in_pass != previous_pass));
+        };
+        if (!slot_ok(depth, smaller.depth)) return false;
+        for (size_t i = 0; i < colors.size(); ++i) {
+            if (!slot_ok(colors[i], smaller.colors[i])) return false;
+        }
+        const auto size = extent();
+        return size[0] >= 1024 && size == smaller.extent();
+    }
+};
+
+struct Texture {
+    std::array<uint32_t, 7> words{};
+    id<MTLTexture> texture = nil; // the image
+    id<MTLTexture> view = nil;    // with the resource's component selects, levels and slices
+    uint32_t memory[2][2] = {};
+    std::array<uint32_t, 14> level_address{};
+    uint64_t loaded = 0, hash = 0;
+    uint64_t used_cb = 0; // the command buffer (submitted_ + 1 then) that last read or wrote `texture`
+    // Per (level, slice) copied from a target: which target and its `written` stamp then (copy only what changed).
+    std::vector<std::pair<const void*, uint64_t>> slice_from;
+    id<MTLTexture> slice_image = nil;
+    bool dirty = true;
+    const Target* source = nullptr;
+    float scale_x = 1, scale_y = 1;
+    id<MTLTexture> direct = nil; // a depth buffer sampled as is
+    id<MTLTexture> stack = nil;  // depth buffers that follow each other in memory, as one image
+    bool alias = false;          // `direct` is a render target sampled in place (no copy)
+};
+
+struct Shader {
+    bool reads_frag_coord = false;
+    TranslatedShader info;
+    std::vector<uint32_t> spirv;
+    uint64_t glsl_hash = 0;
+    id<MTLFunction> function[2] = {nil, nil}; // [points]: made on first use
+    bool failed[2] = {false, false};
+};
+
+struct PipelineKey {
+    const Shader* vs;
+    const Shader* ps;
+    uint32_t colors[8]; // MTLPixelFormat
+    uint32_t depth;
+    uint32_t color_count;
+    uint32_t blend[8];
+    uint32_t write_mask;
+    uint32_t topology_class;
+    uint32_t discard;
+};
+
+// Draws the scan buffer into the window's drawable, letterboxed.
+const char* kPresentSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct V { float4 pos [[position]]; float2 uv; };
+vertex V present_vs(uint id [[vertex_id]]) {
+    const float2 p = float2((id << 1) & 2, id & 2);
+    V o;
+    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = float2(p.x, 1.0 - p.y);
+    return o;
+}
+// NFS_SHARPEN=0..1: AMD FSR1 RCAS (contrast-adaptive sharpening, no ringing on HUD edges), as the Vulkan present.
+fragment float4 present_fs(V in [[stage_in]], texture2d<float> scan [[texture(0)]], sampler s [[sampler(0)]],
+                           constant float& sharpness [[buffer(0)]]) {
+    const float3 e = scan.sample(s, in.uv).rgb;
+    if (sharpness <= 0.0) return float4(e, 1.0);
+    const float2 inv = 1.0 / float2(scan.get_width(), scan.get_height());
+    const float3 b = scan.sample(s, clamp(in.uv + float2(0.0, -inv.y), 0.0, 1.0)).rgb;
+    const float3 d = scan.sample(s, clamp(in.uv + float2(-inv.x, 0.0), 0.0, 1.0)).rgb;
+    const float3 f = scan.sample(s, clamp(in.uv + float2(inv.x, 0.0), 0.0, 1.0)).rgb;
+    const float3 h = scan.sample(s, clamp(in.uv + float2(0.0, inv.y), 0.0, 1.0)).rgb;
+    const float3 mn = min(min(b, d), min(f, h)), mx = max(max(b, d), max(f, h));
+    const float3 mn2 = min(mn, e), mx2 = max(mx, e);
+    const float3 hit_min = mn2 / (4.0 * mx2 + 1e-5);
+    const float3 hit_max = (1.0 - mx2) / (4.0 * mn2 - 4.0 - 1e-5);
+    const float3 lobe_rgb = max(-hit_min, hit_max);
+    const float lobe = max(-0.1875, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * sharpness;
+    return float4(clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0), 1.0);
+}
+
+// NFS_AA=fxaa: FXAA 3.11 Quality at render resolution (before upscaling), as the Vulkan present's compute pass.
+// Reads the game's TV target, writes the scan image.
+float fxaa_luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+float fxaa_l(texture2d<float, access::sample> t, sampler s, float2 p) { return fxaa_luma(t.sample(s, p, level(0)).rgb); }
+kernel void fxaa_cs(texture2d<float, access::sample> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],
+                    sampler smp [[sampler(0)]], constant uint4& size [[buffer(0)]], uint2 xy [[thread_position_in_grid]]) {
+    if (xy.x >= size.x || xy.y >= size.y) return;
+    const float2 inv = 1.0 / float2(size.zw);
+    const float2 uv = (float2(xy) + 0.5) * inv;
+    const float3 rgb_m = src.sample(smp, uv, level(0)).rgb;
+    const float lm = fxaa_luma(rgb_m);
+    const float ln = fxaa_l(src, smp, uv + float2(0.0, -inv.y)), ls = fxaa_l(src, smp, uv + float2(0.0, inv.y));
+    const float lw = fxaa_l(src, smp, uv + float2(-inv.x, 0.0)), le = fxaa_l(src, smp, uv + float2(inv.x, 0.0));
+    const float lmin = min(lm, min(min(ln, ls), min(lw, le))), lmax = max(lm, max(max(ln, ls), max(lw, le)));
+    const float lrange = lmax - lmin;
+    if (lrange < max(0.0833, lmax * 0.166)) { dst.write(float4(rgb_m, 1.0), xy); return; }
+    const float lnw = fxaa_l(src, smp, uv + float2(-inv.x, -inv.y)), lne = fxaa_l(src, smp, uv + float2(inv.x, -inv.y));
+    const float lsw = fxaa_l(src, smp, uv + float2(-inv.x, inv.y)), lse = fxaa_l(src, smp, uv + float2(inv.x, inv.y));
+    const float lns = ln + ls, lwe = lw + le;
+    const float edge_h = abs(-2.0 * lw + lnw + lsw) + abs(-2.0 * lm + lns) * 2.0 + abs(-2.0 * le + lne + lse);
+    const float edge_v = abs(-2.0 * ln + lnw + lne) + abs(-2.0 * lm + lwe) * 2.0 + abs(-2.0 * ls + lsw + lse);
+    const bool horiz = edge_h >= edge_v;
+    const float l1 = horiz ? ln : lw, l2 = horiz ? ls : le;
+    const float g1 = abs(l1 - lm), g2 = abs(l2 - lm);
+    const bool first_steep = g1 >= g2;
+    const float g_scaled = 0.25 * max(g1, g2);
+    float step_len = horiz ? inv.y : inv.x;
+    float l_local_avg;
+    if (first_steep) { step_len = -step_len; l_local_avg = 0.5 * (l1 + lm); }
+    else l_local_avg = 0.5 * (l2 + lm);
+    float2 cur = uv;
+    if (horiz) cur.y += step_len * 0.5; else cur.x += step_len * 0.5;
+    const float2 off = horiz ? float2(inv.x, 0.0) : float2(0.0, inv.y);
+    const float steps[5] = {1.0, 1.5, 2.0, 4.0, 12.0};
+    float2 uv1 = cur - off, uv2 = cur + off;
+    float d1 = fxaa_l(src, smp, uv1) - l_local_avg, d2 = fxaa_l(src, smp, uv2) - l_local_avg;
+    bool done1 = abs(d1) >= g_scaled, done2 = abs(d2) >= g_scaled;
+    for (int i = 0; i < 5 && !(done1 && done2); ++i) {
+        if (!done1) { uv1 -= off * steps[i]; d1 = fxaa_l(src, smp, uv1) - l_local_avg; done1 = abs(d1) >= g_scaled; }
+        if (!done2) { uv2 += off * steps[i]; d2 = fxaa_l(src, smp, uv2) - l_local_avg; done2 = abs(d2) >= g_scaled; }
+    }
+    const float dist1 = horiz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+    const float dist2 = horiz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+    const bool dir1 = dist1 < dist2;
+    const float dist_min = min(dist1, dist2), span = max(dist1 + dist2, 1e-6);
+    const bool good_span = ((dir1 ? d1 : d2) < 0.0) != (lm < l_local_avg);
+    const float pix_off = good_span ? (0.5 - dist_min / span) : 0.0;
+    const float l_avg = (2.0 * (lns + lwe) + (lnw + lne + lsw + lse)) * (1.0 / 12.0);
+    const float sub1 = clamp(abs(l_avg - lm) / lrange, 0.0, 1.0);
+    const float sub2 = (-2.0 * sub1 + 3.0) * sub1 * sub1;
+    const float final_off = max(pix_off, sub2 * sub2 * 0.50);
+    float2 fuv = uv;
+    if (horiz) fuv.y += final_off * step_len; else fuv.x += final_off * step_len;
+    dst.write(float4(src.sample(smp, fuv, level(0)).rgb, 1.0), xy);
+}
+)";
+
+#if __has_include(<MetalFX/MetalFX.h>)
+id<MTLTexture> make_private_tex(id<MTLDevice> dev, MTLPixelFormat fmt, uint32_t w, uint32_t h, MTLTextureUsage usage) {
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = usage;
+    return [dev newTextureWithDescriptor:td];
+}
+
+void blit_copy_2d(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, uint32_t w, uint32_t h) {
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:src
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:dst
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+}
+
+#endif
+
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+struct MvUniforms {
+    float row0[4];
+    float row1[4];
+    float row2[4];
+    float row3[4];
+    uint32_t width;
+    uint32_t height;
+    uint32_t clip_space_dx;
+    uint32_t depth_reversed;
+    float near_plane;
+    float far_plane;
+    float near_damp;
+    uint32_t src_height;
+};
+
+// 4x4 matrix inverse in double precision (Gauss-Jordan with partial pivoting).
+bool invert_mat4(const float src[16], double inv[16]) {
+    double a[4][8]{};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) a[r][c] = static_cast<double>(src[r * 4 + c]);
+        a[r][4 + r] = 1.0;
+    }
+    for (int col = 0; col < 4; ++col) {
+        int piv = col;
+        double best = std::fabs(a[col][col]);
+        for (int r = col + 1; r < 4; ++r) {
+            const double v = std::fabs(a[r][col]);
+            if (v > best) {
+                best = v;
+                piv = r;
+            }
+        }
+        if (best < 1e-12) return false;
+        if (piv != col) {
+            for (int c = 0; c < 8; ++c) std::swap(a[col][c], a[piv][c]);
+        }
+        const double inv_p = 1.0 / a[col][col];
+        for (int c = col; c < 8; ++c) a[col][c] *= inv_p;
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) continue;
+            const double f = a[r][col];
+            if (f == 0.0) continue;
+            for (int c = col; c < 8; ++c) a[r][c] -= f * a[col][c];
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) inv[r * 4 + c] = a[r][4 + c];
+    }
+    return true;
+}
+
+// Row-vector reprojection matrix M = inv(cur_vp) * prev_vp so prev_clip = cur_clip * M.
+bool build_reproj_matrix(const float cur_vp[16], const float prev_vp[16], MvUniforms& u) {
+    double inv_cur[16];
+    if (!invert_mat4(cur_vp, inv_cur)) return false;
+    float out[16];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            double s = 0.0;
+            for (int k = 0; k < 4; ++k) s += inv_cur[r * 4 + k] * static_cast<double>(prev_vp[k * 4 + c]);
+            if (!std::isfinite(s)) return false;
+            out[r * 4 + c] = static_cast<float>(s);
+        }
+    }
+    std::memcpy(u.row0, &out[0], 16);
+    std::memcpy(u.row1, &out[4], 16);
+    std::memcpy(u.row2, &out[8], 16);
+    std::memcpy(u.row3, &out[12], 16);
+    return true;
+}
+
+static const char* kInterpShadersMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct MvUniforms {
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    float4 row3;
+    uint width;
+    uint height;
+    uint clip_space_dx;
+    uint depth_reversed;
+    float near_plane;
+    float far_plane;
+    float near_damp;
+    uint src_height;
+};
+
+vertex float4 nfs_depth_vs(uint vid [[vertex_id]]) {
+    float2 p = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);
+    return float4(p, 0.0f, 1.0f);
+}
+
+fragment float4 nfs_resample_fs(float4 pos [[position]],
+                                texture2d<float, access::sample> src [[texture(0)]],
+                                constant float2& inv_dst [[buffer(0)]]) {
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    return src.sample(lin, pos.xy * inv_dst);
+}
+
+struct DepthOut {
+    float d [[depth(any)]];
+};
+
+fragment DepthOut nfs_depth_fs(float4 pos [[position]],
+                               depth2d<float, access::read> src_depth [[texture(0)]],
+                               constant MvUniforms& u [[buffer(0)]]) {
+    const uint sw = src_depth.get_width();
+    const uint sh = src_depth.get_height();
+    const uint full_h = max(u.src_height, 1u);
+    const uint sx = min(uint(pos.x * float(sw) / max(1.0f, float(u.width))), sw - 1u);
+    float d = 1.0f;
+    if (sh < full_h && (full_h - sh) <= 64u) {
+        // NFS MW U renders 704 active rows centered in a 720-row scan buffer (8-line bars).
+        const float src_y = pos.y * float(full_h) / max(1.0f, float(u.height));
+        const float bar = float(full_h - sh) * 0.5f;
+        const int sy = int(floor(src_y - bar));
+        if (sy >= 0 && sy < int(sh)) d = src_depth.read(uint2(sx, uint(sy)));
+    } else {
+        const uint sy = min(uint(pos.y * float(sh) / max(1.0f, float(u.height))), sh - 1u);
+        d = src_depth.read(uint2(sx, sy));
+    }
+    DepthOut o;
+    o.d = saturate(d);
+    return o;
+}
+
+kernel void nfs_mv_cs(depth2d<float, access::read> depth_tex [[texture(0)]],
+                      texture2d<float, access::write> motion_tex [[texture(1)]],
+                      constant MvUniforms& u [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= u.width || gid.y >= u.height) return;
+    const float d = depth_tex.read(gid);
+    const float u_cur = (float(gid.x) + 0.5f) / float(u.width);
+    const float v_cur = (float(gid.y) + 0.5f) / float(u.height);
+    const float ndc_x = u_cur * 2.0f - 1.0f;
+    const float ndc_y = 1.0f - v_cur * 2.0f;
+    const float ndc_z = (u.clip_space_dx != 0u) ? d : (d * 2.0f - 1.0f);
+    const float4 prev_clip = u.row0 * ndc_x + u.row1 * ndc_y + u.row2 * ndc_z + u.row3;
+    float2 mv = float2(0.0f);
+    if (abs(prev_clip.w) > 1e-6f) {
+        const float2 prev_ndc = prev_clip.xy / prev_clip.w;
+        const float prev_u = prev_ndc.x * 0.5f + 0.5f;
+        const float prev_v = 0.5f - prev_ndc.y * 0.5f;
+        // MetalFX backward motion vectors in pixels: previous_pixel - current_pixel.
+        mv = float2((prev_u - u_cur) * float(u.width), (prev_v - v_cur) * float(u.height));
+        const float2 lim = float2(float(u.width), float(u.height));
+        mv = clamp(mv, -lim, lim);
+        if (!isfinite(mv.x) || !isfinite(mv.y)) mv = float2(0.0f);
+    }
+    if (u.near_damp > 0.0f) {
+        const float d_std = (u.depth_reversed != 0u) ? (1.0f - d) : d;
+        const float n = u.near_plane;
+        const float f = u.far_plane;
+        float z_view;
+        if (u.clip_space_dx != 0u) {
+            z_view = (n * f) / max(1e-5f, f - d_std * (f - n));
+        } else {
+            const float z_ndc = d_std * 2.0f - 1.0f;
+            z_view = (2.0f * n * f) / max(1e-5f, f + n - z_ndc * (f - n));
+        }
+        // Smoothly damp false radial camera MVs on the chase-cam player car (z <= near_damp m)
+        // from 0 at <= 0.70*near_damp up to 1 at >= near_damp.
+        mv *= smoothstep(u.near_damp * 0.70f, u.near_damp, z_view);
+    }
+    motion_tex.write(float4(mv, 0.0f, 0.0f), gid);
+}
+)MSL";
+
+void copy_or_resample_2d(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> resample_pso, id<MTLTexture> src,
+                         id<MTLTexture> dst) {
+    if (src.width == dst.width && src.height == dst.height) {
+        blit_copy_2d(cb, src, dst, static_cast<uint32_t>(dst.width), static_cast<uint32_t>(dst.height));
+        return;
+    }
+    if (resample_pso == nil) return;
+    MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = dst;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> ren = [cb renderCommandEncoderWithDescriptor:rpd];
+    [ren setRenderPipelineState:resample_pso];
+    [ren setFragmentTexture:src atIndex:0];
+    const float inv_dst[2] = {1.0f / static_cast<float>(dst.width), 1.0f / static_cast<float>(dst.height)};
+    [ren setFragmentBytes:inv_dst length:sizeof(inv_dst) atIndex:0];
+    [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [ren endEncoding];
+}
+
+#endif
+
+class Renderer final : public Backend {
+public:
+    Renderer() {
+        device_ = MTLCreateSystemDefaultDevice();
+        if (device_ == nil) fatal("Metal: no GPU device");
+        queue_ = [device_ newCommandQueue];
+        queue_.label = @"ttt2 gpu";
+        const char* scale_env = std::getenv("TTT2_SCALE");
+        if (const float sub = nfs_sub1_scale(scale_env); sub > 0.0f) {
+            scale_ = sub;
+        } else if ((scale_env == nullptr || scale_env[0] == '\0') && nfs_metalfx_preset_scale() > 0.0f) {
+            scale_ = nfs_metalfx_preset_scale();
+        } else if (const float chosen = host::display::active().scale; chosen > 0) {
+            scale_ = chosen;
+        } else {
+            uint32_t dw = 0, dh = 0;
+            host::display_size(dw, dh);
+            scale_ = host::display::auto_scale(dh);
+        }
+        nfs_aspect_scales(scale_, scale_x_, scale_y_);
+        compiler_ = shaderc_compiler_initialize();
+        init_guest_memory();
+        init_presentation();
+        warm_shader_cache();
+        draws_on_ = std::getenv("NFS_METAL_NO_DRAWS") == nullptr;
+        std::fprintf(stderr, "ttt2: GPU: native Metal on %s, rendering at %ux%u (milestone 3: draws, textures; no "
+                             "surface copies, shadows or write-backs yet)\n",
+                     device_.name.UTF8String, scaled(1280, scale_x_), scaled(720, scale_y_));
+        window_start_ = now_seconds();
+    }
+
+    const char* name() const override { return "Metal (native)"; }
+
+    // ------------------------------------------------------------------ draws
+    void draw(const Registers& regs, const Draw& d) override;
+
+    void clear_color(const Registers&, const gx2::ColorBuffer& buffer, const float rgba[4]) override {
+        Target* t = color_target(buffer);
+        if (t == nullptr) return;
+        if (hidden_drc(t) || (t->cube_face && reuse_cube(t))) return;
+        if (pass_uses(t)) end_pass("clear");
+        t->pending_clear = true;
+        t->clear_color = MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
+        t->written = ++events_;
+        note_written(t);
+        ++clears_;
+    }
+
+    void clear_depth_stencil(const Registers&, const gx2::DepthBuffer& buffer, uint32_t flags, float depth,
+                             uint32_t stencil) override {
+        Target* t = depth_target(buffer);
+        if (t == nullptr) return;
+        const bool d = (flags & 1) != 0, s = (flags & 2) != 0 && has_stencil(t->texture.pixelFormat);
+        if (!d && !s) return;
+        if (t->cube_depth && !t->shared_depth && reuse_cube(t)) return;
+        if (pass_uses(t)) end_pass();
+        t->pending_clear = true;
+        if (d) {
+            t->clear_depth = true;
+            t->clear_depth_value = std::clamp(depth, 0.0f, 1.0f);
+        }
+        if (s) {
+            t->clear_stencil = true;
+            t->clear_stencil_value = stencil & 0xFF;
+        }
+        t->written = ++events_;
+        ++clears_;
+    }
+
+    // Target to target (gpu/vulkan/targets.cpp); copies of memory no target holds are not done yet.
+    void copy_surface(const gx2::Surface& src, uint32_t src_level, uint32_t src_slice, const gx2::Surface& dst,
+                      uint32_t dst_level, uint32_t dst_slice) override {
+        ++copies_;
+        uint32_t sb, ss, si, db, ds, di;
+        surface_level_registers(src, src_level, sb, ss, si);
+        surface_level_registers(dst, dst_level, db, ds, di);
+        const bool src_depth = (src.use & gx2::surface_use::kDepthBuffer) != 0;
+        Target* from = find_target(strip_swizzle(sb << 8, (si >> 8) & 0xF), src.format, src_depth);
+        if (from == nullptr) {
+            report_once("surface copy from memory (not done yet), fmt", src.format);
+            return;
+        }
+        if (src_slice != 0 || dst_slice != 0) {
+            report_once("surface copy of a slice (not done yet), fmt", src.format);
+            return;
+        }
+        Target* to = src_depth ? depth_target(db, ds, db_format_of(dst.format) | field(gx2::surface_info(dst, dst_level).tile_mode, 15, 4))
+                               : color_target(db, ds, di);
+        if (to == nullptr) return;
+        if (src_depth) copy_target_region(*from, *to, from->pitch, from->height, "copy_surface");
+        else copy_target_region(*from, *to, std::max(1u, src.width >> src_level), std::max(1u, src.height >> src_level), "copy_surface");
+    }
+    void resolve_color(const gx2::ColorBuffer& src, const gx2::Surface& dst, uint32_t dst_level, uint32_t) override {
+        ++copies_;
+        Target* from = color_target(src);
+        if (from == nullptr) return;
+        uint32_t db, ds, di;
+        surface_level_registers(dst, dst_level, db, ds, di);
+        if (Target* to = color_target(db, ds, di)) copy_target_region(*from, *to, src.surface.width, src.surface.height, "resolve_color");
+    }
+    void expand_depth(const gx2::DepthBuffer&) override {}
+    void convert_depth(const gx2::DepthBuffer& src, const gx2::Surface& dst, uint32_t dst_level, uint32_t) override {
+        ++copies_;
+        Target* from = depth_target(src);
+        if (from == nullptr) return;
+        const gx2::SurfaceInfo li = gx2::surface_info(dst, dst_level);
+        const uint32_t base = view_address(dst, dst_level) >> 8;
+        const uint32_t size = field(li.pitch / 8 - 1, 0, 10) | field(li.pitch * li.height / 64 - 1, 10, 20);
+        if (Target* to = depth_target(base, size, db_format_of(dst.format) | field(li.tile_mode, 15, 4))) {
+            copy_target_region(*from, *to, src.surface.width, src.surface.height, "convert_depth");
+        }
+    }
+
+    void copy_to_scan_buffer(const gx2::ColorBuffer& buffer, uint32_t scan_target) override {
+        const int index = scan_target == gx2::kScanDrc ? 1 : 0;
+        Target* t = color_target(buffer);
+        if (t == nullptr) return;
+        if (index == 1 && skip_drc_) {
+            drc_target_ = t;
+            if (hidden_drc(t)) return;
+        }
+        flush_clear(t);
+        const uint32_t width = std::min<uint32_t>(scaled(buffer.surface.width, t->scale_x), t->texture.width);
+        const uint32_t height = std::min<uint32_t>(scaled(buffer.surface.height, t->scale_y), t->texture.height);
+        __strong id<MTLTexture>& scan = scan_[index];
+        if (scan == nil || scan.width != width || scan.height != height || scan.pixelFormat != t->texture.pixelFormat) {
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t->texture.pixelFormat
+                                                                                         width:width
+                                                                                        height:height
+                                                                                     mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead |
+                      (index == 0 && fxaa_ && fxaa_writable(t->texture.pixelFormat) ? MTLTextureUsageShaderWrite : 0);
+            d.storageMode = MTLStorageModePrivate;
+            scan = [device_ newTextureWithDescriptor:d];
+        }
+        if (index == 0 && fxaa_ && scan && fxaa_writable(scan.pixelFormat) && !(scan.usage & MTLTextureUsageShaderWrite)) {
+            scan = nil; // made again with ShaderWrite
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t->texture.pixelFormat
+                                                                                         width:width height:height mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            d.storageMode = MTLStorageModePrivate;
+            if (display_format(d.pixelFormat) != d.pixelFormat) d.usage |= MTLTextureUsagePixelFormatView;
+            scan = [device_ newTextureWithDescriptor:d];
+        }
+        id<MTLBlitCommandEncoder> blit = blit_encoder("scan copy");
+        if (index == 0 && scan && blit) new_tv_scan_ = true;
+        if (index == 0) {
+            tv_targets_.insert(t);
+            pre_hud_scan_valid_ = false;
+            if (pre_hud_valid_ && t == tv_active_ && pre_hud_ && blit && pre_hud_.width >= width && pre_hud_.height >= height) {
+                if (pre_hud_scan_ == nil || pre_hud_scan_.width != width || pre_hud_scan_.height != height ||
+                    pre_hud_scan_.pixelFormat != t->texture.pixelFormat) {
+                    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t->texture.pixelFormat
+                                                                                                 width:width height:height mipmapped:NO];
+                    d.usage = MTLTextureUsageShaderRead |
+                              (fxaa_ && fxaa_writable(t->texture.pixelFormat) ? MTLTextureUsageShaderWrite : 0);
+                    d.storageMode = MTLStorageModePrivate;
+                    if (display_format(d.pixelFormat) != d.pixelFormat) d.usage |= MTLTextureUsagePixelFormatView;
+                    pre_hud_scan_ = [device_ newTextureWithDescriptor:d];
+                }
+                if (fxaa_copy(pre_hud_, pre_hud_scan_, width, height)) {
+                    blit = blit_encoder("scan copy"); // (FXAA ended the blit encoder)
+                } else {
+                    [blit copyFromTexture:pre_hud_ sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(width, height, 1) toTexture:pre_hud_scan_ destinationSlice:0
+                         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                }
+                pre_hud_scan_valid_ = pre_hud_scan_ != nil;
+            }
+        }
+        if (index == 0 && fxaa_copy(t->texture, scan, width, height)) return;
+        [blit copyFromTexture:t->texture
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(width, height, 1)
+                    toTexture:scan
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+
+    void swap() override {
+        present();
+        tv_scene_written_ = false;
+        tv_active_ = nullptr;
+        pre_hud_valid_ = false;
+        previous_growth_.swap(frame_growth_);
+        frame_growth_.clear();
+        last_logical_ = {};
+        ++frames_; ++total_frames_;
+        ++frame_number_;
+        const double t = now_seconds();
+        if (t - window_start_ >= 10.0) {
+            const double n = std::max<uint64_t>(frames_, 1);
+            if (std::getenv("NFS_METAL_PASS_STATS"))
+                std::fprintf(stderr, "ttt2: gpu: skipped %.1f cube and %.1f DRC draws/frame, %llu native shader warm hits total\n",
+                             cube_skips_ / n, drc_skips_ / n, static_cast<unsigned long long>(warm_hits_));
+            cube_skips_ = drc_skips_ = 0;
+            if (interp_requested_) {
+                std::fprintf(stderr, "ttt2: GPU: native present queued %llu real, %llu generated in %.1f s\n",
+                             (unsigned long long)real_presents_, (unsigned long long)extra_presents_, t - window_start_);
+                if (shown_) std::fprintf(stderr, "ttt2: GPU: native display %.1f real/s + %.1f generated/s\n",
+                                         shown_->real.exchange(0) / (t - window_start_),
+                                         shown_->generated.exchange(0) / (t - window_start_));
+                if (shown_) {
+                    std::lock_guard lock(shown_->m);
+                    const uint64_t* b = shown_->bins;
+                    std::fprintf(stderr, "ttt2: GPU: native pacing: <12ms %llu, ~16.7 %llu, 21-29 %llu, ~33 %llu, >38 %llu; max %.1f ms%c",
+                                 (unsigned long long)b[0], (unsigned long long)b[1], (unsigned long long)b[2],
+                                 (unsigned long long)b[3], (unsigned long long)b[4], shown_->max_gap, 10);
+                    std::fill(std::begin(shown_->bins), std::end(shown_->bins), 0);
+                    shown_->max_gap = 0;
+                }
+                if (shown_) std::fprintf(stderr, "ttt2: GPU: native interpolation missing fresh camera %llu, missing scene depth %llu, HUD layer %llu/%llu\n",
+                                         (unsigned long long)missing_camera_, (unsigned long long)missing_depth_,
+                                         (unsigned long long)hud_frames_, (unsigned long long)(hud_frames_ + nohud_frames_));
+            }
+            if (real_presents_) {
+                std::fprintf(stderr, "ttt2: GPU: present CPU ms/frame: drawable1 %.2f, interpolate %.2f, drawable2 %.2f, final flush %.2f, total present %.2f%c",
+                             present_wait_[0] * 1000 / real_presents_, present_wait_[1] * 1000 / real_presents_,
+                             present_wait_[2] * 1000 / real_presents_, present_wait_[3] * 1000 / real_presents_,
+                             present_wait_[4] * 1000 / real_presents_, 10);
+            }
+            for (double& w : present_wait_) w = 0;
+            real_presents_ = extra_presents_ = 0;
+            missing_camera_ = missing_depth_ = hud_frames_ = nohud_frames_ = 0;
+            if ((copy_alias_ || shadow_atlas_on_) && std::getenv("NFS_METAL_PASS_STATS")) {
+                std::fprintf(stderr, "ttt2: gpu: target aliases %.1f, preserving detaches %.1f, shadow band passes %.1f, band in/out %.1f/%.1f per frame\n",
+                             shared_copies_ / n, preserved_copies_ / n, band_passes_ / n, bands_in_ / n, bands_out_ / n);
+            }
+            shared_copies_ = preserved_copies_ = band_passes_ = bands_in_ = bands_out_ = 0;
+            std::fprintf(stderr,
+                         "ttt2: gpu: %.1f frames/s, %.0f draws per frame (%.0f skipped), %.0f clears (+%.0f DMA), %.0f copies, "
+                         "%.1f passes, %zu targets, %zu textures, %zu shaders, %zu pipelines; %.1f ms GPU busy per "
+                         "frame (native Metal)\n",
+                         frames_ / (t - window_start_), draws_ / n, skipped_ / n, clears_ / n, dma_clears_ / n, copies_ / n, passes_ / n,
+                         targets_.size(), textures_.size(), shaders_by_glsl_.size(), pipelines_.size(),
+                         gpu_busy_seconds_.exchange(0.0) * 1000.0 / n);
+            {
+                std::lock_guard l(union_->m);
+                std::fprintf(stderr, "ttt2: gpu: %.1f ms GPU running per frame (overlap counted once)%c", union_->total * 1000.0 / n, 10);
+                union_->total = 0;
+            }
+            if (std::getenv("NFS_METAL_PASS_STATS")) {
+                std::string line = "ttt2: gpu: passes end per frame:";
+                for (auto& [why, count] : pass_ends_) {
+                    char b[96];
+                    std::snprintf(b, sizeof(b), " %s %.1f;", why.c_str(), count / n);
+                    line += b;
+                }
+                std::fprintf(stderr, "%s%c", line.c_str(), 10);
+            }
+            pass_ends_.clear();
+            if (std::getenv("NFS_METAL_PASS_STATS")) {
+                std::string line = "ttt2: gpu: pass ends MB stored per frame (and >=1024 wide):";
+                for (auto& [why, b] : pass_end_bytes_) {
+                    char t[112];
+                    std::snprintf(t, sizeof(t), " %s %.1f MB (%.1f);", why.c_str(), b / n / 1e6, big_pass_ends_[why] / n);
+                    line += t;
+                }
+                std::fprintf(stderr, "%s%c", line.c_str(), 10);
+            }
+            pass_end_bytes_.clear();
+            big_pass_ends_.clear();
+            if (std::getenv("NFS_METAL_PASS_STATS"))
+                std::fprintf(stderr, "ttt2: gpu: wide layout subset=%d predict=%d kept %.1f/frame, predicted openings %llu, candidates %llu, PSO fallbacks %llu (%llu frames)\n",
+                             subset_on_, predict_on_, wide_kept_ / n, (unsigned long long)wide_predicted_,
+                             (unsigned long long)prediction_candidates_, (unsigned long long)prediction_fallbacks_,
+                             (unsigned long long)frames_);
+            prediction_candidates_ = prediction_fallbacks_ = 0;
+            wide_kept_ = wide_predicted_ = 0;
+            if (!copytex_counts_.empty()) {
+                std::string line = "ttt2: gpu: target copies per frame:";
+                for (auto& [a, c] : copytex_counts_) {
+                    char b[64];
+                    std::snprintf(b, sizeof(b), " %08X %.1f;", a, c / n);
+                    line += b;
+                }
+                std::fprintf(stderr, "%s%c", line.c_str(), 10);
+                copytex_counts_.clear();
+            }
+            window_start_ = t;
+            frames_ = draws_ = skipped_ = clears_ = copies_ = passes_ = dma_clears_ = 0;
+        }
+    }
+
+    void invalidate(uint32_t address, uint32_t size, uint32_t coherency_flags) override {
+        if (size == 0 || !(coherency_flags & (1u << 23)) || size >= 0x80000000u) return;
+        mark_textures_dirty(address, uint64_t{address} + size);
+    }
+    void textures_dirty(uint32_t address, uint32_t size) override {
+        if (size != 0) mark_textures_dirty(address, uint64_t{address} + size);
+    }
+    // NFS clears its G-buffer, light buffers and shadow maps with DMA fills, not GX2 clears: the targets a fill
+    // covers take its value, in command order (gpu/vulkan/targets.cpp dma_fill).
+    void dma_fill(uint32_t address, uint32_t value, uint32_t size) override {
+        note_cpu_write(address, size, false);
+        static const bool off = std::getenv("NFS_METAL_NO_DMA_CLEAR") != nullptr;
+        if (off) return;
+        const uint64_t end = uint64_t{address} + size;
+        const uint32_t word = __builtin_bswap32(value);
+        const auto half = [](uint32_t h) -> double {
+            const uint32_t sgn = (h >> 15) & 1, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+            const double v = e == 0 ? std::ldexp(static_cast<double>(m), -24)
+                             : e == 31 ? (m ? NAN : INFINITY)
+                                       : std::ldexp(static_cast<double>(m | 0x400), static_cast<int>(e) - 25);
+            return sgn ? -v : v;
+        };
+        const auto small = [](uint32_t bits, uint32_t mb) -> double {
+            const uint32_t e = bits >> mb, m = bits & ((1u << mb) - 1);
+            if (e == 0) return std::ldexp(static_cast<double>(m), -14 - static_cast<int>(mb));
+            if (e == 31) return m ? double(NAN) : double(INFINITY);
+            return std::ldexp(static_cast<double>(m | (1u << mb)), static_cast<int>(e) - 15 - static_cast<int>(mb));
+        };
+        const auto srgb = [](double c) { return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); };
+        for (auto& tp : targets_) {
+            Target* t = tp.get();
+            if (t->address < address || t->end > end) continue;
+            const MTLPixelFormat pf = t->texture.pixelFormat;
+            bool ok = true;
+            if (t->depth) {
+                double depth = 1;
+                uint32_t stencil = 0;
+                if (pf == MTLPixelFormatDepth16Unorm) depth = (word & 0xFFFF) / 65535.0;
+                else if (pf == MTLPixelFormatDepth32Float_Stencil8) {
+                    depth = (word >> 8) / 16777215.0;
+                    stencil = word & 0xFF;
+                } else if (pf == MTLPixelFormatDepth32Float) depth = std::bit_cast<float>(word);
+                else ok = false;
+                if (!ok) continue;
+                if (pass_uses(t)) end_pass("dma fill");
+                t->pending_clear = true;
+                t->clear_depth = true;
+                t->clear_depth_value = std::clamp(depth, 0.0, 1.0);
+                t->clear_stencil = has_stencil(pf);
+                t->clear_stencil_value = stencil;
+            } else {
+                double c[4] = {0, 0, 0, 0};
+                const auto byte = [&](int i) { return ((word >> (8 * i)) & 0xFF) / 255.0; };
+                switch (pf) {
+                case MTLPixelFormatRGBA8Unorm: for (int i = 0; i < 4; ++i) c[i] = byte(i); break;
+                case MTLPixelFormatRGBA8Unorm_sRGB:
+                    for (int i = 0; i < 3; ++i) c[i] = srgb(byte(i));
+                    c[3] = byte(3);
+                    break;
+                case MTLPixelFormatRG11B10Float:
+                    c[0] = small(word & 0x7FF, 6);
+                    c[1] = small((word >> 11) & 0x7FF, 6);
+                    c[2] = small(word >> 22, 5);
+                    c[3] = 1;
+                    break;
+                case MTLPixelFormatRGBA16Float:
+                    c[0] = c[2] = half(word & 0xFFFF);
+                    c[1] = c[3] = half(word >> 16);
+                    break;
+                case MTLPixelFormatRG16Float:
+                    c[0] = half(word & 0xFFFF);
+                    c[1] = half(word >> 16);
+                    break;
+                case MTLPixelFormatR32Float: c[0] = std::bit_cast<float>(word); break;
+                case MTLPixelFormatR32Uint: c[0] = word; break;
+                default:
+                    ok = word == 0 || word == 0xFFFFFFFFu;
+                    if (word == 0xFFFFFFFFu) c[0] = c[1] = c[2] = c[3] = 1;
+                    break;
+                }
+                if (!ok) {
+                    report_once("DMA fill over a target of a format not converted, value", value);
+                    continue;
+                }
+                if (pass_uses(t)) end_pass("dma fill");
+                t->pending_clear = true;
+                t->clear_color = MTLClearColorMake(c[0], c[1], c[2], c[3]);
+            }
+            t->written = ++events_;
+            note_written(t);
+            ++dma_clears_;
+        }
+    }
+
+    void cpu_invalidated(uint32_t address, uint32_t size) override { note_cpu_write(address, size, true); }
+    void cpu_wrote(uint32_t address, uint32_t size) override { note_cpu_write(address, size, false); }
+
+    void sync() override { wait_for(flush()); }
+
+    // Write-backs whose copies finished: into guest memory, tiled as the title laid the target out.
+    void retired(uint64_t value) override {
+        for (;;) {
+            WriteBack w;
+            {
+                std::lock_guard lock(write_back_mutex_);
+                if (write_backs_.empty() || write_backs_.front().value > value) return;
+                w = write_backs_.front();
+                write_backs_.pop_front();
+            }
+            if (guest_memory_committed(w.address, w.bytes)) {
+                TiledLevel level{};
+                level.data = guest_pointer(w.address);
+                level.base256b = w.base_reg;
+                level.tile_mode = w.tile_mode;
+                level.bpp = w.bpp;
+                level.pitch = w.pitch;
+                level.height = w.height;
+                level.slices = 1;
+                level.samples = 1;
+                tile(level, w.pitch, w.height, 0, 1, static_cast<const uint8_t*>(w.buffer.contents));
+            }
+            std::lock_guard lock(write_back_mutex_);
+            write_back_free_.push_back(w.buffer);
+        }
+    }
+
+    // Uploads to textures the current command buffer has not touched go into a command buffer committed just
+    // before it: same result (nothing earlier in this one reads them), and they no longer end its render pass.
+    id<MTLCommandBuffer> early_ = nil;
+    id<MTLBlitCommandEncoder> early_blit_ = nil;
+    uint64_t early_uploads_ = 0;
+    id<MTLBlitCommandEncoder> early_blit() {
+        if (early_blit_ == nil) {
+            if (early_ == nil) early_ = [queue_ commandBuffer];
+            early_blit_ = [early_ blitCommandEncoder];
+        }
+        return early_blit_;
+    }
+    void commit_early() {
+        if (early_ == nil) return;
+        [early_blit_ endEncoding];
+        early_blit_ = nil;
+        std::atomic<double>* busy = &gpu_busy_seconds_;
+        UnionBusy* ub = union_.get();
+        [early_ addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            const double s = done.GPUEndTime - done.GPUStartTime;
+            if (s > 0 && s < 1) {
+                double old = busy->load();
+                while (!busy->compare_exchange_weak(old, old + s)) {}
+            }
+            { std::lock_guard l(ub->m); const double a = std::max(done.GPUStartTime, ub->last_end); if (done.GPUEndTime > a && done.GPUEndTime - a < 1) ub->total += done.GPUEndTime - a; ub->last_end = std::max(ub->last_end, done.GPUEndTime); }
+        }];
+        [early_ commit];
+        early_ = nil;
+    }
+
+    uint64_t flush() override {
+        if (static const char* tf = std::getenv("NFS_METAL_TRACE_FLUSH"); tf && frame_number_ == uint64_t(std::atoll(tf)) && cmd_ != nil) {
+            void* bt[8];
+            const int n = backtrace(bt, 8);
+            char** names = backtrace_symbols(bt, n);
+            std::fprintf(stderr, "flushtrace f%llu draws %llu pass %s:%c", (unsigned long long)frame_number_, (unsigned long long)draws_,
+                         pass_ ? "open" : "none", 10);
+            for (int i = 1; i < n && names; ++i) std::fprintf(stderr, "   %s%c", names[i], 10);
+            std::free(names);
+        }
+        copy_write_backs();
+        end_encoders();
+        commit_early();
+        if (cmd_ != nil) {
+            const uint64_t value = ++submitted_;
+            id<MTLCommandBuffer> c = cmd_;
+            cmd_ = nil;
+            std::atomic<double>* busy = &gpu_busy_seconds_;
+            UnionBusy* ub = union_.get();
+            std::atomic<uint64_t>* completed = &completed_;
+            [c addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                const double s = done.GPUEndTime - done.GPUStartTime;
+                if (s > 0 && s < 1) {
+                    double old = busy->load();
+                    while (!busy->compare_exchange_weak(old, old + s)) {}
+                }
+                { std::lock_guard l(ub->m); const double a = std::max(done.GPUStartTime, ub->last_end); if (done.GPUEndTime > a && done.GPUEndTime - a < 1) ub->total += done.GPUEndTime - a; ub->last_end = std::max(ub->last_end, done.GPUEndTime); }
+                uint64_t prev = completed->load();
+                while (prev < value && !completed->compare_exchange_weak(prev, value)) {}
+                if (done.status == MTLCommandBufferStatusError) {
+                    static int said = 0;
+                    if (said++ < 5) {
+                        std::fprintf(stderr, "ttt2: gpu: Metal command buffer failed: %s\n",
+                                     done.error.localizedDescription.UTF8String);
+                    }
+                }
+            }];
+            [c commit];
+            std::lock_guard lock(in_flight_mutex_);
+            in_flight_.push_back({value, c});
+            while (in_flight_.size() > 64) in_flight_.pop_front();
+        }
+        return submitted_;
+    }
+
+    void wait_for(uint64_t value) override {
+        if (completed_.load() >= value) return;
+        id<MTLCommandBuffer> c = nil;
+        {
+            std::lock_guard lock(in_flight_mutex_);
+            for (auto it = in_flight_.rbegin(); it != in_flight_.rend(); ++it) {
+                if (it->first <= value) {
+                    c = it->second;
+                    break;
+                }
+            }
+        }
+        if (c != nil) [c waitUntilCompleted];
+    }
+
+private:
+    // --------------------------------------------------------------- commands
+    id<MTLCommandBuffer> cmd() {
+        if (cmd_ == nil) cmd_ = [queue_ commandBuffer];
+        return cmd_;
+    }
+    id<MTLBlitCommandEncoder> blit_encoder(const char* why = "blit") {
+        end_pass(why);
+        if (blit_ == nil) {
+            if (time_buffer_ != nil && total_frames_ == time_frame_req_ && timed_.size() < 1024) {
+                MTLBlitPassDescriptor* bd = [MTLBlitPassDescriptor blitPassDescriptor];
+                TimedPass tp;
+                tp.sample = static_cast<uint32_t>(timed_.size() * 4);
+                tp.label = std::string("BLIT ") + why;
+                tp.blit = true;
+                bd.sampleBufferAttachments[0].sampleBuffer = time_buffer_;
+                bd.sampleBufferAttachments[0].startOfEncoderSampleIndex = tp.sample;
+                bd.sampleBufferAttachments[0].endOfEncoderSampleIndex = tp.sample + 1;
+                timed_.push_back(std::move(tp));
+                blit_ = [cmd() blitCommandEncoderWithDescriptor:bd];
+            } else {
+                blit_ = [cmd() blitCommandEncoder];
+            }
+        }
+        return blit_;
+    }
+    void end_blit() {
+        if (blit_ != nil) {
+            [blit_ endEncoding];
+            blit_ = nil;
+        }
+    }
+    std::unordered_map<std::string, uint64_t> pass_ends_;
+    std::unordered_map<uint32_t, uint64_t> copytex_counts_;
+    uint64_t total_frames_ = 0;
+    bool timing_pass_ = false;
+    // NFS_METAL_PASS_TIME=<frame>: GPU time of every render pass of that frame (stage-boundary timestamps).
+    struct TimedPass {
+        std::string label;
+        uint32_t sample = 0;
+        uint64_t draws_start = 0, draws = 0;
+        bool blit = false;
+    };
+    uint64_t time_frame_req_ = UINT64_MAX;
+    id<MTLCounterSampleBuffer> time_buffer_ = nil;
+    std::vector<TimedPass> timed_;
+    uint64_t time_frame_ = 0;
+    bool time_reported_ = false;
+    void report_pass_times() {
+        NSData* data = [time_buffer_ resolveCounterRange:NSMakeRange(0, timed_.size() * 4)];
+        if (data == nil) {
+            std::fprintf(stderr, "ttt2: gpu: pass times: resolve failed%c", 10);
+            return;
+        }
+        const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+        struct Row { double t, v, f0, f1; const TimedPass* p; };
+        std::vector<Row> rows;
+        double total = 0, vtotal = 0, first = 0, last = 0;
+        for (const TimedPass& tp : timed_) {
+            auto ok = [](uint64_t v) { return v != MTLCounterErrorValue && v != 0; };
+            const uint64_t vs = ts[tp.sample].timestamp, ve = ts[tp.sample + 1].timestamp;
+            const uint64_t fs = ts[tp.sample + 2].timestamp, fe = ts[tp.sample + 3].timestamp;
+            // Fragment work only (vertex work of later passes runs early, overlapping); vertex if no fragments.
+            const double t = tp.blit ? (ok(vs) && ok(ve) && ve > vs ? double(ve - vs) : 0) : ok(fs) && ok(fe) && fe > fs ? double(fe - fs) : ok(vs) && ok(ve) && ve > vs ? double(ve - vs) : 0;
+            const double v = !tp.blit && ok(vs) && ok(ve) && ve > vs ? double(ve - vs) : 0;
+            const double a = ok(vs) ? double(vs) : ok(fs) ? double(fs) : 0, b = ok(fe) ? double(fe) : ok(ve) ? double(ve) : 0;
+            if (a > 0 && (first == 0 || a < first)) first = a;
+            if (b > last) last = b;
+            rows.push_back({t, v, a, b, &tp});
+            total += t;
+            vtotal += v;
+        }
+        std::fprintf(stderr, "ttt2: gpu: pass times, frame %llu: %zu passes, sum %.0f ticks, vertex sum %.3f ms, span first..last %.3f ms%c", (unsigned long long)time_frame_, rows.size(), total, vtotal / 1e6, (last - first) / 1e6, 10);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            std::fprintf(stderr, "passtime %3zu %5.1f%% %7.3f ms %6llu draws %s | v %.3f at %.3f..%.3f%c", i, total > 0 ? 100 * rows[i].t / total : 0, rows[i].t / 1e6,
+                         (unsigned long long)rows[i].p->draws, rows[i].p->label.c_str(), rows[i].v / 1e6,
+                         first > 0 && rows[i].f0 > 0 ? (rows[i].f0 - first) / 1e6 : -1.0, first > 0 && rows[i].f1 > 0 ? (rows[i].f1 - first) / 1e6 : -1.0, 10);
+        }
+    }
+    std::unordered_map<std::string, uint64_t> pass_end_bytes_, big_pass_ends_;
+    void end_pass(const char* why = "other") {
+        if (pass_ != nil) {
+            ++pass_ends_[why];
+            if (!timed_.empty() && timing_pass_ && !timed_.back().blit) {
+                timed_.back().draws = draws_ - timed_.back().draws_start;
+                timed_.back().label += std::string(" end:") + why;
+                timing_pass_ = false;
+            }
+            {
+                uint64_t bytes = 0; // what the tile memory stores back (and the next pass loads) for this pass
+                for (const Target* a : pass_targets_.colors)
+                    if (a) bytes += uint64_t{pass_width_} * pass_height_ * vk::color_format(a->format).bytes;
+                if (pass_targets_.depth) bytes += uint64_t{pass_width_} * pass_height_ * 4;
+                pass_end_bytes_[why] += bytes;
+                if (pass_width_ >= 1024) ++big_pass_ends_[why];
+            }
+            [pass_ endEncoding];
+            pass_ = nil;
+            atlas_pass_ = false;
+            pass_targets_ = {};
+            last_logical_ = {};
+            predicted_prefix_ = false;
+            bound_pipeline_ = nil;
+            bound_dss_ = nil;
+            state_ = {};
+        }
+    }
+    // The encoder's dynamic state, so a draw sets only what changed.
+    struct EncoderState {
+        bool valid = false;
+        MTLViewport viewport{};
+        MTLScissorRect scissor{};
+        int cull = -1, winding = -1, fill = -1, clip = -1;
+        float bias[3] = {NAN, NAN, NAN};
+        float blend[4] = {NAN, NAN, NAN, NAN};
+        int64_t stencil_ref = -1;
+    } state_;
+    void end_encoders(const char* why = "flush") {
+        end_pass(why);
+        end_blit();
+    }
+    bool pass_uses(const Target* t) const {
+        if (pass_ == nil) return false;
+        return pass_targets_.depth == t || std::find(pass_targets_.colors.begin(), pass_targets_.colors.end(), t) != pass_targets_.colors.end();
+    }
+
+    // Upload memory: 16 MiB shared chunks, reused once the GPU finished the command buffers that used them.
+    uint8_t* upload(size_t bytes, size_t align, __strong id<MTLBuffer>& buffer, size_t& offset) {
+        if (current_chunk_ < 0 || chunks_[current_chunk_].used + bytes + align > chunks_[current_chunk_].size) {
+            current_chunk_ = -1;
+            const uint64_t done = completed_.load();
+            for (size_t i = 0; i < chunks_.size(); ++i) {
+                if (chunks_[i].last_use <= done && chunks_[i].size >= bytes + align) {
+                    current_chunk_ = static_cast<int>(i);
+                    chunks_[i].used = 0;
+                    break;
+                }
+            }
+            if (current_chunk_ < 0) {
+                const size_t size = std::max<size_t>(16u << 20, bytes + align);
+                chunks_.push_back({[device_ newBufferWithLength:size options:MTLResourceStorageModeShared |
+                                                                              MTLResourceCPUCacheModeWriteCombined],
+                                   size, 0, 0});
+                current_chunk_ = static_cast<int>(chunks_.size() - 1);
+            }
+        }
+        Chunk& c = chunks_[current_chunk_];
+        c.used = (c.used + align - 1) / align * align;
+        offset = c.used;
+        c.used += bytes;
+        c.last_use = submitted_ + 1; // the command buffer being encoded
+        buffer = c.buffer;
+        return static_cast<uint8_t*>(c.buffer.contents) + offset;
+    }
+    struct Chunk {
+        id<MTLBuffer> buffer;
+        size_t size, used;
+        uint64_t last_use;
+    };
+    std::vector<Chunk> chunks_;
+    int current_chunk_ = -1;
+
+    // ----------------------------------------------------------- guest memory
+    void init_guest_memory() {
+        struct Range {
+            uint32_t base, size;
+        };
+        const Range ranges[] = {{layout::kMem2Base, layout::kMem2End - layout::kMem2Base},
+                                {layout::kMem1Base, layout::kMem1Size}};
+        for (const Range& r : ranges) {
+            uint32_t size = 0;
+            while (size < r.size && guest_memory_committed(r.base + size, 0x10000)) size += 0x10000;
+            if (size == 0) continue;
+            id<MTLBuffer> b = [device_ newBufferWithBytesNoCopy:guest_pointer(r.base)
+                                                         length:size
+                                                        options:MTLResourceStorageModeShared |
+                                                                MTLResourceHazardTrackingModeUntracked
+                                                    deallocator:nil];
+            if (b == nil) {
+                std::fprintf(stderr, "ttt2: GPU: Metal could not map guest memory 0x%08X (+0x%X)\n", r.base, size);
+                continue;
+            }
+            std::fprintf(stderr, "ttt2: GPU: guest memory 0x%08X-0x%08X mapped for Metal (GPU address 0x%llX)\n",
+                         r.base, r.base + size - 1, static_cast<unsigned long long>(b.gpuAddress));
+            guest_.push_back({r.base, size, b});
+            keep_guest_memory_fast(r.base, size);
+        }
+    }
+    abi::Buffer buffer_descriptor(uint32_t address, uint32_t size, uint32_t stride) const {
+        if (address == 0 || size == 0) return {0, 0, 0, stride};
+        for (const GuestRegion& g : guest_) {
+            if (address >= g.base && address - g.base < g.size) {
+                const uint64_t device = g.buffer.gpuAddress + (address - g.base);
+                return {static_cast<uint32_t>(device), static_cast<uint32_t>(device >> 32),
+                        std::min(size, g.size - (address - g.base)), stride};
+            }
+        }
+        return {0, 0, 0, stride};
+    }
+    struct GuestRegion {
+        uint32_t base, size;
+        id<MTLBuffer> buffer;
+    };
+    std::vector<GuestRegion> guest_;
+
+    // ---------------------------------------------------------------- targets
+    bool upscaled_size(uint32_t width, uint32_t height) const {
+        if (scale_x_ == scale_y_ && scale_ >= 1.0f) {
+            if (scale_ <= 1 || width < 64) return false;
+            for (uint32_t k = 0; k < 4; ++k) {
+                if (height == ((720u >> k) + 15) / 16 * 16) return true;
+            }
+            return false;
+        }
+        if ((scale_x_ == 1.0f && scale_y_ == 1.0f) || width < 64 || width <= height) return false;
+        for (uint32_t k = 0; k < 4; ++k) {
+            if (height == ((720u >> k) + 15) / 16 * 16 || height == ((704u >> k) + 15) / 16 * 16) return true;
+        }
+        return false;
+    }
+
+    Target* find_or_make(uint32_t address, uint32_t format, uint32_t pitch, uint32_t height, uint32_t tile_mode,
+                         uint32_t base_reg, bool depth) {
+        if (const auto it = targets_by_addr_.find(address); it != targets_by_addr_.end()) {
+            for (Target* t : it->second) {
+                if (t->depth == depth && t->format == format && t->pitch == pitch && t->height == height) {
+                    if (!depth) t->base_reg = base_reg;
+                    return t;
+                }
+            }
+        }
+        const vk::FormatInfo f = depth ? vk::depth_format(format) : vk::color_format(format);
+        const MTLPixelFormat pf = metal_format(f.format);
+        if (pf == MTLPixelFormatInvalid || f.compressed) {
+            report_once(depth ? "unsupported depth buffer format" : "unsupported color buffer format", format);
+            return nullptr;
+        }
+        auto t = std::make_unique<Target>();
+        t->address = address;
+        t->format = format;
+        t->pitch = pitch;
+        t->height = height;
+        t->tile_mode = tile_mode;
+        t->base_reg = base_reg;
+        t->depth = depth;
+        const bool up = upscaled_size(pitch, height);
+        t->scale_x = up ? scale_x_ : 1.0f;
+        t->scale_y = up ? scale_y_ : 1.0f;
+        const uint32_t bytes = depth ? (f.format == VK_FORMAT_D16_UNORM ? 2u : 4u) : std::max(1u, f.bytes);
+        t->end = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{address} + uint64_t{pitch} * height * bytes, 0xFFFFFFFFu));
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
+                                                                                     width:scaled(pitch, t->scale_x)
+                                                                                    height:scaled(height, t->scale_y)
+                                                                                 mipmapped:NO];
+        // Render targets without PixelFormatView usage keep Apple GPUs' lossless compression (measured 2026-12-09:
+        // ~0.35 ms/frame on the M1, pixels within noise, Metal validation clean). A target that ever needs a view in
+        // another format is upgraded then (with_pfv) and created with the flag from then on. NFS_METAL_PFV=1: always.
+        static const bool always_pfv = std::getenv("NFS_METAL_PFV") != nullptr;
+        const bool pfv = always_pfv || pfv_addresses_.count(address);
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (pfv ? MTLTextureUsagePixelFormatView : 0);
+        d.storageMode = MTLStorageModePrivate;
+        t->texture = [device_ newTextureWithDescriptor:d];
+        if (t->texture == nil) return nullptr;
+        {
+            const auto same = [](VkComponentSwizzle c) { return c == VK_COMPONENT_SWIZZLE_IDENTITY; };
+            const uint64_t wb_bytes = uint64_t{pitch} * height * f.bytes;
+            t->write_back = !depth && !up && wb_bytes <= kWriteBackBytes && same(f.swizzle.r) && same(f.swizzle.g) &&
+                            same(f.swizzle.b) && same(f.swizzle.a) && std::getenv("NFS_METAL_NO_WRITE_BACK") == nullptr;
+        }
+        t->written = ++events_;
+        if (std::getenv("TTT2_TRACE_TARGETS")) {
+            std::fprintf(stderr, "ttt2: gpu: new %s target 0x%08X fmt 0x%03X %ux%u tile %u scale %gx%g (Metal)\n",
+                         depth ? "depth" : "color", address, format, pitch, height, tile_mode,
+                         static_cast<double>(t->scale_x), static_cast<double>(t->scale_y));
+        }
+        targets_.push_back(std::move(t));
+        targets_by_addr_[address].push_back(targets_.back().get());
+        return targets_.back().get();
+    }
+
+    Target* color_target(uint32_t base_reg, uint32_t size_reg, uint32_t info_reg) {
+        const uint32_t tile_mode = (info_reg >> 8) & 0xF;
+        const uint32_t pitch = ((size_reg & 0x3FF) + 1) * 8;
+        return find_or_make(strip_swizzle(base_reg << 8, tile_mode), vk::color_buffer_surface_format(info_reg), pitch,
+                            (((size_reg >> 10) & 0xFFFFF) + 1) * 64 / pitch, tile_mode, base_reg, false);
+    }
+    Target* color_target(const gx2::ColorBuffer& b) {
+        return color_target(vk::slice_base(view_address(b.surface, b.view_mip) >> 8, b.cb_color_size, b.cb_color_info,
+                                           b.view_first_slice),
+                            b.cb_color_size, b.cb_color_info);
+    }
+    Target* depth_target(uint32_t base_reg, uint32_t size_reg, uint32_t info_reg) {
+        const uint32_t tile_mode = (info_reg >> 15) & 0xF;
+        const uint32_t pitch = ((size_reg & 0x3FF) + 1) * 8;
+        return find_or_make(strip_swizzle(base_reg << 8, tile_mode), vk::depth_buffer_surface_format(info_reg), pitch,
+                            (((size_reg >> 10) & 0xFFFFF) + 1) * 64 / pitch, tile_mode, base_reg, true);
+    }
+    Target* depth_target(const gx2::DepthBuffer& b) {
+        return depth_target(view_address(b.surface, b.view_mip) >> 8, b.db_depth_size, b.db_depth_info);
+    }
+    Target* find_target(uint32_t address, uint32_t format, bool depth) {
+        const auto it = targets_by_addr_.find(address);
+        if (it == targets_by_addr_.end()) return nullptr;
+        Target* best = nullptr;
+        for (Target* t : it->second) {
+            if (t->depth != depth) continue;
+            if (format != 0 && (t->format & 0x3F) != (format & 0x3F)) continue;
+            if (best == nullptr || t->written > best->written) best = t;
+        }
+        return best;
+    }
+
+    static constexpr uint64_t kWriteBackBytes = 64u << 10;
+    struct WriteBack {
+        uint64_t value;
+        uint32_t address, base_reg, tile_mode, bpp, pitch, height, bytes;
+        id<MTLBuffer> buffer;
+    };
+    std::mutex write_back_mutex_;
+    std::deque<WriteBack> write_backs_;
+    std::vector<id<MTLBuffer>> write_back_free_;
+    std::vector<Target*> write_back_queue_;
+    uint64_t write_back_count_ = 0;
+
+    void note_written(Target* t) {
+        if (t->write_back && !t->write_back_queued) {
+            t->write_back_queued = true;
+            write_back_queue_.push_back(t);
+        }
+    }
+    void copy_write_backs() {
+        if (write_back_queue_.empty()) return;
+        for (Target* t : write_back_queue_) flush_clear(t);
+        id<MTLBlitCommandEncoder> blit = blit_encoder("write-back");
+        const uint64_t value = submitted_ + 1; // this command buffer's
+        for (Target* t : write_back_queue_) {
+            t->write_back_queued = false;
+            const uint32_t bytes = std::max(1u, vk::color_format(t->format).bytes);
+            const uint32_t size = t->pitch * t->height * bytes;
+            id<MTLBuffer> buffer = nil;
+            {
+                std::lock_guard lock(write_back_mutex_);
+                if (!write_back_free_.empty()) {
+                    buffer = write_back_free_.back();
+                    write_back_free_.pop_back();
+                }
+            }
+            if (buffer == nil) buffer = [device_ newBufferWithLength:kWriteBackBytes options:MTLResourceStorageModeShared];
+            [blit copyFromTexture:t->texture
+                             sourceSlice:0
+                             sourceLevel:0
+                            sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(t->pitch, t->height, 1)
+                                toBuffer:buffer
+                       destinationOffset:0
+                  destinationBytesPerRow:t->pitch * bytes
+                destinationBytesPerImage:size];
+            const uint32_t tile_mode = t->tile_mode;
+            std::lock_guard lock(write_back_mutex_);
+            write_backs_.push_back({value, t->address, t->base_reg, tile_mode, bytes * 8, t->pitch, t->height, size, buffer});
+            ++write_back_count_;
+        }
+        write_back_queue_.clear();
+    }
+
+    // Gives `t` PixelFormatView usage (see target creation) before a view in another format: a new texture with
+    // the flag and the old content copied in (the blit ends the open pass, so no pass keeps the old one).
+    std::unordered_set<uint32_t> pfv_addresses_;
+    uint64_t pfv_upgrades_ = 0;
+    void with_pfv(Target& t, MTLPixelFormat want) {
+        if (t.texture == nil || want == t.texture.pixelFormat || (t.texture.usage & MTLTextureUsagePixelFormatView)) return;
+        pfv_addresses_.insert(t.address);
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.texture.pixelFormat
+                                                                                     width:t.texture.width
+                                                                                    height:t.texture.height
+                                                                                 mipmapped:NO];
+        d.usage = t.texture.usage | MTLTextureUsagePixelFormatView;
+        d.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> fresh = [device_ newTextureWithDescriptor:d];
+        if (fresh == nil) return;
+        if (id<MTLBlitCommandEncoder> blit = blit_encoder("pfv upgrade")) [blit copyFromTexture:t.texture toTexture:fresh];
+        t.texture = fresh;
+        t.views.clear();
+        ++pfv_upgrades_;
+        if (pfv_upgrades_ <= 8 && std::getenv("NFS_METAL_PASS_STATS"))
+            std::fprintf(stderr, "ttt2: gpu: target %08X fmt %u gets PixelFormatView (view as %u)%c", t.address,
+                         (unsigned)t.texture.pixelFormat, (unsigned)want, 10);
+    }
+
+    // `t`'s image as `format` (same size per pixel), or nil.
+    id<MTLTexture> view_as(Target& t, MTLPixelFormat format) {
+        if (t.texture.pixelFormat == format) return t.texture;
+        if (t.depth || has_stencil(format)) return nil;
+        with_pfv(t, format);
+        auto& v = t.views[static_cast<uint32_t>(format)];
+        if (v == nil) v = [t.texture newTextureViewWithPixelFormat:format];
+        return v;
+    }
+
+    static bool option(const char* key) {
+        const char* value = std::getenv(key);
+        return value && std::strcmp(value, "1") == 0;
+    }
+    const bool copy_alias_ = option("NFS_METAL_TARGET_COW");
+    const bool shadow_atlas_on_ = !option("NFS_METAL_NO_SHADOW_ATLAS"); // (Codex patch 3: -0.3 ms, pixel-clean)
+    id<MTLTexture> shadow_atlas_ = nil;
+    bool atlas_pass_ = false;
+    uint64_t shared_copies_ = 0, preserved_copies_ = 0, band_passes_ = 0, bands_in_ = 0, bands_out_ = 0;
+
+    void copy_rectangle(id<MTLTexture> src, NSUInteger sy, id<MTLTexture> dst, NSUInteger dy,
+                        NSUInteger w, NSUInteger h, const char* why) {
+        [blit_encoder(why) copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, sy, 0)
+                                sourceSize:MTLSizeMake(w, h, 1) toTexture:dst destinationSlice:0 destinationLevel:0
+                         destinationOrigin:MTLOriginMake(0, dy, 0)];
+    }
+
+    void detach_copy(Target& t, bool preserve) {
+        Target* peer = t.copy_peer;
+        if (!peer) return;
+        id<MTLTexture> spare = t.copy_spare ? t.copy_spare : peer->copy_spare;
+        if (preserve) {
+            copy_rectangle(t.texture, 0, spare, 0, spare.width, spare.height, "target COW detach");
+            ++preserved_copies_;
+        }
+        t.texture = spare;
+        t.views.clear();
+        t.copy_peer = peer->copy_peer = nullptr;
+        t.copy_spare = peer->copy_spare = nil;
+    }
+
+    static bool fully_cleared(const Target& t) {
+        return t.pending_clear && (!t.depth || (t.clear_depth && (!has_stencil(t.texture.pixelFormat) || t.clear_stencil)));
+    }
+
+    // Each target keeps a band-sized allocation for ordinary reads, mixed framebuffer draws and hardware clears.
+    // Exactly one backing is authoritative. Changing backing preserves the logical target and its guest address.
+    void move_band(Target& t, bool to_atlas) {
+        if (t.shadow_band < 0 || t.band_live == to_atlas) return;
+        const NSUInteger y = t.shadow_band * t.texture.height;
+        if (to_atlas) {
+            copy_rectangle(t.texture, 0, shadow_atlas_, y, t.texture.width, t.texture.height, "shadow band in");
+            ++bands_in_;
+        } else {
+            copy_rectangle(shadow_atlas_, y, t.texture, 0, t.texture.width, t.texture.height, "shadow band out");
+            ++bands_out_;
+        }
+        t.band_live = to_atlas;
+    }
+
+    void copy_target_region(Target& src, Target& dst, uint32_t width, uint32_t height, const char* op) {
+        if (skip_drc_) src.drc_observed = true;
+        if (&src == &dst) return;
+        if (src.scale_x != dst.scale_x || src.scale_y != dst.scale_y) {
+            report_once("copy between targets of other scales (not done yet), fmt", src.format);
+            return;
+        }
+        id<MTLTexture> from = view_as(src, dst.texture.pixelFormat);
+        if (from == nil) {
+            report_once("copy between targets of other formats (not done yet), fmt", src.format);
+            return;
+        }
+        flush_clear(&src);
+        flush_clear(&dst);
+        from = view_as(src, dst.texture.pixelFormat); // a pending clear may have detached the source
+        if (from == nil) return;
+        const uint32_t w = std::min<uint32_t>({scaled(width, dst.scale_x), static_cast<uint32_t>(src.texture.width),
+                                               static_cast<uint32_t>(dst.texture.width)});
+        const uint32_t h = std::min<uint32_t>({scaled(height, dst.scale_y), static_cast<uint32_t>(src.texture.height),
+                                               static_cast<uint32_t>(dst.texture.height)});
+        const bool full = w == dst.texture.width && h == dst.texture.height;
+        const bool share = copy_alias_ && full && w >= 1024 && w == src.texture.width && h == src.texture.height &&
+                           src.depth == dst.depth && src.texture.pixelFormat == dst.texture.pixelFormat &&
+                           src.shadow_band < 0 && dst.shadow_band < 0 &&
+                           ((!src.copy_peer && !dst.copy_peer) || src.copy_peer == &dst);
+        static const bool trace = option("NFS_METAL_TRACE_TARGET_COPY");
+        if (trace && total_frames_ >= 3000 && total_frames_ < 3002) {
+            std::fprintf(stderr, "targetcopy f%llu %s %08X/%03X pf%u %ux%u -> %08X/%03X pf%u %ux%u rect %ux%u full=%d share=%d\n",
+                         (unsigned long long)total_frames_, op, src.address, src.format, (unsigned)src.texture.pixelFormat,
+                         (unsigned)src.texture.width, (unsigned)src.texture.height, dst.address, dst.format,
+                         (unsigned)dst.texture.pixelFormat, (unsigned)dst.texture.width, (unsigned)dst.texture.height,
+                         w, h, full, share);
+        }
+        if (share) {
+            ++shared_copies_;
+            end_pass("target copy alias");
+            if (!dst.copy_peer) {
+                dst.copy_spare = dst.texture;
+                dst.texture = src.texture;
+                dst.views.clear();
+                src.copy_peer = &dst;
+                dst.copy_peer = &src;
+            }
+        } else {
+            move_band(src, false);
+            if (full) dst.band_live = false;
+            else move_band(dst, false);
+            detach_copy(dst, !full);
+            copy_rectangle(from, 0, dst.texture, 0, w, h, "target copy");
+        }
+        dst.written = ++events_;
+        note_written(&dst);
+    }
+
+    // A clear not yet folded into a pass's load action: done now with an empty pass.
+    void flush_clear(Target* t) {
+        if (t == nullptr || !t->pending_clear) return;
+        detach_copy(*t, !fully_cleared(*t));
+        t->band_live = false; // atlas members are D16; this standalone load clear replaces every depth value
+        end_encoders("pending clear");
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        apply_clear(rp, t);
+        [[cmd() renderCommandEncoderWithDescriptor:rp] endEncoding];
+    }
+    // Sets `t` (with its pending clear, if any) as an attachment of `rp`; color index `i`.
+    void apply_clear(MTLRenderPassDescriptor* rp, Target* t, uint32_t i = 0) {
+        if (!t->depth) {
+            rp.colorAttachments[i].texture = t->texture;
+            rp.colorAttachments[i].loadAction = t->pending_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+            rp.colorAttachments[i].clearColor = t->clear_color;
+            rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+        } else {
+            rp.depthAttachment.texture = t->texture;
+            rp.depthAttachment.loadAction = t->pending_clear && t->clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
+            rp.depthAttachment.clearDepth = t->clear_depth_value;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+            if (has_stencil(t->texture.pixelFormat)) {
+                rp.stencilAttachment.texture = t->texture;
+                rp.stencilAttachment.loadAction =
+                    t->pending_clear && t->clear_stencil ? MTLLoadActionClear : MTLLoadActionLoad;
+                rp.stencilAttachment.clearStencil = t->clear_stencil_value;
+                rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
+        }
+        t->pending_clear = t->clear_depth = t->clear_stencil = false;
+    }
+
+    void note_cpu_write(uint32_t address, uint32_t size, bool invalidate_only) {
+        if (size == 0) return;
+        const uint64_t end = uint64_t{address} + size;
+        mark_textures_dirty(address, end);
+        if (size < 0x10000000) {
+            uint64_t now = 0;
+            for (auto& t : targets_) {
+                if (t->address < end && t->end > address) {
+                    if (invalidate_only && t->written + 4096 > events_) continue; // (drawn lately: content kept)
+                    t->ever_drawn = t->cube_face = t->cube_depth = false;
+                    t->overwritten = now ? now : (now = ++events_);
+                }
+            }
+        }
+        if (end - address > (64u << 20)) {
+            programs_.clear();
+            return;
+        }
+        for (auto it = programs_.begin(); it != programs_.end();) {
+            const uint32_t a = static_cast<uint32_t>(it->first >> 32), s = static_cast<uint32_t>(it->first);
+            if (a < end && uint64_t{a} + s > address) it = programs_.erase(it);
+            else ++it;
+        }
+    }
+
+    // --------------------------------------------------------------- textures
+    void mark_textures_dirty(uint32_t address, uint64_t end) {
+        for_pages(address, end, [&](uint32_t page) {
+            const auto it = texture_pages_.find(page);
+            if (it == texture_pages_.end()) return;
+            for (Texture* t : it->second) {
+                for (const auto& range : t->memory) {
+                    if (range[0] < end && range[1] > address) t->dirty = true;
+                }
+            }
+        });
+    }
+    template <typename F>
+    void for_pages(uint32_t address, uint64_t end, F f) {
+        if (end - address > (256u << 20)) { // huge: everything
+            for (auto& [page, list] : texture_pages_) f(page);
+            return;
+        }
+        for (uint64_t page = address >> 16; page <= (end - 1) >> 16; ++page) f(static_cast<uint32_t>(page));
+    }
+
+    void create_texture_image(Texture& t, float scale_x, float scale_y) {
+        const Resource r = decode_resource(t.words.data());
+        const vk::FormatInfo f = vk::color_format(r.format);
+        const MTLPixelFormat pf = metal_format(f.format);
+        t.scale_x = scale_x;
+        t.scale_y = scale_y;
+        const MTLTextureType type = texture_type(r.dim);
+        MTLTextureDescriptor* d = [MTLTextureDescriptor new];
+        d.textureType = type;
+        d.pixelFormat = pf;
+        d.width = scaled(r.width, scale_x);
+        d.height = type == MTLTextureType1D || type == MTLTextureType1DArray ? 1 : scaled(r.height, scale_y);
+        d.depth = type == MTLTextureType3D ? r.depth : 1;
+        d.arrayLength = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? r.depth : 1;
+        d.mipmapLevelCount = type == MTLTextureType1D || type == MTLTextureType1DArray ? 1 : r.last_level + 1;
+        if (type == MTLTextureTypeCube) {
+            d.arrayLength = 1;
+            d.height = d.width = std::max(d.width, d.height);
+        }
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        d.storageMode = MTLStorageModePrivate;
+        t.texture = [device_ newTextureWithDescriptor:d];
+        if (t.texture == nil) {
+            t.view = nil;
+            return;
+        }
+        const uint32_t levels = static_cast<uint32_t>(t.texture.mipmapLevelCount);
+        const uint32_t base_level = std::min(std::min(r.base_level, r.last_level), levels - 1);
+        const uint32_t layers = type == MTLTextureTypeCube ? 6 : static_cast<uint32_t>(t.texture.arrayLength);
+        uint32_t first = std::min(r.first_slice, layers - 1);
+        uint32_t count = std::min(r.last_slice, layers - 1) - first + 1;
+        if (type == MTLTextureTypeCube) {
+            first = 0;
+            count = 6;
+        } else if (type != MTLTextureType2DArray && type != MTLTextureType1DArray) {
+            first = 0;
+            count = 1;
+        }
+        t.view = [t.texture newTextureViewWithPixelFormat:pf
+                                              textureType:type
+                                                   levels:NSMakeRange(base_level, levels - base_level)
+                                                   slices:NSMakeRange(first, count)
+                                                  swizzle:MTLTextureSwizzleChannelsMake(
+                                                              swizzle_of(f, r.sel[0]), swizzle_of(f, r.sel[1]),
+                                                              swizzle_of(f, r.sel[2]), swizzle_of(f, r.sel[3]))];
+        if (t.view == nil) t.view = t.texture;
+    }
+
+    Texture* texture(const uint32_t words[7]) {
+        uint64_t key = fnv(words, 28);
+        auto& entry = textures_[key];
+        if (!entry) {
+            const Resource r = decode_resource(words);
+            const vk::FormatInfo f = vk::color_format(r.format);
+            if (metal_format(f.format) == MTLPixelFormatInvalid) {
+                report_once("unsupported texture format", r.format);
+                textures_.erase(key);
+                return nullptr;
+            }
+            auto t = std::make_unique<Texture>();
+            std::copy(words, words + 7, t->words.begin());
+            create_texture_image(*t, 1, 1);
+            if (t->texture == nil) {
+                report_once("texture could not be created, format", r.format);
+                textures_.erase(key);
+                return nullptr;
+            }
+            const gx2::Surface s = surface_of(r);
+            t->memory[0][0] = s.image;
+            t->memory[0][1] = s.image + s.image_size;
+            t->memory[1][0] = s.mipmaps;
+            t->memory[1][1] = s.mip_levels > 1 ? uint32_t{s.mipmaps} + s.mipmap_size : uint32_t{s.mipmaps};
+            for (uint32_t level = 0; level < std::min(r.last_level + 1, 14u); ++level) {
+                uint32_t address = level == 0 ? uint32_t{s.image}
+                                              : s.mipmaps + (level > 1 ? uint32_t{s.mip_level_offset[level - 1]} : 0u);
+                if (gx2::is_macro_tiled(r.tile_mode)) address &= ~0x700u;
+                t->level_address[level] = address;
+            }
+            for (const auto& range : t->memory) {
+                if (range[1] > range[0]) {
+                    for (uint64_t page = range[0] >> 16; page <= (uint64_t{range[1]} - 1) >> 16; ++page) {
+                        texture_pages_[static_cast<uint32_t>(page)].push_back(t.get());
+                    }
+                }
+            }
+            entry = std::move(t);
+        }
+        load_texture(*entry);
+        entry->used_cb = submitted_ + 1; // (bound, or copied into, by the command buffer being encoded)
+        return entry.get();
+    }
+
+    // Render targets at the texture's address written after the CPU last wrote it hold its contents (level 0;
+    // same pixel format only for now).
+    bool load_texture_from_targets(Texture& t) {
+        const Resource r = decode_resource(t.words.data());
+        const vk::FormatInfo f = vk::color_format(r.format);
+        const MTLPixelFormat want = metal_format(f.format);
+        // Level 0's target: the newest at the address; one of the texture's own format drawn later wins.
+        Target* src = find_target(t.level_address[0], 0, false);
+        if (src == nullptr || src->written <= src->overwritten) return false;
+        if (src->texture.pixelFormat != want) {
+            if (Target* same = find_target(t.level_address[0], r.format, false);
+                same != nullptr && same->written > same->overwritten && same->texture.pixelFormat == want) {
+                src = same;
+            } else if (vk::color_format(src->format).bytes != f.bytes || f.compressed) {
+                report_once("texture over a render target of another size per pixel, fmt", r.format);
+                return false;
+            }
+        }
+        if (skip_drc_) src->drc_observed = true;
+        const float sx = src->scale_x, sy = src->scale_y;
+        // Sampled in place when the target is the texture's exact size (one 2D level): in command order a draw then
+        // sees what a copy made now would hold, without the copy and without ending the pass.
+        static const bool no_alias = std::getenv("NFS_METAL_NO_ALIAS") != nullptr; // (A/B: within run-to-run noise)
+        const bool drawn_now = std::find(draw_colors_.begin(), draw_colors_.end(), src) != draw_colors_.end() ||
+                               draw_depth_ == src; // (the draw renders into it: a copy, as the title's snapshot)
+        if (!no_alias && !drawn_now && (r.dim == gx2::kDim2D || r.dim == gx2::kDim2DMsaa) && r.last_level == 0 && r.base_level == 0 &&
+            src->texture.width == scaled(r.width, sx) && src->texture.height == scaled(r.height, sy)) {
+            const MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(
+                swizzle_of(f, r.sel[0]), swizzle_of(f, r.sel[1]), swizzle_of(f, r.sel[2]), swizzle_of(f, r.sel[3]));
+            const uint32_t key = 0x80000000u | static_cast<uint32_t>(want) << 12 | sw.red << 9 | sw.green << 6 | sw.blue << 3 | sw.alpha;
+            if (want != src->texture.pixelFormat && !(src->texture.usage & MTLTextureUsagePixelFormatView)) {
+                flush_clear(src);
+                with_pfv(*src, want);
+            }
+            auto& v = src->views[key];
+            if (v == nil) {
+                v = [src->texture newTextureViewWithPixelFormat:want
+                                                    textureType:MTLTextureType2D
+                                                         levels:NSMakeRange(0, 1)
+                                                         slices:NSMakeRange(0, 1)
+                                                        swizzle:sw];
+            }
+            if (v != nil) {
+                flush_clear(src);
+                t.direct = v;
+                t.alias = true;
+                t.source = src;
+                t.scale_x = sx;
+                t.scale_y = sy;
+                t.loaded = ++events_;
+                t.dirty = false;
+                return true;
+            }
+        }
+        if (static const bool trace = std::getenv("NFS_METAL_TRACE_COPYTEX") != nullptr; trace) {
+            static std::vector<uint64_t> seen;
+            const uint64_t k = uint64_t{r.width} << 48 | uint64_t{r.height} << 32 | src->pitch << 16 | src->height ^ (r.dim << 4) ^ r.last_level ^ (drawn_now ? 0x8000 : 0);
+            if (std::find(seen.begin(), seen.end(), k) == seen.end() && seen.size() < 60) {
+                seen.push_back(k);
+                std::fprintf(stderr, "copytex %08X tex %ux%u dim %u levels %u base %u fmt %03X | target %ux%u (img %ux%u) fmt %03X scale %g %s%c",
+                             t.level_address[0], r.width, r.height, r.dim, r.last_level + 1, r.base_level, r.format, src->pitch,
+                             src->height, (unsigned)src->texture.width, (unsigned)src->texture.height, src->format, (double)sx,
+                             drawn_now ? "DRAWN-NOW" : "", 10);
+            }
+        }
+        if (t.alias) {
+            t.alias = false;
+            t.direct = nil;
+            t.loaded = 0;
+        }
+        if (t.scale_x != sx || t.scale_y != sy || t.texture == nil) create_texture_image(t, sx, sy);
+        if (t.texture == nil) return false;
+        // Every (level, slice) of a cube or array texture from the target the title rendered it to: slice k of
+        // level m lies k slice sizes past the level's address (gpu/vulkan/textures.cpp).
+        const MTLTextureType type = t.texture.textureType;
+        const bool layered = type == MTLTextureTypeCube || type == MTLTextureType2DArray;
+        const uint32_t layers = type == MTLTextureTypeCube ? 6u : layered ? static_cast<uint32_t>(t.texture.arrayLength) : 1u;
+        const uint32_t levels = std::min<uint32_t>(std::min(r.last_level + 1, 14u), static_cast<uint32_t>(t.texture.mipmapLevelCount));
+        struct Copy {
+            Target* from;
+            uint32_t level, layer;
+        };
+        std::vector<Copy> copies;
+        uint64_t newest = 0;
+        for (uint32_t level = 0; level < levels; ++level) {
+            Target* base = level == 0 ? src : find_target(t.level_address[level], 0, false);
+            if (base != nullptr && (base->written <= base->overwritten || vk::color_format(base->format).bytes != f.bytes ||
+                                    base->scale_x != sx || base->scale_y != sy)) {
+                base = nullptr;
+            }
+            if (base == nullptr) {
+                if (level == 0) return false;
+                continue;
+            }
+            const uint64_t slice_bytes = uint64_t{base->pitch} * base->height * vk::color_format(base->format).bytes;
+            for (uint32_t layer = 0; layer < layers; ++layer) {
+                Target* from = base;
+                if (layer > 0) {
+                    from = find_target(static_cast<uint32_t>(t.level_address[level] + layer * slice_bytes), 0, false);
+                    if (from && (from->written <= from->overwritten || vk::color_format(from->format).bytes != f.bytes ||
+                                 from->scale_x != sx || from->scale_y != sy)) {
+                        from = nullptr;
+                    }
+                }
+                if (from == nullptr) continue;
+                if (skip_drc_) from->drc_observed = true;
+                if (cube_interval_ >= 2 && type == MTLTextureTypeCube && !from->cube_face) {
+                    from->cube_face = true;
+                    cube_discovery_frame_ = frame_number_;
+                }
+                copies.push_back({from, level, layer});
+                newest = std::max(newest, from->written);
+            }
+        }
+        if (t.source == src && t.loaded >= newest) return true;
+        static const bool all_slices = std::getenv("NFS_METAL_COPY_CHANGED_SLICES") == nullptr; // opt-in: no measured win
+        if (t.slice_image != t.texture || t.slice_from.size() != size_t{levels} * layers) {
+            t.slice_from.assign(size_t{levels} * layers, {nullptr, 0});
+            t.slice_image = t.texture;
+        }
+        if (!all_slices) {
+            std::erase_if(copies, [&](const Copy& c) {
+                const auto& e = t.slice_from[size_t{c.level} * layers + c.layer];
+                return e.first == c.from && e.second == c.from->written && !c.from->pending_clear;
+            });
+        }
+        id<MTLBlitCommandEncoder> blit = nil;
+        for (const Copy& c : copies) {
+            flush_clear(c.from);
+        }
+        for (const Copy& c : copies) {
+            id<MTLTexture> from = view_as(*c.from, want);
+            if (from == nil) continue;
+            const uint32_t width = std::min<uint32_t>({scaled(std::max(1u, r.width >> c.level), sx),
+                                                       std::max<uint32_t>(1, static_cast<uint32_t>(t.texture.width) >> c.level),
+                                                       static_cast<uint32_t>(from.width)});
+            const uint32_t height = std::min<uint32_t>({scaled(std::max(1u, r.height >> c.level), sy),
+                                                        std::max<uint32_t>(1, static_cast<uint32_t>(t.texture.height) >> c.level),
+                                                        static_cast<uint32_t>(from.height)});
+            t.slice_from[size_t{c.level} * layers + c.layer] = {c.from, c.from->written};
+            if (blit == nil) {
+                blit = blit_encoder("texture from target");
+                ++copytex_counts_[t.level_address[0]];
+            }
+            [blit copyFromTexture:from
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(width, height, 1)
+                        toTexture:t.texture
+                 destinationSlice:c.layer
+                 destinationLevel:c.level
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        // Levels no target holds: filtered down from level 0 (the Vulkan renderer filters from the level above).
+        if (layered && levels > 1 && blit != nil) {
+            bool missing = false;
+            for (uint32_t level = 1; level < levels && !missing; ++level) {
+                missing = std::none_of(copies.begin(), copies.end(), [&](const Copy& c) { return c.level == level; });
+            }
+            if (missing) [blit generateMipmapsForTexture:t.texture];
+        }
+        if (static const bool trace = std::getenv("NFS_METAL_TRACE_CUBE") != nullptr; trace && layered) {
+            static std::vector<uint32_t> seen;
+            if (std::find(seen.begin(), seen.end(), t.level_address[0]) == seen.end()) {
+                seen.push_back(t.level_address[0]);
+                std::fprintf(stderr, "ttt2: gpu: layered texture %08X %ux%u x%u, %u levels: %zu (level, slice) copies (Metal)%c",
+                             t.level_address[0], r.width, r.height, layers, levels, copies.size(), 10);
+            }
+        }
+        t.source = src;
+        t.loaded = ++events_;
+        t.dirty = false;
+        return true;
+    }
+
+    bool bind_shadow_atlas(Texture& t, const Resource& r, Target* const* bands, uint32_t count) {
+        if (count != 3 || r.dim != gx2::kDim2D || r.width != 1024 || r.height != 3072 ||
+            r.base_level != 0 || r.last_level != 0 || vk::color_format(r.format).format != VK_FORMAT_R16_UNORM) return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const Target* b = bands[i];
+            if (b == draw_depth_ || b->copy_peer || b->written <= b->overwritten ||
+                b->texture.pixelFormat != MTLPixelFormatDepth16Unorm || b->scale_x != 1 || b->scale_y != 1 ||
+                b->pitch != 1024 || b->height != 1024 || (shadow_atlas_ && b->shadow_band != int(i))) return false;
+        }
+        if (shadow_atlas_ == nil) {
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth16Unorm
+                                                                                         width:1024 height:3072 mipmapped:NO];
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            d.storageMode = MTLStorageModePrivate;
+            shadow_atlas_ = [device_ newTextureWithDescriptor:d];
+            if (shadow_atlas_ == nil) return false;
+            for (uint32_t i = 0; i < count; ++i) bands[i]->shadow_band = int(i);
+        }
+        const auto f = vk::color_format(r.format);
+        const auto sw = MTLTextureSwizzleChannelsMake(swizzle_of(f, r.sel[0]), swizzle_of(f, r.sel[1]),
+                                                       swizzle_of(f, r.sel[2]), swizzle_of(f, r.sel[3]));
+        const uint32_t key = 0x20000000u | sw.red << 9 | sw.green << 6 | sw.blue << 3 | sw.alpha;
+        auto& v = bands[0]->views[key];
+        if (v == nil) v = [shadow_atlas_ newTextureViewWithPixelFormat:MTLPixelFormatDepth16Unorm textureType:MTLTextureType2D
+                                                               levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:sw];
+        if (v == nil) return false;
+        if (atlas_pass_) end_pass("shadow atlas read");
+        uint64_t newest = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            move_band(*bands[i], true);
+            newest = std::max(newest, bands[i]->written);
+        }
+        // Rebinding an unchanged stack is a cache hit in the staging path. The guest invalidation
+        // heuristic uses events_ as a clock, so a read-only hit must not advance it.
+        if (t.alias && t.direct == v && t.source == bands[0] && t.loaded >= newest) return true;
+        t.direct = v;
+        t.alias = true;
+        t.source = bands[0];
+        t.scale_x = t.scale_y = 1;
+        t.loaded = ++events_;
+        t.dirty = false;
+        return true;
+    }
+
+    void load_texture(Texture& t) {
+        const Resource r = decode_resource(t.words.data());
+        const uint32_t hw = r.format & 0x3F;
+        if (hw == fmt::k8_24 || hw == fmt::k8_24Float || hw == fmt::k32Float || hw == fmt::k16 ||
+            hw == fmt::kX24_8_32Float) {
+            const uint32_t depth_address = gx2::is_macro_tiled(r.tile_mode) ? r.base & ~0x700u : r.base;
+            if (Target* src = find_target(depth_address, 0, true); src && src->written > src->overwritten) {
+                flush_clear(src);
+                // NFS: a texture taller than the depth buffer at its address spans the buffers after it
+                // (cascaded shadow maps: three 1024x1024 D16 buffers read as one 1024x3072 texture).
+                Target* stacked[8] = {src};
+                uint32_t count = 1;
+                uint64_t newest = src->written;
+                if (r.height > src->height) {
+                    const uint32_t bytes = (hw == fmt::k16 ? 2u : 4u) * src->pitch * src->height;
+                    for (uint32_t k = 1; k < 8 && k * src->height < r.height; ++k) {
+                        Target* next = find_target(depth_address + k * bytes, 0, true);
+                        if (!next || next->pitch != src->pitch || next->height != src->height ||
+                            next->texture.pixelFormat != src->texture.pixelFormat || next->scale_y != src->scale_y) {
+                            break;
+                        }
+                        flush_clear(next);
+                        stacked[count++] = next;
+                        newest = std::max(newest, next->written);
+                    }
+                }
+                if (static const bool trace = std::getenv("NFS_METAL_TRACE_DEPTHTEX") != nullptr; trace) {
+                    static std::vector<uint64_t> seen;
+                    const uint64_t k = uint64_t{depth_address} << 24 | uint64_t{r.format} << 12 | r.height;
+                    if (std::find(seen.begin(), seen.end(), k) == seen.end()) {
+                        seen.push_back(k);
+                        std::fprintf(stderr, "depthtex f%llu %08X fmt %03X dim %u %ux%u tile %u sel %u%u%u%u -> target %ux%u pf %u scale %g, %u stacked%c",
+                                     (unsigned long long)frame_number_, depth_address, r.format, r.dim, r.width, r.height, r.tile_mode,
+                                     r.sel[0], r.sel[1], r.sel[2], r.sel[3], src->pitch, src->height, (unsigned)src->texture.pixelFormat,
+                                     (double)src->scale_x, count, 10);
+                    }
+                }
+                // One depth buffer the texture's exact size: sampled in place (Metal samples depth formats as float,
+                // as the copy below holds), unless the draw renders into it.
+                static const bool depth_alias = std::getenv("NFS_METAL_NO_DEPTH_ALIAS") == nullptr;
+                if (shadow_atlas_on_ && depth_alias && bind_shadow_atlas(t, r, stacked, count)) return;
+                for (uint32_t k = 0; k < count; ++k) move_band(*stacked[k], false);
+                if (depth_alias && count == 1 && src != draw_depth_ && r.base_level == 0 && r.last_level == 0 &&
+                    (r.dim == gx2::kDim2D || r.dim == gx2::kDim2DMsaa) &&
+                    scaled(r.width, src->scale_x) == src->texture.width && scaled(r.height, src->scale_y) == src->texture.height) {
+                    const vk::FormatInfo cf = vk::color_format(r.format);
+                    const MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(
+                        swizzle_of(cf, r.sel[0]), swizzle_of(cf, r.sel[1]), swizzle_of(cf, r.sel[2]), swizzle_of(cf, r.sel[3]));
+                    const uint32_t key = 0x40000000u | sw.red << 9 | sw.green << 6 | sw.blue << 3 | sw.alpha;
+                    auto& v = src->views[key];
+                    if (v == nil) {
+                        v = [src->texture newTextureViewWithPixelFormat:src->texture.pixelFormat
+                                                            textureType:MTLTextureType2D
+                                                                 levels:NSMakeRange(0, 1)
+                                                                 slices:NSMakeRange(0, 1)
+                                                                swizzle:sw];
+                    }
+                    if (v != nil) {
+                        t.direct = v;
+                        t.alias = true;
+                        t.source = src;
+                        t.scale_x = src->scale_x;
+                        t.scale_y = src->scale_y;
+                        t.loaded = ++events_;
+                        t.dirty = false;
+                        return;
+                    }
+                }
+                if (t.alias) {
+                    t.alias = false;
+                    t.direct = nil;
+                    t.loaded = 0;
+                }
+                if (t.source == src && t.loaded >= newest && t.direct == nil) return;
+                if (t.direct != nil || t.scale_x != src->scale_x || t.scale_y != src->scale_y || t.texture == nil) {
+                    t.direct = nil;
+                    create_texture_image(t, src->scale_x, src->scale_y);
+                }
+                t.source = src;
+                t.scale_x = src->scale_x;
+                t.scale_y = src->scale_y;
+                if (t.texture == nil) return;
+                const uint32_t bpp = src->texture.pixelFormat == MTLPixelFormatDepth16Unorm ? 2u : 4u;
+                const uint32_t want = vk::color_format(r.format).bytes;
+                if (want != bpp) {
+                    report_once("depth buffer read as a texture of another size per pixel, fmt", r.format);
+                    return;
+                }
+                const uint32_t w = std::min<uint32_t>(static_cast<uint32_t>(src->texture.width), static_cast<uint32_t>(t.texture.width));
+                const uint32_t slice_h = static_cast<uint32_t>(src->texture.height);
+                const size_t slice_bytes = size_t{w} * slice_h * bpp;
+                if (depth_staging_ == nil || depth_staging_.length < slice_bytes * count) {
+                    depth_staging_ = [device_ newBufferWithLength:slice_bytes * count options:MTLResourceStorageModePrivate];
+                }
+                id<MTLBlitCommandEncoder> blit = blit_encoder("depth texture");
+                for (uint32_t k = 0; k < count; ++k) {
+                    const uint32_t y = k * slice_h;
+                    if (y >= t.texture.height) break;
+                    const uint32_t h = std::min<uint32_t>(slice_h, static_cast<uint32_t>(t.texture.height) - y);
+                    [blit copyFromTexture:stacked[k]->texture
+                                     sourceSlice:0
+                                     sourceLevel:0
+                                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                                      sourceSize:MTLSizeMake(w, h, 1)
+                                        toBuffer:depth_staging_
+                               destinationOffset:k * slice_bytes
+                          destinationBytesPerRow:w * bpp
+                        destinationBytesPerImage:size_t{w} * h * bpp
+                                         options:MTLBlitOptionDepthFromDepthStencil];
+                    [blit copyFromBuffer:depth_staging_
+                               sourceOffset:k * slice_bytes
+                          sourceBytesPerRow:w * bpp
+                        sourceBytesPerImage:size_t{w} * h * bpp
+                                 sourceSize:MTLSizeMake(w, h, 1)
+                                  toTexture:t.texture
+                           destinationSlice:0
+                           destinationLevel:0
+                          destinationOrigin:MTLOriginMake(0, y, 0)];
+                }
+                t.loaded = ++events_;
+                t.dirty = false;
+                return;
+            }
+        }
+        // NFS: 8_8_8_8 selecting only W over a D24S8 depth buffer reads its stencil (gpu/vulkan/textures.cpp).
+        static const bool stencil_tex = std::getenv("NFS_METAL_NO_STENCIL_TEX") == nullptr; // (as the Vulkan renderer)
+        if (stencil_tex && hw == fmt::k8_8_8_8 && r.sel[0] == 3 && r.sel[1] == 3 && r.sel[2] == 3 && r.sel[3] == 3) {
+            const uint32_t depth_address = gx2::is_macro_tiled(r.tile_mode) ? r.base & ~0x700u : r.base;
+            if (Target* src = find_target(depth_address, 0, true);
+                src && src->written > src->overwritten && has_stencil(src->texture.pixelFormat)) {
+                if (t.source == src && t.loaded >= src->written && t.direct != nil) return;
+                flush_clear(src);
+                const uint32_t tw = scaled(r.width, src->scale_x), th = scaled(r.height, src->scale_y);
+                const uint32_t w = std::min<uint32_t>(tw, static_cast<uint32_t>(src->texture.width));
+                const uint32_t h = std::min<uint32_t>(th, static_cast<uint32_t>(src->texture.height));
+                if (static bool said_size = false; !said_size) {
+                    said_size = true;
+                    std::fprintf(stderr, "ttt2: gpu: stencil texture %ux%u over depth buffer %ux%u (Metal)%c", r.width, r.height,
+                                 src->pitch, src->height, 10);
+                }
+                if (t.stack == nil || t.stack.pixelFormat != MTLPixelFormatR8Unorm || t.stack.width != tw || t.stack.height != th) {
+                    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                                 width:tw
+                                                                                                height:th
+                                                                                             mipmapped:NO];
+                    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+                    d.storageMode = MTLStorageModePrivate;
+                    id<MTLTexture> image = [device_ newTextureWithDescriptor:d];
+                    t.stack = [image newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm
+                                                       textureType:MTLTextureType2D
+                                                            levels:NSMakeRange(0, 1)
+                                                            slices:NSMakeRange(0, 1)
+                                                           swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
+                                                                                                 MTLTextureSwizzleRed,
+                                                                                                 MTLTextureSwizzleRed,
+                                                                                                 MTLTextureSwizzleRed)];
+                }
+                const size_t bytes = size_t{w} * h;
+                if (stencil_staging_ == nil || stencil_staging_.length < bytes) {
+                    stencil_staging_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+                }
+                id<MTLBlitCommandEncoder> blit = blit_encoder("stencil texture");
+                [blit copyFromTexture:src->texture
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(w, h, 1)
+                                    toBuffer:stencil_staging_
+                           destinationOffset:0
+                      destinationBytesPerRow:w
+                    destinationBytesPerImage:bytes
+                                     options:MTLBlitOptionStencilFromDepthStencil];
+                [blit copyFromBuffer:stencil_staging_
+                           sourceOffset:0
+                      sourceBytesPerRow:w
+                    sourceBytesPerImage:bytes
+                             sourceSize:MTLSizeMake(w, h, 1)
+                              toTexture:t.stack.parentTexture
+                       destinationSlice:0
+                       destinationLevel:0
+                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+                t.direct = t.stack;
+                t.source = src;
+                t.scale_x = src->scale_x;
+                t.scale_y = src->scale_y;
+                t.loaded = ++events_;
+                t.dirty = false;
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "ttt2: gpu: stencil of depth buffer 0x%08X read as a texture (Metal)%c", src->address, 10);
+                }
+                return;
+            }
+        }
+        if ((t.direct != nil && !t.alias) || (t.source != nullptr && t.source->depth)) { // (a depth buffer before)
+            t.direct = nil;
+            t.source = nullptr;
+            t.dirty = true;
+            t.scale_x = t.scale_y = 1;
+            create_texture_image(t, 1, 1);
+        }
+        if (load_texture_from_targets(t)) return;
+        if (t.alias) { // (a target before: the texture's own image again, from memory)
+            t.alias = false;
+            t.direct = nil;
+            t.source = nullptr;
+            t.dirty = true;
+            t.hash = 0;
+        }
+        if (!t.dirty && t.source == nullptr) return;
+        const vk::FormatInfo f = vk::color_format(r.format);
+        const gx2::Surface s = surface_of(r);
+        if (!guest_memory_committed(s.image, s.image_size) ||
+            (s.mip_levels > 1 && !guest_memory_committed(s.mipmaps, s.mipmap_size))) {
+            t.dirty = false;
+            return;
+        }
+        uint64_t h = fnv(guest_pointer(s.image), s.image_size);
+        if (s.mip_levels > 1) h ^= fnv(guest_pointer(s.mipmaps), s.mipmap_size) * 31;
+        t.dirty = false;
+        if (h == t.hash && t.source == nullptr && t.loaded != 0 && t.scale_x == 1.0f && t.scale_y == 1.0f) return;
+        if (t.scale_x != 1.0f || t.scale_y != 1.0f) create_texture_image(t, 1, 1);
+        if (t.texture == nil) return;
+        t.hash = h;
+        t.source = nullptr;
+        t.loaded = ++events_;
+        const uint32_t first_non_macro = (s.swizzle >> 16) & 0xFF;
+        const uint32_t block = f.compressed ? 4 : 1;
+        const uint32_t levels = std::min<uint32_t>(s.mip_levels, static_cast<uint32_t>(t.texture.mipmapLevelCount));
+        const MTLTextureType type = t.texture.textureType;
+        for (uint32_t level = 0; level < levels; ++level) {
+            const gx2::SurfaceInfo li = gx2::surface_info(s, level);
+            const uint32_t level_address =
+                level == 0 ? uint32_t{s.image} : s.mipmaps + (level > 1 ? uint32_t{s.mip_level_offset[level - 1]} : 0u);
+            const uint32_t swizzle = gx2::is_macro_tiled(li.tile_mode) && level < first_non_macro ? (s.swizzle & 0x700) : 0;
+            TiledLevel tl{};
+            tl.data = guest_pointer(level_address);
+            tl.base256b = (level_address | swizzle) >> 8;
+            tl.tile_mode = li.tile_mode;
+            tl.bpp = li.bpp;
+            tl.pitch = (level == 0 && r.tile_mode <= 1 && r.pitch > li.pitch) ? r.pitch : li.pitch;
+            tl.height = li.height;
+            tl.slices = std::max(li.depth, 1u);
+            tl.samples = 1;
+            tl.depth = r.depth_tiles;
+            const uint32_t width = std::max(1u, r.width >> level), height = std::max(1u, r.height >> level);
+            const uint32_t ew = (width + block - 1) / block, eh = (height + block - 1) / block;
+            const uint32_t slices = r.dim == gx2::kDim3D ? std::max(1u, r.depth >> level) : r.depth;
+            const size_t row = size_t{ew} * f.bytes, image = row * eh;
+            id<MTLBuffer> buffer = nil;
+            size_t offset = 0;
+            uint8_t* staging = upload(image * slices, 256, buffer, offset);
+            detile(tl, ew, eh, 0, slices, staging);
+            if (hw == fmt::k8_24) {
+                auto* v = reinterpret_cast<uint32_t*>(staging);
+                for (size_t i = 0; i < image * slices / 4; ++i) {
+                    const float d = static_cast<float>(v[i] & 0xFFFFFF) / 16777215.0f;
+                    std::memcpy(&v[i], &d, 4);
+                }
+            }
+            const uint32_t tex_w = std::max<uint32_t>(1, static_cast<uint32_t>(t.texture.width) >> level);
+            const uint32_t tex_h = std::max<uint32_t>(1, static_cast<uint32_t>(t.texture.height) >> level);
+            const MTLSize size = MTLSizeMake(std::min(width, tex_w), std::min(height, tex_h),
+                                             type == MTLTextureType3D ? slices : 1);
+            static const bool no_early = std::getenv("NFS_METAL_NO_EARLY_UPLOAD") != nullptr;
+            const bool early = !no_early && t.used_cb != submitted_ + 1;
+            id<MTLBlitCommandEncoder> blit = early ? early_blit() : blit_encoder("texture upload");
+            if (early) ++early_uploads_;
+            else t.used_cb = submitted_ + 1;
+            const uint32_t copies = type == MTLTextureType3D ? 1 : std::min<uint32_t>(slices, type == MTLTextureTypeCube ? 6 : static_cast<uint32_t>(t.texture.arrayLength));
+            for (uint32_t slice = 0; slice < copies; ++slice) {
+                [blit copyFromBuffer:buffer
+                           sourceOffset:offset + slice * image
+                      sourceBytesPerRow:row
+                    sourceBytesPerImage:type == MTLTextureType3D ? image : 0
+                             sourceSize:size
+                              toTexture:t.texture
+                       destinationSlice:slice
+                       destinationLevel:level
+                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+        }
+    }
+
+    id<MTLTexture> null_texture() {
+        if (null_texture_ == nil) {
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                         width:1
+                                                                                        height:1
+                                                                                     mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModeShared;
+            null_texture_ = [device_ newTextureWithDescriptor:d];
+            const uint32_t zero = 0;
+            [null_texture_ replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
+        }
+        return null_texture_;
+    }
+
+    id<MTLSamplerState> sampler(const uint32_t words[3], const float border[4], bool compare) {
+        uint32_t key_words[4] = {words[0], words[1], words[2], compare};
+        const uint64_t key = fnv(key_words, sizeof(key_words));
+        if (auto it = samplers_.find(key); it != samplers_.end()) return it->second;
+        const auto address_mode = [](uint32_t clamp) {
+            switch (clamp) {
+            case 0: return MTLSamplerAddressModeRepeat;
+            case 1: return MTLSamplerAddressModeMirrorRepeat;
+            case 2: return MTLSamplerAddressModeClampToEdge;
+            case 3: case 5: case 7: return MTLSamplerAddressModeMirrorClampToEdge;
+            default: return MTLSamplerAddressModeClampToBorderColor;
+            }
+        };
+        const uint32_t w0 = words[0], w1 = words[1];
+        MTLSamplerDescriptor* d = [MTLSamplerDescriptor new];
+        d.sAddressMode = address_mode(w0 & 7);
+        d.tAddressMode = address_mode((w0 >> 3) & 7);
+        d.rAddressMode = address_mode((w0 >> 6) & 7);
+        const uint32_t mag = (w0 >> 9) & 7, min = (w0 >> 12) & 7, mip = (w0 >> 17) & 3;
+        d.magFilter = (mag & 1) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        d.minFilter = (min & 1) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        d.mipFilter = mip == 0 ? MTLSamplerMipFilterNotMipmapped
+                      : mip == 2 ? MTLSamplerMipFilterLinear
+                                 : MTLSamplerMipFilterNearest;
+        d.lodMinClamp = (w1 & 0x3FF) / 64.0f;
+        d.lodMaxClamp = std::max(d.lodMinClamp, ((w1 >> 10) & 0x3FF) / 64.0f);
+        static const int forced = [] {
+            const char* v = std::getenv("NFS_ANISO");
+            return v ? std::atoi(v) : (std::getenv("CAFE_RPX") ? 4 : 0);
+        }();
+        uint32_t aniso = (w0 >> 19) & 7;
+        const bool force = forced > 0 && (min & 1) && mip == 2 && !compare;
+        if (force) aniso = std::max<uint32_t>(aniso, static_cast<uint32_t>(forced));
+        if (((mag >= 2 || min >= 2) && aniso > 0) || force) d.maxAnisotropy = 1u << std::min(aniso, 4u);
+        if (compare) d.compareFunction = static_cast<MTLCompareFunction>((w0 >> 26) & 7);
+        switch ((w0 >> 22) & 3) {
+        case 1: d.borderColor = MTLSamplerBorderColorOpaqueBlack; break;
+        case 2: d.borderColor = MTLSamplerBorderColorOpaqueWhite; break;
+        default: d.borderColor = MTLSamplerBorderColorTransparentBlack; break;
+        }
+        (void)border;
+        id<MTLSamplerState> s = [device_ newSamplerStateWithDescriptor:d];
+        samplers_[key] = s;
+        return s;
+    }
+
+    // ---------------------------------------------------------------- shaders
+    const Program* program(uint32_t address, uint32_t size, uint64_t& hash) {
+        const uint64_t key = (uint64_t{address} << 32) | size;
+        auto it = programs_.find(key);
+        if (it == programs_.end()) {
+            ProgramEntry e{0, {}, false};
+            if (size != 0 && guest_memory_committed(address, size)) {
+                std::vector<uint32_t> words(size / 4);
+                std::memcpy(words.data(), guest_pointer(address), words.size() * 4);
+                e.hash = fnv(words.data(), words.size() * 4);
+                std::string error;
+                e.ok = decode(words, e.program, error);
+                if (!e.ok) std::fprintf(stderr, "ttt2: gpu: shader at 0x%08X: %s\n", address, error.c_str());
+            }
+            it = programs_.emplace(key, std::move(e)).first;
+        }
+        hash = it->second.hash;
+        return it->second.ok ? &it->second.program : nullptr;
+    }
+
+    Shader* shader(Stage stage, uint32_t address, uint32_t size, uint32_t fetch_address, uint32_t fetch_size,
+                   const ShaderEnvironment& env) {
+        uint64_t program_hash = 0, fetch_hash = 0;
+        const Program* p = program(address, size, program_hash);
+        if (p == nullptr) return nullptr;
+        const Program* fetch = nullptr;
+        if (stage == Stage::kVertex && fetch_address != 0) fetch = program(fetch_address, fetch_size, fetch_hash);
+        const uint64_t keys[3] = {program_hash, fetch_hash, environment_key(env)};
+        const uint64_t key = fnv(keys, sizeof(keys));
+        if (auto it = shaders_.find(key); it != shaders_.end()) return it->second;
+        Shader*& entry = shaders_[key];
+        TranslatedShader info;
+        std::string error;
+        if (!translate(*p, fetch, env, info, error)) {
+            std::fprintf(stderr, "ttt2: gpu: cannot translate %s %016llx: %s\n", stage == Stage::kVertex ? "vs" : "ps",
+                         static_cast<unsigned long long>(program_hash), error.c_str());
+            return nullptr;
+        }
+        const uint64_t glsl_hash = fnv(info.glsl.data(), info.glsl.size());
+        // (Shared by environments that translate alike, as gpu/vulkan/draw.cpp's modules.)
+        uint64_t code = glsl_hash;
+        for (auto it = shaders_by_glsl_.find(code); it != shaders_by_glsl_.end(); it = shaders_by_glsl_.find(++code)) {
+            const TranslatedShader& o = it->second->info;
+            if (o.glsl == info.glsl && o.texture_mask == info.texture_mask && o.uses_registers == info.uses_registers &&
+                o.register_count == info.register_count) {
+                return entry = it->second.get();
+            }
+        }
+        auto s = std::make_unique<Shader>();
+        s->glsl_hash = glsl_hash;
+        const uint64_t cache_key = spirv_optimized() ? glsl_hash ^ 0x9E3779B97F4A7C15ull : glsl_hash;
+        s->spirv = load_cached_spirv(cache_key);
+        if (s->spirv.empty()) {
+            s->spirv = compile_spirv(compiler_, stage == Stage::kVertex, info.glsl, program_hash);
+            if (s->spirv.empty()) return nullptr;
+            store_cached_spirv(cache_key, s->spirv);
+        }
+        s->reads_frag_coord = info.glsl.find("gl_FragCoord") != std::string::npos;
+        s->info = std::move(info);
+        entry = s.get();
+        shaders_by_glsl_.emplace(code, std::move(s));
+        return entry;
+    }
+
+    struct WarmShaders {
+        std::mutex mutex;
+        std::unordered_map<std::string, id<MTLFunction>> functions;
+        std::vector<std::filesystem::path> files;
+    };
+    std::shared_ptr<WarmShaders> warm_shaders_;
+    uint64_t warm_hits_ = 0;
+
+    void warm_shader_cache() {
+        if (!present_option("NFS_PRECOMPILE")) return;
+        auto warm = std::make_shared<WarmShaders>();
+        std::error_code ec;
+        const auto cache = cache_directory();
+        if (cache.empty()) return;
+        for (std::filesystem::directory_iterator it(cache / "msl", ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& path = it->path();
+            const std::string name = path.filename().string();
+            if (name.size() < 22 || name.find_first_not_of("0123456789abcdef") != 16 || !it->is_regular_file(ec)) continue;
+            const auto suffix = name.substr(16);
+            if (spirv_optimized() ? suffix != "_o.metal" && suffix != "_p_o.metal"
+                                  : suffix != ".metal" && suffix != "_p.metal") continue;
+            warm->files.push_back(path);
+            warm->functions.emplace(name, nil);
+        }
+        if (warm->files.empty()) return;
+        warm_shaders_ = warm;
+        const char* count = std::getenv("TTT2_SHADER_THREADS");
+        const size_t workers = std::min<size_t>(warm->files.size(), count ? std::clamp(std::atoi(count), 1, 16) : 3);
+        const bool async = host::display::active().async_shaders;
+        std::fprintf(stderr, "ttt2: gpu: warming %zu native Metal shaders with %zu workers (%s)\n",
+                     warm->files.size(), workers, async ? "background" : "startup");
+        // Workers own the device and cache state. They never access the renderer or guest memory.
+        const auto work = [warm, device = device_]() {
+            for (;;) {
+                std::filesystem::path path;
+                {
+                    std::lock_guard lock(warm->mutex);
+                    if (warm->files.empty()) return;
+                    path = std::move(warm->files.back());
+                    warm->files.pop_back();
+                    if (!warm->functions.count(path.filename().string())) continue;
+                }
+                @autoreleasepool {
+                    std::ifstream in(path);
+                    if (!in) continue;
+                    std::string source{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+                    MTLCompileOptions* opts = [MTLCompileOptions new];
+                    opts.languageVersion = MTLLanguageVersion3_1;
+                    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
+                                                              options:opts error:nullptr];
+                    id<MTLFunction> fn = [lib newFunctionWithName:@"main0"];
+                    std::lock_guard lock(warm->mutex);
+                    auto it = warm->functions.find(path.filename().string());
+                    if (it != warm->functions.end()) it->second = fn;
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (size_t i = 0; i < workers; ++i) {
+            try {
+                std::thread thread(work);
+                if (async) thread.detach();
+                else threads.push_back(std::move(thread));
+            } catch (const std::system_error&) {
+                break; // normal first-use compilation handles any entries left cold
+            }
+        }
+        for (auto& thread : threads) thread.join();
+    }
+
+    // The stage's Metal function, with first-use compilation for every cold or failed warm entry.
+    id<MTLFunction> function(Shader* s, bool vertex, bool points) {
+        const int k = points ? 1 : 0;
+        if (s->function[k] != nil || s->failed[k]) return s->function[k];
+        char name[48];
+        std::snprintf(name, sizeof(name), "%016llx%s%s.metal", static_cast<unsigned long long>(s->glsl_hash),
+                      points ? "_p" : "", spirv_optimized() ? "_o" : "");
+        const std::filesystem::path path = cache_directory() / "msl" / name;
+        if (warm_shaders_) {
+            std::lock_guard lock(warm_shaders_->mutex);
+            auto entry = warm_shaders_->functions.find(name);
+            if (entry != warm_shaders_->functions.end()) {
+                s->function[k] = entry->second;
+                warm_shaders_->functions.erase(entry);
+                if (s->function[k]) {
+                    ++warm_hits_;
+                    return s->function[k];
+                }
+            }
+        }
+        std::string msl, entry = "main0";
+        if (std::ifstream in(path); in) {
+            msl.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        if (msl.empty()) {
+            msl = spirv_to_msl(s->spirv, vertex, points, entry);
+            if (!msl.empty()) std::ofstream(path) << msl;
+        }
+        if (msl.empty()) {
+            s->failed[k] = true;
+            return nil;
+        }
+        NSError* error = nil;
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_1;
+        const double t0 = now_seconds();
+        id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:msl.c_str()]
+                                                   options:options
+                                                     error:&error];
+        compile_seconds_ += now_seconds() - t0;
+        if (lib == nil) {
+            std::fprintf(stderr, "ttt2: gpu: Metal shader %016llx: %s\n", static_cast<unsigned long long>(s->glsl_hash),
+                         error.localizedDescription.UTF8String);
+            s->failed[k] = true;
+            return nil;
+        }
+        s->function[k] = [lib newFunctionWithName:[NSString stringWithUTF8String:entry.c_str()]];
+        if (s->function[k] == nil) s->failed[k] = true;
+        return s->function[k];
+    }
+
+    id<MTLRenderPipelineState> pipeline(const Registers& regs, Shader* vs, Shader* ps, const MTLPixelFormat* colors,
+                                        uint32_t color_count, MTLPixelFormat depth, uint32_t topology_class,
+                                        bool discard, uint32_t active_channels) {
+        PipelineKey k;
+        std::memset(&k, 0, sizeof(k));
+        k.vs = vs;
+        k.ps = ps;
+        k.color_count = color_count;
+        k.depth = static_cast<uint32_t>(depth);
+        const uint32_t color_control = regs[reg::CB_COLOR_CONTROL];
+        const uint32_t blend_enable = (color_control >> 8) & 0xFF;
+        const bool per_mrt = (color_control >> 7) & 1;
+        k.write_mask = regs[reg::CB_TARGET_MASK] & regs[reg::CB_SHADER_MASK] & active_channels;
+        if (ps->info.color_written_mask != 0) k.write_mask &= ps->info.color_written_mask;
+        for (uint32_t i = 0; i < color_count; ++i) {
+            k.colors[i] = static_cast<uint32_t>(colors[i]);
+            if (colors[i] == MTLPixelFormatInvalid) continue;
+            if ((blend_enable >> i) & 1 && !is_integer(colors[i])) {
+                k.blend[i] = (regs[reg::CB_BLEND0_CONTROL + (per_mrt ? i * 4 : 0)] & 0x7FFFFFFF) | 0x80000000u;
+            }
+        }
+        k.topology_class = topology_class;
+        k.discard = discard;
+        const uint64_t key = fnv(&k, sizeof(k));
+        if (auto it = pipelines_.find(key); it != pipelines_.end()) return it->second;
+        __strong id<MTLRenderPipelineState>& entry = pipelines_[key];
+        id<MTLFunction> vf = function(vs, true, topology_class == 0);
+        id<MTLFunction> ff = discard ? nil : function(ps, false, false);
+        if (vf == nil || (!discard && ff == nil)) return nil;
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = vf;
+        d.fragmentFunction = ff;
+        d.rasterizationEnabled = !discard;
+        d.inputPrimitiveTopology = topology_class == 0   ? MTLPrimitiveTopologyClassPoint
+                                   : topology_class == 1 ? MTLPrimitiveTopologyClassLine
+                                                         : MTLPrimitiveTopologyClassTriangle;
+        for (uint32_t i = 0; i < color_count && !discard; ++i) {
+            MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[i];
+            a.pixelFormat = colors[i];
+            if (colors[i] == MTLPixelFormatInvalid) continue;
+            const uint32_t m = (k.write_mask >> (4 * i)) & 0xF;
+            a.writeMask = ((m & 1) ? MTLColorWriteMaskRed : 0) | ((m & 2) ? MTLColorWriteMaskGreen : 0) |
+                          ((m & 4) ? MTLColorWriteMaskBlue : 0) | ((m & 8) ? MTLColorWriteMaskAlpha : 0);
+            if (const uint32_t b = k.blend[i]) {
+                a.blendingEnabled = YES;
+                a.sourceRGBBlendFactor = blend_factor(b & 0x1F);
+                a.rgbBlendOperation = blend_op((b >> 5) & 7);
+                a.destinationRGBBlendFactor = blend_factor((b >> 8) & 0x1F);
+                if ((b >> 29) & 1) {
+                    a.sourceAlphaBlendFactor = blend_factor((b >> 16) & 0x1F);
+                    a.alphaBlendOperation = blend_op((b >> 21) & 7);
+                    a.destinationAlphaBlendFactor = blend_factor((b >> 24) & 0x1F);
+                } else {
+                    a.sourceAlphaBlendFactor = a.sourceRGBBlendFactor;
+                    a.alphaBlendOperation = a.rgbBlendOperation;
+                    a.destinationAlphaBlendFactor = a.destinationRGBBlendFactor;
+                }
+            }
+        }
+        if (!discard) {
+            d.depthAttachmentPixelFormat = depth;
+            if (has_stencil(depth)) d.stencilAttachmentPixelFormat = depth;
+        }
+        NSError* error = nil;
+        const double t0 = now_seconds();
+        entry = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
+        compile_seconds_ += now_seconds() - t0;
+        if (entry == nil) {
+            static int said = 0;
+            if (said++ < 20) std::fprintf(stderr, "ttt2: gpu: Metal pipeline: %s\n", error.localizedDescription.UTF8String);
+        }
+        return entry;
+    }
+
+    id<MTLDepthStencilState> depth_stencil(uint32_t depth_control, bool has_depth, bool stencil_aspect, uint32_t ref,
+                                           uint32_t ref_bf) {
+        const uint32_t key_words[5] = {has_depth ? depth_control : 0, has_depth, stencil_aspect, (ref >> 8) & 0xFFFF,
+                                       (ref_bf >> 8) & 0xFFFF};
+        const uint64_t key = fnv(key_words, sizeof(key_words));
+        if (auto it = dss_.find(key); it != dss_.end()) return it->second;
+        MTLDepthStencilDescriptor* d = [MTLDepthStencilDescriptor new];
+        if (has_depth && ((depth_control >> 1) & 1)) d.depthCompareFunction = static_cast<MTLCompareFunction>((depth_control >> 4) & 7);
+        else d.depthCompareFunction = MTLCompareFunctionAlways;
+        d.depthWriteEnabled = has_depth && ((depth_control >> 2) & 1);
+        if (stencil_aspect && (depth_control & 1)) {
+            const bool backface = (depth_control >> 7) & 1;
+            const auto make = [&](uint32_t shift_func, uint32_t shift_ops, uint32_t r) {
+                MTLStencilDescriptor* s = [MTLStencilDescriptor new];
+                s.stencilCompareFunction = static_cast<MTLCompareFunction>((depth_control >> shift_func) & 7);
+                s.stencilFailureOperation = static_cast<MTLStencilOperation>((depth_control >> shift_ops) & 7);
+                s.depthStencilPassOperation = static_cast<MTLStencilOperation>((depth_control >> (shift_ops + 3)) & 7);
+                s.depthFailureOperation = static_cast<MTLStencilOperation>((depth_control >> (shift_ops + 6)) & 7);
+                s.readMask = (r >> 8) & 0xFF;
+                s.writeMask = (r >> 16) & 0xFF;
+                return s;
+            };
+            // Latte: STENCILFAIL at 11/23, STENCILZPASS at 14/26, STENCILZFAIL at 17/29 (gpu/vulkan/draw.cpp order).
+            MTLStencilDescriptor* front = [MTLStencilDescriptor new];
+            front.stencilCompareFunction = static_cast<MTLCompareFunction>((depth_control >> 8) & 7);
+            front.stencilFailureOperation = static_cast<MTLStencilOperation>((depth_control >> 11) & 7);
+            front.depthStencilPassOperation = static_cast<MTLStencilOperation>((depth_control >> 14) & 7);
+            front.depthFailureOperation = static_cast<MTLStencilOperation>((depth_control >> 17) & 7);
+            front.readMask = (ref >> 8) & 0xFF;
+            front.writeMask = (ref >> 16) & 0xFF;
+            MTLStencilDescriptor* back = front;
+            if (backface) {
+                back = [MTLStencilDescriptor new];
+                back.stencilCompareFunction = static_cast<MTLCompareFunction>((depth_control >> 20) & 7);
+                back.stencilFailureOperation = static_cast<MTLStencilOperation>((depth_control >> 23) & 7);
+                back.depthStencilPassOperation = static_cast<MTLStencilOperation>((depth_control >> 26) & 7);
+                back.depthFailureOperation = static_cast<MTLStencilOperation>((depth_control >> 29) & 7);
+                back.readMask = (ref_bf >> 8) & 0xFF;
+                back.writeMask = (ref_bf >> 16) & 0xFF;
+            }
+            (void)make;
+            d.frontFaceStencil = front;
+            d.backFaceStencil = back;
+        }
+        id<MTLDepthStencilState> s = [device_ newDepthStencilStateWithDescriptor:d];
+        dss_[key] = s;
+        return s;
+    }
+
+    // ----------------------------------------------------------- presentation
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+    bool build_interpolator(uint32_t w, uint32_t h, MTLPixelFormat fmt) API_AVAILABLE(macos(26.0)) {
+        if (![MTLFXFrameInterpolatorDescriptor supportsDevice:device_]) return false;
+        // Optional lower internal interpolation resolution (NFS_INTERP_SCALE=0.5|0.75, default 1.0):
+        // keeps real frames at full render scale while running MTLFXFrameInterpolator at fewer pixels.
+        static const float interp_scale = [] {
+            const char* e = std::getenv("NFS_INTERP_SCALE");
+            if (e == nullptr || e[0] == '\0') return 1.0f;
+            const float v = static_cast<float>(std::atof(e));
+            if (!std::isfinite(v) || v <= 0.0f || v >= 0.99f) return 1.0f;
+            return std::clamp(v, 0.5f, 0.95f);
+        }();
+        uint32_t iw = w;
+        uint32_t ih = h;
+        if (interp_scale < 0.99f) {
+            iw = std::max(320u, static_cast<uint32_t>(std::lround(static_cast<double>(w) * interp_scale)) & ~1u);
+            ih = std::max(180u, static_cast<uint32_t>(std::lround(static_cast<double>(h) * interp_scale)) & ~1u);
+            if (iw >= w || ih >= h) {
+                iw = w;
+                ih = h;
+            }
+        }
+        const bool scaled = (iw != w || ih != h);
+
+        MTLFXFrameInterpolatorDescriptor* desc = [MTLFXFrameInterpolatorDescriptor new];
+        desc.colorTextureFormat = fmt;
+        desc.outputTextureFormat = fmt;
+        desc.depthTextureFormat = MTLPixelFormatDepth32Float;
+        desc.motionTextureFormat = MTLPixelFormatRG16Float;
+        if (pre_hud_wanted()) desc.uiTextureFormat = fmt;
+
+        desc.inputWidth = iw;
+        desc.inputHeight = ih;
+        desc.outputWidth = iw;
+        desc.outputHeight = ih;
+
+        id<MTLFXFrameInterpolator> fx = [desc newFrameInterpolatorWithDevice:device_];
+        if (fx == nil) {
+            std::fprintf(stderr, "ttt2: GPU: MetalFX frame interpolation disabled: newFrameInterpolatorWithDevice failed (%ux%u)\n",
+                         iw, ih);
+            return false;
+        }
+
+        NSError* err = nil;
+        id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:kInterpShadersMsl]
+                                                      options:nil
+                                                        error:&err];
+        if (lib == nil) {
+            std::fprintf(stderr, "ttt2: GPU: MetalFX frame interpolation disabled: MSL compile failed: %s\n",
+                         err ? err.localizedDescription.UTF8String : "unknown");
+            return false;
+        }
+        id<MTLFunction> vs_fn = [lib newFunctionWithName:@"nfs_depth_vs"];
+        id<MTLFunction> fs_fn = [lib newFunctionWithName:@"nfs_depth_fs"];
+        id<MTLFunction> cs_fn = [lib newFunctionWithName:@"nfs_mv_cs"];
+        if (vs_fn == nil || fs_fn == nil || cs_fn == nil) {
+            std::fprintf(stderr, "ttt2: GPU: MetalFX frame interpolation disabled: shader entry points missing\n");
+            return false;
+        }
+
+        MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];
+        rpd.vertexFunction = vs_fn;
+        rpd.fragmentFunction = fs_fn;
+        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        id<MTLRenderPipelineState> depth_pso = [device_ newRenderPipelineStateWithDescriptor:rpd error:&err];
+        id<MTLComputePipelineState> mv_pso = [device_ newComputePipelineStateWithFunction:cs_fn error:&err];
+        MTLDepthStencilDescriptor* dsd = [MTLDepthStencilDescriptor new];
+        dsd.depthCompareFunction = MTLCompareFunctionAlways;
+        dsd.depthWriteEnabled = YES;
+        id<MTLDepthStencilState> depth_dss = [device_ newDepthStencilStateWithDescriptor:dsd];
+        if (depth_pso == nil || mv_pso == nil || depth_dss == nil) {
+            std::fprintf(stderr, "ttt2: GPU: MetalFX frame interpolation disabled: pipeline creation failed\n");
+            return false;
+        }
+        id<MTLRenderPipelineState> resample_pso = nil;
+        if (scaled) {
+            id<MTLFunction> rs_fn = [lib newFunctionWithName:@"nfs_resample_fs"];
+            if (rs_fn == nil) {
+                std::fprintf(stderr, "ttt2: GPU: MetalFX frame interpolation disabled: resample shader missing\n");
+                return false;
+            }
+            MTLRenderPipelineDescriptor* crpd = [MTLRenderPipelineDescriptor new];
+            crpd.vertexFunction = vs_fn;
+            crpd.fragmentFunction = rs_fn;
+            crpd.colorAttachments[0].pixelFormat = fmt;
+            resample_pso = [device_ newRenderPipelineStateWithDescriptor:crpd error:&err];
+            if (resample_pso == nil) {
+                std::fprintf(stderr, "ttt2: GPU: MetalFX frame interpolation disabled: resample PSO failed\n");
+                return false;
+            }
+        }
+
+        MTLTextureUsage color_usage = fx.colorTextureUsage | MTLTextureUsageShaderRead;
+        if (scaled) color_usage |= MTLTextureUsageRenderTarget;
+        const MTLTextureUsage out_usage = fx.outputTextureUsage | MTLTextureUsageShaderRead;
+        const MTLTextureUsage depth_usage = fx.depthTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        const MTLTextureUsage motion_usage = fx.motionTextureUsage | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+
+        id<MTLTexture> cur_tex = make_private_tex(device_, fmt, iw, ih, color_usage);
+        id<MTLTexture> prev_tex = make_private_tex(device_, fmt, iw, ih, color_usage);
+        id<MTLTexture> out_tex = make_private_tex(device_, fmt, iw, ih, out_usage);
+        id<MTLTexture> depth_tex = make_private_tex(device_, MTLPixelFormatDepth32Float, iw, ih, depth_usage);
+        id<MTLTexture> motion_tex = make_private_tex(device_, MTLPixelFormatRG16Float, iw, ih, motion_usage);
+        id<MTLTexture> ui_tex = pre_hud_wanted() ? make_private_tex(device_, fmt, iw, ih, fx.uiTextureUsage | MTLTextureUsageShaderRead | (scaled ? MTLTextureUsageRenderTarget : 0)) : nil;
+        if (!cur_tex || !prev_tex || !out_tex || !depth_tex || !motion_tex || (pre_hud_wanted() && !ui_tex)) {
+            std::fprintf(stderr, "ttt2: GPU: MetalFX frame interpolation disabled: texture allocation failed\n");
+            return false;
+        }
+        id<MTLTexture> display_extra = scaled ? make_private_tex(device_, fmt, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) : out_tex;
+        if (!display_extra) return false;
+        interp_.fx = fx;
+        interp_.depth_pso = depth_pso;
+        interp_.depth_dss = depth_dss;
+        interp_.mv_pso = mv_pso;
+        interp_.resample_pso = resample_pso;
+        interp_.current = cur_tex;
+        interp_.previous = prev_tex;
+        interp_.extra = out_tex;
+        interp_.depth = depth_tex;
+        interp_.motion = motion_tex;
+        interp_.ui = ui_tex;
+        interp_.display_extra = display_extra;
+        std::fprintf(stderr, "ttt2: GPU: native MetalFX interpolator active (%ux%u, working %ux%u)\n", w, h, iw, ih);
+        return true;
+    }
+
+    struct InterpState {
+        id fx = nil; // typed inside the macOS 26 encode path
+        id<MTLRenderPipelineState> depth_pso = nil, resample_pso = nil;
+        id<MTLDepthStencilState> depth_dss = nil;
+        id<MTLComputePipelineState> mv_pso = nil;
+        id<MTLTexture> current = nil, previous = nil, extra = nil, display_extra = nil, depth = nil, motion = nil, ui = nil;
+        uint32_t w = 0, h = 0;
+        MTLPixelFormat fmt = MTLPixelFormatInvalid;
+        uint64_t seq = 0;
+        float view[16]{}, vp[16]{};
+        bool seeded = false, reset = true, motion_ready = false;
+    } interp_;
+
+    template<class Camera>
+    id<MTLTexture> interpolate(id<MTLTexture> scan, uint64_t after_event, double dt) API_AVAILABLE(macos(26.0)) {
+        if constexpr (requires { sizeof(Camera); }) {
+            const Camera cam = static_cast<Camera (*)()>(&::nfs_camera_latest)();
+            return interpolate_camera(scan, after_event, dt, cam);
+        } else {
+            static bool reported = false;
+            if (!reported) std::fprintf(stderr, "ttt2: GPU: interpolation unavailable: missing NFS scene camera publisher\n");
+            reported = true;
+            return nil;
+        }
+    }
+
+    template<class Camera>
+    id<MTLTexture> interpolate_camera(id<MTLTexture> scan, uint64_t after_event, double dt, const Camera& cam)
+        API_AVAILABLE(macos(26.0)) {
+        if (scan.width != interp_.w || scan.height != interp_.h || scan.pixelFormat != interp_.fmt) {
+            interp_ = {};
+            interp_.w = static_cast<uint32_t>(scan.width);
+            interp_.h = static_cast<uint32_t>(scan.height);
+            interp_.fmt = scan.pixelFormat;
+            if (!build_interpolator(interp_.w, interp_.h, interp_.fmt)) {
+                interp_.fx = nil;
+                std::fprintf(stderr, "ttt2: GPU: native MetalFX interpolator unavailable for this device/scan format\n");
+            }
+        }
+        if (!interp_.fx) return nil;
+        Target* scene = nullptr;
+        for (const auto& p : targets_) {
+            const MTLPixelFormat f = p->texture.pixelFormat;
+            if (!p->depth || p->written <= after_event || p->written <= p->overwritten || p->pending_clear ||
+                p->texture.width != scan.width || std::abs(int(p->texture.height) - int(scan.height)) > 64 ||
+                (f != MTLPixelFormatDepth32Float && f != MTLPixelFormatDepth32Float_Stencil8)) continue;
+            if (!scene || p->written > scene->written) scene = p.get();
+        }
+        // nfs_camera_latest() is already filtered by the shared game camera hook (sky and mirrors excluded).
+        float dist2 = 0, dot = 0;
+        for (int i = 0; i < 3; ++i) {
+            const auto pos = [i](const float* v) {
+                return -(v[4*i] * v[12] + v[4*i+1] * v[13] + v[4*i+2] * v[14]);
+            };
+            const float d = pos(cam.view) - pos(interp_.view);
+            dist2 += d * d;
+            dot += cam.view[4*i+2] * interp_.view[4*i+2];
+        }
+        static const char* z = std::getenv("NFS_METALFX_INTERP_Z");
+        static const float near_damp = [] {
+            const char* v = std::getenv("NFS_METALFX_INTERP_NEAR");
+            const float distance = v ? float(std::atof(v)) : 0.0f;
+            return std::isfinite(distance) ? std::max(0.0f, distance) : 0.0f;
+        }();
+        MvUniforms u{};
+        u.width = static_cast<uint32_t>(interp_.current.width);
+        u.height = static_cast<uint32_t>(interp_.current.height);
+        u.src_height = interp_.h;
+        u.clip_space_dx = z && std::strcmp(z, "dx") == 0;
+        u.depth_reversed = z && std::strcmp(z, "rev") == 0;
+        u.near_plane = std::max(cam.near_plane, 0.001f);
+        u.far_plane = std::max(cam.far_plane, u.near_plane + 1.0f);
+        u.near_damp = near_damp;
+        const bool fresh = cam.seq && cam.seq != interp_.seq;
+        if (static const bool ct = std::getenv("NFS_INTERP_CAM_TRACE") != nullptr; ct) {
+            static uint64_t n = 0;
+            if (++n % 15 == 0 || n < 40) {
+                const auto pos = [](const float* v, int i) { return -(v[4*i] * v[12] + v[4*i+1] * v[13] + v[4*i+2] * v[14]); };
+                std::fprintf(stderr, "camtrace %llu seq %llu (+%llu) pos %.2f %.2f %.2f fwd %.3f %.3f %.3f dist2 %.4f dot %.5f fov %.2f asp %.3f near %.3f far %.1f%c",
+                             (unsigned long long)n, (unsigned long long)cam.seq, (unsigned long long)(cam.seq - interp_.seq),
+                             pos(cam.view, 0), pos(cam.view, 1), pos(cam.view, 2), cam.view[2], cam.view[6], cam.view[10],
+                             dist2, dot, cam.fov_y_deg, cam.aspect, cam.near_plane, cam.far_plane, 10);
+            }
+        }
+        if (!scene || !fresh) {
+            if (!fresh) ++missing_camera_;
+            if (!scene) ++missing_depth_;
+            interp_.seq = cam.seq;
+            interp_.seeded = false;
+            interp_.reset = true;
+            return nil;
+        }
+        static const bool guard = present_option("NFS_INTERP_GUARD");
+        static const auto limit = [](const char* name, double fallback, double lo, double hi) {
+            const char* v = std::getenv(name);
+            return v ? std::clamp(std::atof(v), lo, hi) : fallback;
+        };
+        static const double max_dt = 0.001 * limit("NFS_INTERP_MAX_DT_MS", 38, 20, 200);
+        static const double max_dist = limit("NFS_INTERP_MAX_SPEED", 4.5, 0.5, 50);
+        static const double min_dot = std::cos(limit("NFS_INTERP_MAX_ROT_DEG", 12, 2, 90) * 0.0174532925199433);
+        const bool skip = guard && (dt > max_dt || dist2 > max_dist * max_dist || dot < min_dot ||
+                                    completed_.load() < last_present_submit_);
+        const bool make = !skip && scene && fresh && interp_.seeded && dt > 0 && dt < 0.25 && dist2 <= 400 && dot >= 0.7f &&
+                          build_reproj_matrix(cam.vp, interp_.vp, u);
+        id<MTLCommandBuffer> cb = cmd();
+        // With a HUD layer: interpolate the pre-HUD image, hand MetalFX the finished frame as uiTexture
+        // (uiTextureComposited=YES): it takes the HUD out and puts it back sharp and unmoved.
+        id<MTLTexture> pre = pre_hud_scan_valid_ ? display_values(pre_hud_scan_, pre_hud_values_) : nil;
+        const bool hud = interp_.ui != nil && pre && pre.width == scan.width && pre.height == scan.height &&
+                         pre.pixelFormat == scan.pixelFormat;
+        copy_or_resample_2d(cb, interp_.resample_pso, hud ? pre : scan, interp_.current);
+        // (uiTexture must not be nil once uiTextureFormat is set: without a snapshot, ui == color, no HUD diff.)
+        if (interp_.ui) copy_or_resample_2d(cb, interp_.resample_pso, scan, interp_.ui);
+        if (hud) ++hud_frames_; else ++nohud_frames_;
+        if (make) {
+            id<MTLTexture> scene_depth = scene->texture;
+            id<MTLFXFrameInterpolator> fx = interp_.fx;
+            // 2. Normalize scene depth (handles 704-vs-720 crop and D32S8 -> D32Float).
+            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            rpd.depthAttachment.texture = interp_.depth;
+            rpd.depthAttachment.loadAction = MTLLoadActionDontCare;
+            rpd.depthAttachment.storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> ren = [cb renderCommandEncoderWithDescriptor:rpd];
+            [ren setRenderPipelineState:interp_.depth_pso];
+            [ren setDepthStencilState:interp_.depth_dss];
+            [ren setFragmentTexture:scene_depth atIndex:0];
+            [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
+            [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [ren endEncoding];
+
+            // 3. Compute per-pixel camera motion vectors (RG16Float, backward pixel offsets). With camera vectors
+            // off (default, motionVectorScale 0) only once, so the texture holds finite values (0 * NaN = NaN).
+            static const bool camera_mv = [] { const char* c = std::getenv("NFS_METALFX_INTERP_CAMERA_MV"); return c && c[0] == '1'; }();
+            if (camera_mv || !interp_.motion_ready) {
+            interp_.motion_ready = true;
+            id<MTLComputeCommandEncoder> cmp = [cb computeCommandEncoder];
+            [cmp setComputePipelineState:interp_.mv_pso];
+            [cmp setTexture:interp_.depth atIndex:0];
+            [cmp setTexture:interp_.motion atIndex:1];
+            [cmp setBytes:&u length:sizeof(u) atIndex:0];
+            const MTLSize tg = MTLSizeMake(8, 8, 1);
+            const MTLSize grid = MTLSizeMake((u.width + 7u) / 8u, (u.height + 7u) / 8u, 1);
+            [cmp dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+            [cmp endEncoding];
+            }
+
+            // 4. Encode Apple MetalFX frame interpolation (prev_color -> cur_color).
+            fx.colorTexture = interp_.current;
+            fx.prevColorTexture = interp_.previous;
+            fx.depthTexture = interp_.depth;
+            fx.motionTexture = interp_.motion;
+            fx.outputTexture = interp_.extra;
+            fx.uiTexture = interp_.ui;
+            fx.uiTextureComposited = interp_.ui ? YES : NO;
+            static const float mv_scale = [] {
+                // Camera motion vectors are opt-in (NFS_METALFX_INTERP_CAMERA_MV=1): measured 2026-12-09 on the M1,
+                // they never beat MetalFX's own optical flow and made zoomed/inner-rectangle frames in a burnout
+                // (gen vs real neighbour 7.0 vs 0.5 with optical flow only). The chase-cam car moves with the camera,
+                // so camera-only vectors are wrong on it anyway.
+                if (const char* c = std::getenv("NFS_METALFX_INTERP_CAMERA_MV"); c == nullptr || c[0] != '1') {
+                    std::fprintf(stderr, "nfs: interp: optical flow only (NFS_METALFX_INTERP_CAMERA_MV=1 for camera vectors)\n");
+                    return 0.0f;
+                }
+                if (const char* z = std::getenv("NFS_METALFX_INTERP_MV_ZERO"); z != nullptr && z[0] == '1') {
+                    std::fprintf(stderr, "nfs: interp: NFS_METALFX_INTERP_MV_ZERO=1 (motionVectorScale=0, optical flow only)\n");
+                    return 0.0f;
+                }
+                if (const char* s = std::getenv("NFS_METALFX_INTERP_MV_SIGN"); s != nullptr && std::atoi(s) < 0) {
+                    std::fprintf(stderr, "nfs: interp: NFS_METALFX_INTERP_MV_SIGN=-1 (inverted motionVectorScale)\n");
+                    return -1.0f;
+                }
+                return 1.0f;
+            }();
+            fx.motionVectorScaleX = mv_scale;
+            fx.motionVectorScaleY = mv_scale;
+            fx.jitterOffsetX = cam.jitter_x;
+            fx.jitterOffsetY = cam.jitter_y;
+            fx.nearPlane = u.near_plane;
+            fx.farPlane = u.far_plane;
+            fx.fieldOfView = std::clamp(cam.fov_y_deg, 1.0f, 175.0f);
+            fx.aspectRatio = std::clamp((cam.aspect > 0.1f ? cam.aspect : float(scan.width) / scan.height), 0.25f, 6.0f);
+            fx.deltaTime = std::clamp(float(dt), 1e-4f, 0.25f);
+            fx.depthReversed = u.depth_reversed ? YES : NO;
+            fx.shouldResetHistory = interp_.reset ? YES : NO;
+            [fx encodeToCommandBuffer:cb];
+
+            if (interp_.display_extra != interp_.extra)
+                copy_or_resample_2d(cb, interp_.resample_pso, interp_.extra, interp_.display_extra);
+        }
+        std::swap(interp_.previous, interp_.current);
+        interp_.reset = !make;
+        interp_.seeded = true;
+        interp_.seq = cam.seq;
+        std::memcpy(interp_.view, cam.view, sizeof(interp_.view));
+        std::memcpy(interp_.vp, cam.vp, sizeof(interp_.vp));
+        return make ? interp_.display_extra : nil;
+    }
+#endif
+    static bool present_option(const char* name) {
+        const char* value = std::getenv(name);
+        return value && value[0] == '1';
+    }
+    const bool spatial_requested_ = [] {
+        const char* v = std::getenv("NFS_METALFX");
+        return v && *v ? *v == '1' : nfs_metalfx_preset() != NfsMetalFxPreset::kOff;
+    }();
+    const bool interp_requested_ = present_option("NFS_METALFX_INTERP");
+    const int fill_mode_ = [] {
+        const char* s = std::getenv("NFS_FILL");
+        const int n = s ? std::atoi(s) : 0;
+        return n == 1 || n == 2 ? n : 0;
+    }();
+    const bool stretch_ = fill_mode_ == 1;
+    const bool skip_drc_ = present_option("NFS_SKIP_DRC_RENDER");
+    const uint32_t cube_interval_ = [] {
+        const char* s = std::getenv("NFS_CUBE_THROTTLE");
+        return s ? static_cast<uint32_t>(std::max(0, std::atoi(s))) : 0u;
+    }();
+    Target* drc_target_ = nullptr;
+    uint64_t cube_discovery_frame_ = 0, cube_skips_ = 0, drc_skips_ = 0;
+
+    bool hidden_drc(const Target* t) const {
+        return skip_drc_ && t && t == drc_target_ && !t->drc_observed && !t->write_back && !tv_targets_.count(t);
+    }
+    bool reuse_cube(const Target* t) const {
+        return cube_interval_ >= 2 && frame_number_ > cube_discovery_frame_ + 1 &&
+               frame_number_ % cube_interval_ && t && t->ever_drawn && t->written > t->overwritten && !t->pending_clear;
+    }
+    const uint32_t output_cap_ = [] {
+        const char* v = std::getenv("NFS_METALFX_OUT");
+        const int cap = v && *v >= '0' && *v <= '9' ? std::atoi(v) : 0;
+        return cap >= 360 && cap <= 8640 ? uint32_t(cap) : 0u;
+    }();
+    double present_wait_[5] = {};
+    uint64_t last_swap_event_ = 0, real_presents_ = 0, extra_presents_ = 0, last_present_submit_ = 0;
+    uint64_t missing_camera_ = 0, missing_depth_ = 0, hud_frames_ = 0, nohud_frames_ = 0;
+    struct Shown {
+        std::atomic<uint64_t> real{0}, generated{0};
+        // On-screen pacing (presentedTime deltas): <12 ms, 12-21 (one refresh), 21-29, 29-38 (two), >38; max.
+        std::mutex m;
+        double last = 0, max_gap = 0;
+        uint64_t bins[5] = {};
+        void presented(double t) {
+            std::lock_guard lock(m);
+            if (last > 0 && t > last) {
+                const double ms = (t - last) * 1000.0;
+                bins[ms < 12 ? 0 : ms < 21 ? 1 : ms < 29 ? 2 : ms < 38 ? 3 : 4]++;
+                max_gap = std::max(max_gap, ms);
+            }
+            last = t;
+        }
+    };
+    std::shared_ptr<Shown> shown_;
+    bool new_tv_scan_ = false;
+    double last_swap_time_ = 0, measured_period_ = 1001.0 / 30000.0;
+#if __has_include(<MetalFX/MetalFX.h>)
+    id<MTLFXSpatialScaler> spatial_ = nil;
+    id<MTLTexture> scaled_scan_ = nil, spatial_input_ = nil;
+    std::array<NSUInteger, 5> spatial_key_{};
+#endif
+
+    id<MTLTexture> upscale(id<MTLTexture> src, uint32_t w, uint32_t h) {
+        if (!spatial_requested_ || !src || w < 2 || h < 2) return src;
+#if __has_include(<MetalFX/MetalFX.h>)
+        if (@available(macOS 13.0, *)) {
+            const uint32_t sw = static_cast<uint32_t>(src.width), sh = static_cast<uint32_t>(src.height);
+            uint32_t ow = w, oh = h;
+            if (output_cap_) {
+                oh = std::min(h, output_cap_);
+                ow = std::max(2u, uint32_t(uint64_t(oh) * (stretch_ ? w : sw) / (stretch_ ? h : sh)) & ~1u);
+                if (ow > w) {
+                    ow = w & ~1u;
+                    if (!stretch_) oh = std::max(2u, uint32_t(uint64_t(ow) * sh / sw) & ~1u);
+                }
+            } else if (!stretch_) {
+                if (uint64_t(w) * sh > uint64_t(h) * sw) ow = std::max(2u, uint32_t(uint64_t(h) * sw / sh) & ~1u);
+                else oh = std::max(2u, uint32_t(uint64_t(w) * sh / sw) & ~1u);
+            }
+            if (ow <= sw || oh <= sh) return src;
+            const std::array<NSUInteger, 5> key{sw, sh, ow, oh, src.pixelFormat};
+            if (key != spatial_key_) {
+                spatial_key_ = key;
+                spatial_ = nil;
+                scaled_scan_ = spatial_input_ = nil;
+                if ([MTLFXSpatialScalerDescriptor supportsDevice:device_]) {
+                    MTLFXSpatialScalerDescriptor* d = [MTLFXSpatialScalerDescriptor new];
+                    d.inputWidth = sw;
+                    d.inputHeight = sh;
+                    d.outputWidth = ow;
+                    d.outputHeight = oh;
+                    d.colorTextureFormat = d.outputTextureFormat = src.pixelFormat;
+                    d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                    spatial_ = [d newSpatialScalerWithDevice:device_];
+                }
+                if (spatial_) {
+                    scaled_scan_ = make_private_tex(device_, src.pixelFormat, ow, oh, spatial_.outputTextureUsage | MTLTextureUsageShaderRead);
+                }
+                if (!scaled_scan_) spatial_ = nil;
+                std::fprintf(stderr, "ttt2: GPU: native MetalFX spatial %s (%ux%u -> %ux%u)\n",
+                             spatial_ ? "active" : "unavailable; using sampler", sw, sh, ow, oh);
+            }
+            if (!spatial_) return src;
+            if ((src.usage & spatial_.colorTextureUsage) != spatial_.colorTextureUsage) {
+                if (!spatial_input_) spatial_input_ = make_private_tex(device_, src.pixelFormat, sw, sh,
+                                                                        spatial_.colorTextureUsage | MTLTextureUsageShaderRead);
+                if (!spatial_input_) {
+                    spatial_ = nil;
+                    std::fprintf(stderr, "ttt2: GPU: spatial input allocation failed; using sampler\n");
+                    return src;
+                }
+                blit_copy_2d(cmd(), src, spatial_input_, sw, sh);
+                src = spatial_input_;
+            }
+            spatial_.colorTexture = src;
+            spatial_.outputTexture = scaled_scan_;
+            spatial_.inputContentWidth = sw;
+            spatial_.inputContentHeight = sh;
+            end_encoders(); // (MetalFX encodes its own passes)
+            [spatial_ encodeToCommandBuffer:cmd()];
+            return scaled_scan_;
+        }
+#endif
+        static bool reported = false;
+        if (!reported) std::fprintf(stderr, "ttt2: GPU: spatial MetalFX unavailable; using sampler\n");
+        reported = true;
+        return src;
+    }
+
+    static MTLPixelFormat display_format(MTLPixelFormat f) {
+        if (f == MTLPixelFormatRGBA8Unorm_sRGB) return MTLPixelFormatRGBA8Unorm;
+        if (f == MTLPixelFormatBGRA8Unorm_sRGB) return MTLPixelFormatBGRA8Unorm;
+        return f;
+    }
+    id<MTLTexture> tv_values_ = nil, pre_hud_values_ = nil;
+    static id<MTLTexture> display_values(id<MTLTexture> src, __strong id<MTLTexture>& view) {
+        if (!src || display_format(src.pixelFormat) == src.pixelFormat) {
+            view = nil;
+            return src;
+        }
+        if (view.parentTexture != src) view = [src newTextureViewWithPixelFormat:display_format(src.pixelFormat)];
+        return view ? view : src;
+    }
+
+    void init_presentation() {
+        layer_ = (__bridge CAMetalLayer*)host::create_metal_layer();
+        layer_.device = device_;
+        layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer_.framebufferOnly = YES;
+        layer_.maximumDrawableCount = 3;
+        // The frame-generation presenter uses successive display refreshes for the pair.
+        const char* vsync = std::getenv("NFS_VSYNC");
+        const bool sync = interp_requested_ || !vsync || *vsync != '0';
+        layer_.displaySyncEnabled = sync && !std::getenv("NFS_METAL_NO_VSYNC");
+        std::fprintf(stderr, "ttt2: gpu: Metal display sync %s\n", layer_.displaySyncEnabled ? "on" : "off");
+        if (interp_requested_ && present_option("NFS_METALFX_INTERP_TRACE")) shown_ = std::make_shared<Shown>();
+        NSError* error = nil;
+        id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:kPresentSource]
+                                                   options:nil
+                                                     error:&error];
+        if (lib == nil) fatal("Metal: present shader: %s", error.localizedDescription.UTF8String);
+        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"present_vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"present_fs"];
+        pd.colorAttachments[0].pixelFormat = layer_.pixelFormat;
+        present_pipeline_ = [device_ newRenderPipelineStateWithDescriptor:pd error:&error];
+        if (present_pipeline_ == nil) fatal("Metal: present pipeline: %s", error.localizedDescription.UTF8String);
+        MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        present_sampler_ = [device_ newSamplerStateWithDescriptor:sd];
+        const uint32_t fps = host::display::active().fps;
+        frame_seconds_ = 1.0 / (fps >= 15 && fps <= 60 ? fps : 30);
+        if (const char* v = std::getenv("NFS_METAL_FRAME_MS")) frame_seconds_ = std::atof(v) / 1000.0;
+    }
+
+    MTLViewport picture_viewport(uint32_t w, uint32_t h, id<MTLTexture> image) const {
+        const int32_t iw = static_cast<int32_t>(image.width), ih = static_cast<int32_t>(image.height);
+        bool one_to_one = false;
+        host::touch::Rect rect = host::touch::letterbox(w, h, iw, ih, &one_to_one);
+        if (stretch_ || (fill_mode_ == 2 && !one_to_one)) {
+            static const int lines = [] {
+                const char* s = std::getenv("NFS_FILL_CROP");
+                return s ? std::clamp(std::atoi(s), 0, 180) : 8;
+            }();
+            const int crop = static_cast<int>(int64_t{ih} * lines / 720);
+            const int active = ih - (4 * crop < ih ? 2 * crop : 0);
+            const double scale = std::max(double(w) / iw, double(h) / active);
+            rect.w = stretch_ ? int(w) : int(std::lround(iw * scale));
+            rect.h = stretch_ ? int(int64_t{h} * ih / active) : int(std::lround(ih * scale));
+            rect.x = (int(w) - rect.w) / 2;
+            rect.y = (int(h) - rect.h) / 2;
+        }
+        host::note_picture(rect, w, h);
+        return {double(rect.x), double(rect.y), double(rect.w), double(rect.h), 0, 1};
+    }
+
+    void draw_drawable(id<CAMetalDrawable> drawable, id<MTLTexture> scan) {
+        const uint32_t w = static_cast<uint32_t>(drawable.texture.width), h = static_cast<uint32_t>(drawable.texture.height);
+        scan = upscale(scan, w, h);
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        id<MTLRenderCommandEncoder> e = [cmd() renderCommandEncoderWithDescriptor:rp];
+        if (scan) {
+            [e setViewport:picture_viewport(w, h, scan)];
+            [e setRenderPipelineState:present_pipeline_];
+            [e setFragmentTexture:scan atIndex:0];
+            [e setFragmentSamplerState:present_sampler_ atIndex:0];
+            [e setFragmentBytes:&sharpness_ length:sizeof(sharpness_) atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [e endEncoding];
+    }
+
+    void queue_drawable(id<CAMetalDrawable> drawable, double interval, double hz, bool generated) {
+        if (shown_) {
+            auto counts = shown_;
+            [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+                if (d.presentedTime > 0) (generated ? counts->generated : counts->real).fetch_add(1);
+            }];
+        }
+        static const bool no_pace = std::getenv("NFS_INTERP_NOPACE") != nullptr; // (diagnosis: plain presents)
+        if (no_pace) {
+            [cmd() presentDrawable:drawable];
+            return;
+        }
+        const double minimum = hz > 20 ? interval - 0.5 / hz : interval * 0.75;
+        [cmd() presentDrawable:drawable afterMinimumDuration:std::max(0.0, minimum)];
+    }
+
+    // NFS_METAL_PRESENT_THREAD=1 (with interpolation): the title thread prepares each frame's images (real and
+    // generated, already upscaled) in a ring and returns; this thread shows them one display refresh apart, so
+    // waiting for drawables no longer holds up the title.
+    struct PresentSlot {
+        id<MTLTexture> real = nil, extra = nil;
+        bool busy = false;
+    };
+    std::array<PresentSlot, 3> slots_{};
+    std::deque<int> ready_slots_;
+    std::mutex present_mutex_;
+    std::condition_variable present_cv_;
+    std::thread present_thread_;
+    bool present_stop_ = false;
+    uint32_t present_slot_next_ = 0;
+    std::atomic<uint64_t> present_dropped_{0};
+
+    void show_on_drawable(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<MTLTexture> image) {
+        const uint32_t w = static_cast<uint32_t>(drawable.texture.width), h = static_cast<uint32_t>(drawable.texture.height);
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+        if (image) {
+            [e setViewport:picture_viewport(w, h, image)];
+            [e setRenderPipelineState:present_pipeline_];
+            [e setFragmentTexture:image atIndex:0];
+            [e setFragmentSamplerState:present_sampler_ atIndex:0];
+            [e setFragmentBytes:&sharpness_ length:sizeof(sharpness_) atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [e endEncoding];
+    }
+
+    void present_loop() {
+        for (;;) {
+            int i;
+            {
+                std::unique_lock lock(present_mutex_);
+                present_cv_.wait(lock, [&] { return present_stop_ || !ready_slots_.empty(); });
+                if (present_stop_) return;
+                i = ready_slots_.front();
+                ready_slots_.pop_front();
+            }
+            PresentSlot& slot = slots_[i];
+            auto counts = shown_;
+            const auto show = [&](id<MTLTexture> image, bool generated, bool last) {
+                id<CAMetalDrawable> d = [layer_ nextDrawable];
+                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                if (d) {
+                    show_on_drawable(cb, d, image);
+                    if (counts) {
+                        [d addPresentedHandler:^(id<MTLDrawable> x) {
+                            if (x.presentedTime > 0) {
+                                (generated ? counts->generated : counts->real).fetch_add(1);
+                                counts->presented(x.presentedTime);
+                            }
+                        }];
+                    }
+                    [cb presentDrawable:d];
+                }
+                if (last) {
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                        std::lock_guard lock(present_mutex_);
+                        slots_[i].busy = false;
+                        present_cv_.notify_all();
+                    }];
+                }
+                [cb commit];
+            };
+            if (slot.extra) show(slot.extra, true, false);
+            show(slot.real, false, true);
+        }
+    }
+
+    // Copies `image` into the slot's own texture (the sources are reused next frame).
+    id<MTLTexture> slot_copy(id<MTLTexture> image, __strong id<MTLTexture>& keep) {
+        if (!image) return nil;
+        if (!keep || keep.width != image.width || keep.height != image.height || keep.pixelFormat != image.pixelFormat) {
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:image.pixelFormat
+                                                                                         width:image.width
+                                                                                        height:image.height
+                                                                                     mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModePrivate;
+            keep = [device_ newTextureWithDescriptor:d];
+        }
+        [blit_encoder("present slot") copyFromTexture:image toTexture:keep];
+        return keep;
+    }
+
+    bool present_threaded(double dt, uint64_t after) {
+        static const bool on = std::getenv("NFS_METAL_PRESENT_THREAD") != nullptr;
+        if (!on || !interp_requested_) return false;
+        if (!present_thread_.joinable()) present_thread_ = std::thread([this] { present_loop(); });
+        // A free slot: wait a little for the presenter, else drop this frame (the title must not stall).
+        int i = -1;
+        {
+            std::unique_lock lock(present_mutex_);
+            present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
+                for (auto& s : slots_) if (!s.busy) return true;
+                return false;
+            });
+            for (int k = 0; k < 3 && i < 0; ++k) {
+                const int c = (present_slot_next_ + k) % 3;
+                if (!slots_[c].busy) i = c;
+            }
+            if (i >= 0) slots_[i].busy = true;
+        }
+        if (i < 0) {
+            ++present_dropped_;
+            flush();
+            return true;
+        }
+        present_slot_next_ = (i + 1) % 3;
+        uint32_t w = 0, h = 0;
+        host::drawable_size(w, h);
+        if (w && h && (layer_.drawableSize.width != w || layer_.drawableSize.height != h)) layer_.drawableSize = CGSizeMake(w, h);
+        id<MTLTexture> extra = nil;
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+        if (@available(macOS 26.0, *)) {
+            if (scan_[0]) extra = interpolate<NfsCameraSnapshot>(display_values(scan_[0], tv_values_), after, dt);
+        }
+#endif
+        PresentSlot& slot = slots_[i];
+        slot.extra = extra ? slot_copy(upscale(extra, w, h), slot.extra) : nil;
+        __strong id<MTLTexture>& real_keep = slot.real;
+        slot.real = slot_copy(upscale(display_values(scan_[0], tv_values_), w, h), real_keep);
+        if (extra) ++extra_presents_;
+        ++real_presents_;
+        if (pre_hud_scan_valid_) dump_frame(pre_hud_scan_, "prehud");
+        dump_frame(slot.real, "real");
+        if (slot.extra) dump_frame(slot.extra, "gen");
+        last_present_submit_ = flush();
+        {
+            std::lock_guard lock(present_mutex_);
+            ready_slots_.push_back(i);
+        }
+        present_cv_.notify_all();
+        return true;
+    }
+
+    void present() {
+        const double now = now_seconds(), dt = now - last_swap_time_;
+        last_swap_time_ = now;
+        if (dt > 0.005 && dt < 0.2) measured_period_ = 0.9 * measured_period_ + 0.1 * dt;
+        const uint64_t after = last_swap_event_;
+        last_swap_event_ = events_;
+        const bool fresh_scan = new_tv_scan_;
+        new_tv_scan_ = false;
+        uint32_t w = 0, h = 0;
+        host::drawable_size(w, h);
+        const bool resized = layer_.drawableSize.width != w || layer_.drawableSize.height != h;
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+        if (resized || !fresh_scan) {
+            interp_.seeded = false;
+            interp_.reset = true;
+        }
+#endif
+        if (!w || !h) return;
+        if (resized) layer_.drawableSize = CGSizeMake(w, h);
+        end_encoders();
+        if (fresh_scan && present_threaded(dt, after)) return;
+        double tp0 = now_seconds();
+        id<CAMetalDrawable> first = [layer_ nextDrawable];
+        double tp1 = now_seconds();
+        present_wait_[0] += tp1 - tp0;
+        if (!first) {
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+            interp_.seeded = false;
+            interp_.reset = true;
+#endif
+            return;
+        }
+        id<MTLTexture> extra = nil;
+        const double hz = host::window_refresh_rate();
+        if (interp_requested_ && fresh_scan && scan_[0]) {
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+            if (@available(macOS 26.0, *)) {
+                const double ti = now_seconds();
+                extra = interpolate<NfsCameraSnapshot>(display_values(scan_[0], tv_values_), after, dt);
+                present_wait_[1] += now_seconds() - ti;
+            } else
+#endif
+            {
+                static bool reported = false;
+                if (!reported) std::fprintf(stderr, "ttt2: GPU: frame interpolation requires a macOS 26 SDK and runtime\n");
+                reported = true;
+            }
+        }
+        id<CAMetalDrawable> real = first;
+        // TTT2_FPS can name a display mode. The two output slots divide one actual title frame.
+        double period = frame_seconds_;
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+        static const bool explicit_period = std::getenv("NFS_METAL_FRAME_MS") != nullptr;
+        if (interp_.fx && !explicit_period) {
+            constexpr double base = 1001.0 / 60000.0;
+            period = measured_period_ < base * 1.3 ? base : measured_period_;
+        }
+#endif
+        if (extra) {
+            const double t2 = now_seconds();
+            id<CAMetalDrawable> second = [layer_ nextDrawable];
+            present_wait_[2] += now_seconds() - t2;
+            if (second) {
+                real = second;
+                draw_drawable(first, extra);
+                queue_drawable(first, period * 0.5, hz, true);
+                flush(); // submit the intermediate before scheduling the real image on the same queue
+                ++extra_presents_;
+            }
+        }
+        draw_drawable(real, display_values(scan_[0], tv_values_));
+        dump_frame();
+        queue_drawable(real, real == first ? period : period * 0.5, hz, false);
+        const double tf = now_seconds();
+        last_present_submit_ = flush();
+        present_wait_[3] += now_seconds() - tf;
+        present_wait_[4] += now_seconds() - tp0;
+        ++real_presents_;
+    }
+
+    // NFS_METAL_DUMP=<dir>: the scan buffer as a 1280-wide BMP every 600 frames (checks without a screen grab).
+    void dump_frame(id<MTLTexture> image = nil, const char* tag = "frame") {
+        static const char* dir = std::getenv("NFS_METAL_DUMP");
+        id<MTLTexture> scan = image ? image : scan_[0];
+        if (dir == nullptr || scan == nil) return;
+        static const uint64_t every = [] {
+            const char* e = std::getenv("NFS_METAL_DUMP_EVERY"); // frames between dumps (diagnosis)
+            return e ? std::max<uint64_t>(1, std::strtoull(e, nullptr, 10)) : 0;
+        }();
+        if (every) {
+            if (frame_number_ % every) return;
+        } else if (frame_number_ % 600 != 300 && !(image && frame_number_ % 600 == 301)) return; // (301: a real/generated/real triple)
+        const uint32_t w = 1280, h = static_cast<uint32_t>(1280.0 * scan.height / scan.width);
+        if (dump_pipeline_ == nil) {
+            NSError* error = nil;
+            id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:kPresentSource]
+                                                       options:nil
+                                                         error:&error];
+            MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [lib newFunctionWithName:@"present_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"present_fs"];
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            dump_pipeline_ = [device_ newRenderPipelineStateWithDescriptor:pd error:&error];
+        }
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                     width:w
+                                                                                    height:h
+                                                                                 mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget;
+        d.storageMode = MTLStorageModeShared;
+        id<MTLTexture> out = [device_ newTextureWithDescriptor:d];
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = out;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> c = [queue_ commandBuffer];
+        id<MTLRenderCommandEncoder> e = [c renderCommandEncoderWithDescriptor:rp];
+        [e setRenderPipelineState:dump_pipeline_];
+        [e setFragmentTexture:scan atIndex:0];
+        [e setFragmentSamplerState:present_sampler_ atIndex:0];
+        const float no_sharpening = 0.0f;
+        [e setFragmentBytes:&no_sharpening length:sizeof(no_sharpening) atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e endEncoding];
+        flush(); // (the frame's own work first: same queue, in order)
+        [c commit];
+        [c waitUntilCompleted];
+        std::vector<uint8_t> px(size_t{w} * h * 4);
+        [out getBytes:px.data() bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        char name[512];
+        std::snprintf(name, sizeof(name), "%s/%s_%05llu.bmp", dir, tag, static_cast<unsigned long long>(frame_number_));
+        FILE* f = std::fopen(name, "wb");
+        if (f == nullptr) return;
+        const uint32_t row = w * 3, size = 54 + row * h;
+        uint8_t hdr[54] = {'B', 'M'};
+        const auto put = [&](int at, uint32_t v) { std::memcpy(hdr + at, &v, 4); };
+        put(2, size); put(10, 54); put(14, 40); put(18, w); put(22, h);
+        hdr[26] = 1; hdr[28] = 24; put(34, row * h);
+        std::fwrite(hdr, 1, 54, f);
+        std::vector<uint8_t> line(row);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* src = px.data() + size_t{h - 1 - y} * w * 4;
+            for (uint32_t x = 0; x < w; ++x) {
+                line[x * 3] = src[x * 4 + 2];
+                line[x * 3 + 1] = src[x * 4 + 1];
+                line[x * 3 + 2] = src[x * 4];
+            }
+            std::fwrite(line.data(), 1, row, f);
+        }
+        std::fclose(f);
+        if (const char* ta = std::getenv("NFS_METAL_DUMP_TARGET")) dump_depth_target(static_cast<uint32_t>(std::strtoul(ta, nullptr, 16)), dir);
+        if (const char* tx = std::getenv("NFS_METAL_DUMP_TEXTURE")) {
+            const uint32_t want = static_cast<uint32_t>(std::strtoul(tx, nullptr, 16));
+            for (auto& [key, t] : textures_) {
+                if (t->level_address[0] != want || t->texture == nil) continue;
+                id<MTLTexture> img = t->direct != nil ? t->direct : t->texture;
+                if (img.pixelFormat != MTLPixelFormatR16Unorm && img.pixelFormat != MTLPixelFormatR32Float) continue;
+                const uint32_t w = static_cast<uint32_t>(img.width), h = static_cast<uint32_t>(img.height);
+                const uint32_t bpp = img.pixelFormat == MTLPixelFormatR16Unorm ? 2 : 4;
+                id<MTLBuffer> buf = [device_ newBufferWithLength:size_t{w} * h * bpp options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> c = [queue_ commandBuffer];
+                id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
+                [b copyFromTexture:img sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                          toBuffer:buf destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:size_t{w} * h * bpp];
+                [b endEncoding];
+                [c commit];
+                [c waitUntilCompleted];
+                for (uint32_t part = 0; part < 3; ++part) {
+                    double sum = 0, lo = 1e9, hi = -1e9;
+                    const uint32_t y0 = h * part / 3, y1 = h * (part + 1) / 3;
+                    for (uint32_t y = y0; y < y1; ++y) {
+                        for (uint32_t x = 0; x < w; ++x) {
+                            const size_t i = size_t{y} * w + x;
+                            const double v = bpp == 2 ? static_cast<const uint16_t*>(buf.contents)[i] / 65535.0 : static_cast<const float*>(buf.contents)[i];
+                            sum += v; lo = std::min(lo, v); hi = std::max(hi, v);
+                        }
+                    }
+                    std::fprintf(stderr, "ttt2: gpu: texture %08X %ux%u fmt %u part %u: min %.4f max %.4f mean %.4f (loaded %llu)%c", want, w, h,
+                                 (unsigned)img.pixelFormat, part, lo, hi, sum / (double(w) * (y1 - y0)), (unsigned long long)t->loaded, 10);
+                }
+            }
+        }
+        std::fprintf(stderr, "ttt2: gpu: dumped %s (scan %ux%u fmt %u)%c", name, static_cast<uint32_t>(scan.width),
+                     static_cast<uint32_t>(scan.height), static_cast<uint32_t>(scan.pixelFormat), 10);
+    }
+    id<MTLRenderPipelineState> dump_pipeline_ = nil;
+    std::array<const Target*, 8> draw_colors_{}; // the attachments of the draw binding textures
+    const Target* draw_depth_ = nullptr;
+
+    void dump_depth_target(uint32_t address, const char* dir) {
+        const auto it = targets_by_addr_.find(address);
+        if (it == targets_by_addr_.end()) return;
+        for (Target* t : it->second) {
+            if (t->depth) dump_depth(t, dir);
+        }
+    }
+    void dump_depth(Target* t, const char* dir) {
+        const uint32_t address = t->address;
+        const uint32_t w = static_cast<uint32_t>(t->texture.width), h = static_cast<uint32_t>(t->texture.height);
+        const uint32_t bpp = t->texture.pixelFormat == MTLPixelFormatDepth16Unorm ? 2u : 4u;
+        id<MTLBuffer> buf = [device_ newBufferWithLength:size_t{w} * h * bpp options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> c = [queue_ commandBuffer];
+        id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
+        id<MTLTexture> image = t->band_live ? shadow_atlas_ : t->texture;
+        const NSUInteger y = t->band_live ? t->shadow_band * h : 0;
+        [b copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, y, 0)
+                sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:w * bpp
+                destinationBytesPerImage:size_t{w} * h * bpp options:MTLBlitOptionDepthFromDepthStencil];
+        [b endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+        std::vector<float> v(size_t{w} * h);
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (bpp == 2) v[i] = static_cast<const uint16_t*>(buf.contents)[i] / 65535.0f;
+            else v[i] = static_cast<const float*>(buf.contents)[i];
+        }
+        float lo = 1e9f, hi = -1e9f;
+        double sum = 0;
+        size_t at_one = 0;
+        for (float x : v) { lo = std::min(lo, x); hi = std::max(hi, x); sum += x; at_one += x >= 0.99999f; }
+        std::fprintf(stderr, "ttt2: gpu: depth %08X %ux%u: min %.5f max %.5f mean %.5f, %.1f%% at 1; written %llu ovw %llu pending clear %d%c",
+                     address, w, h, lo, hi, sum / v.size(), 100.0 * at_one / v.size(), (unsigned long long)t->written,
+                     (unsigned long long)t->overwritten, t->pending_clear ? 1 : 0, 10);
+        char name[512];
+        std::snprintf(name, sizeof(name), "%s/depth_%08X_%ux%u_%05llu.bmp", dir, address, w, h, static_cast<unsigned long long>(frame_number_));
+        FILE* f = std::fopen(name, "wb");
+        if (f == nullptr) return;
+        const uint32_t row = (w * 3 + 3) & ~3u;
+        uint8_t hdr[54] = {'B', 'M'};
+        const auto put = [&](int at, uint32_t x) { std::memcpy(hdr + at, &x, 4); };
+        put(2, 54 + row * h); put(10, 54); put(14, 40); put(18, w); put(22, h);
+        hdr[26] = 1; hdr[28] = 24; put(34, row * h);
+        std::fwrite(hdr, 1, 54, f);
+        std::vector<uint8_t> line(row);
+        const float span = hi > lo ? hi - lo : 1;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t g = static_cast<uint8_t>(255.0f * (v[size_t{h - 1 - y} * w + x] - lo) / span);
+                line[x * 3] = line[x * 3 + 1] = line[x * 3 + 2] = g;
+            }
+            std::fwrite(line.data(), 1, row, f);
+        }
+        std::fclose(f);
+    }
+    id<MTLBuffer> depth_staging_ = nil;
+    id<MTLBuffer> stencil_staging_ = nil;
+
+    // ------------------------------------------------------------------ state
+    id<MTLDevice> device_ = nil;
+    id<MTLCommandQueue> queue_ = nil;
+    id<MTLCommandBuffer> cmd_ = nil;
+    id<MTLRenderCommandEncoder> pass_ = nil;
+    id<MTLBlitCommandEncoder> blit_ = nil;
+    Attachments pass_targets_{}, last_logical_{};
+    struct Growth { Attachments from, to; };
+    std::vector<Growth> previous_growth_, frame_growth_;
+    uint64_t pass_serial_ = 0, wide_kept_ = 0, wide_predicted_ = 0;
+    uint64_t prediction_candidates_ = 0, prediction_fallbacks_ = 0;
+    static bool enabled_pass_option(const char* name) {
+        const char* v = std::getenv(name);
+        return v && std::strcmp(v, "1") == 0;
+    }
+    const bool subset_on_ = !enabled_pass_option("NFS_METAL_NO_PASS_SUBSET");
+    const bool predict_on_ = enabled_pass_option("NFS_METAL_PASS_PREDICT");
+    bool predicted_prefix_ = false, pass_mergeable_ = false;
+    uint32_t pass_width_ = 0, pass_height_ = 0;
+    id<MTLRenderPipelineState> bound_pipeline_ = nil;
+    id<MTLDepthStencilState> bound_dss_ = nil;
+    bool stream_out_pending_ = false;
+    bool pass_writes_guest_ = false;
+    uint64_t submitted_ = 0;
+    std::atomic<uint64_t> completed_{0};
+    std::mutex in_flight_mutex_;
+    std::deque<std::pair<uint64_t, id<MTLCommandBuffer>>> in_flight_;
+    uint64_t events_ = 1;
+    uint64_t frame_number_ = 0;
+    bool draws_on_ = true;
+
+    float scale_ = 1, scale_x_ = 1, scale_y_ = 1;
+    std::vector<std::unique_ptr<Target>> targets_;
+    std::unordered_map<uint32_t, std::vector<Target*>> targets_by_addr_;
+    std::unordered_map<uint64_t, std::unique_ptr<Texture>> textures_;
+    std::unordered_map<uint32_t, std::vector<Texture*>> texture_pages_;
+    std::unordered_map<uint64_t, id<MTLSamplerState>> samplers_;
+    id<MTLTexture> null_texture_ = nil;
+    id<MTLTexture> scan_[2] = {nil, nil};
+    // MetalFX interpolation HUD layer (as the Vulkan path's pre_hud_image_): the TV target copied right before
+    // the last run of flat draws (the HUD), cropped like the scan. Kill switch NFS_METALFX_INTERP_HUD=0.
+    std::unordered_set<const Target*> tv_targets_;
+    const Target* tv_active_ = nullptr;
+    bool tv_scene_written_ = false, pre_hud_valid_ = false, pre_hud_scan_valid_ = false;
+    id<MTLTexture> pre_hud_ = nil, pre_hud_scan_ = nil;
+    bool pre_hud_wanted() const {
+        static const bool on = [] { const char* e = std::getenv("NFS_METALFX_INTERP_HUD"); return !(e && e[0] == '0'); }();
+        return on && interp_requested_;
+    }
+
+    shaderc_compiler_t compiler_ = nullptr;
+    struct ProgramEntry {
+        uint64_t hash;
+        Program program;
+        bool ok;
+    };
+    std::unordered_map<uint64_t, ProgramEntry> programs_;
+    std::unordered_map<uint64_t, Shader*> shaders_;
+    std::unordered_map<uint64_t, std::unique_ptr<Shader>> shaders_by_glsl_;
+    std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines_;
+    std::unordered_map<uint64_t, id<MTLDepthStencilState>> dss_;
+    double compile_seconds_ = 0;
+
+    CAMetalLayer* layer_ = nil;
+    id<MTLRenderPipelineState> present_pipeline_ = nil;
+    id<MTLSamplerState> present_sampler_ = nil;
+    // NFS_SHARPEN=0..1 (launcher "Sharpening"): RCAS strength in present_fs.
+    const float sharpness_ = [] {
+        const char* v = std::getenv("NFS_SHARPEN");
+        return v && *v ? std::clamp(static_cast<float>(std::atof(v)), 0.0f, 1.0f) : 0.0f;
+    }();
+    // NFS_AA=fxaa (launcher "Anti-aliasing"): FXAA when the TV image is copied to the scan buffer.
+    bool fxaa_ = [] {
+        const char* v = std::getenv("NFS_AA");
+        return v && std::strcmp(v, "fxaa") == 0;
+    }();
+    id<MTLComputePipelineState> fxaa_pipeline_ = nil;
+    id<MTLSamplerState> fxaa_sampler_ = nil;
+    uint64_t fxaa_passes_ = 0;
+
+    // FXAA from `src` (its top-left width x height) into `dst`; false when not done (then copy as before).
+    bool fxaa_copy(id<MTLTexture> src, id<MTLTexture> dst, uint32_t width, uint32_t height) {
+        if (!fxaa_ || src == nil || dst == nil || src.textureType != MTLTextureType2D ||
+            !(dst.usage & MTLTextureUsageShaderWrite)) return false;
+        if (fxaa_pipeline_ == nil) {
+            NSError* error = nil;
+            id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:kPresentSource]
+                                                       options:nil error:&error];
+            id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"fxaa_cs"] : nil;
+            fxaa_pipeline_ = fn ? [device_ newComputePipelineStateWithFunction:fn error:&error] : nil;
+            if (fxaa_pipeline_ == nil) {
+                report_once("FXAA pipeline could not be made (NFS_AA=fxaa ignored), fmt", 0);
+                fxaa_ = false;
+                return false;
+            }
+            MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+            sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+            sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            fxaa_sampler_ = [device_ newSamplerStateWithDescriptor:sd];
+            std::fprintf(stderr, "ttt2: gpu: FXAA on (Metal)%c", 10);
+        }
+        end_encoders("fxaa");
+        id<MTLComputeCommandEncoder> c = [cmd() computeCommandEncoder];
+        [c setComputePipelineState:fxaa_pipeline_];
+        [c setTexture:src atIndex:0];
+        [c setTexture:dst atIndex:1];
+        [c setSamplerState:fxaa_sampler_ atIndex:0];
+        const uint32_t size[4] = {width, height, static_cast<uint32_t>(src.width), static_cast<uint32_t>(src.height)};
+        [c setBytes:size length:sizeof(size) atIndex:0];
+        [c dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [c endEncoding];
+        ++fxaa_passes_;
+        return true;
+    }
+
+    // Formats a compute shader may write (FXAA's output): not sRGB, not packed/compressed.
+    static bool fxaa_writable(MTLPixelFormat f) {
+        switch (f) {
+        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatRGB10A2Unorm:
+        case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGBA32Float:
+            return true;
+        default:
+            return false;
+        }
+    }
+    double frame_seconds_ = 1.0 / 30;
+
+    double window_start_ = 0;
+    uint64_t frames_ = 0, draws_ = 0, skipped_ = 0, clears_ = 0, copies_ = 0, passes_ = 0, dma_clears_ = 0;
+    std::atomic<double> gpu_busy_seconds_{0.0};
+    // GPU time with any command buffer running (overlapping buffers counted once).
+    struct UnionBusy { std::mutex m; double last_end = 0, total = 0; };
+    std::shared_ptr<UnionBusy> union_ = std::make_shared<UnionBusy>();
+};
+
+// ------------------------------------------------------------------- draws (gpu/vulkan/draw.cpp's draw())
+
+void Renderer::draw(const Registers& regs, const Draw& d) {
+    ++draws_;
+    if (!draws_on_) return;
+    const auto r = [&](uint32_t address) { return regs[address]; };
+    const uint32_t instances = std::max<uint32_t>(d.num_instances, 1);
+    enum class Convert { kNone, kQuads, kQuadStrip, kLoop, kFan } convert = Convert::kNone;
+    MTLPrimitiveType topology = MTLPrimitiveTypeTriangle;
+    uint32_t topology_class = 2;
+    switch (r(reg::VGT_PRIMITIVE_TYPE)) {
+    case 0x01: topology = MTLPrimitiveTypePoint; topology_class = 0; break;
+    case 0x02: topology = MTLPrimitiveTypeLine; topology_class = 1; break;
+    case 0x03: topology = MTLPrimitiveTypeLineStrip; topology_class = 1; break;
+    case 0x12: topology = MTLPrimitiveTypeLineStrip; topology_class = 1; convert = Convert::kLoop; break;
+    case 0x04: topology = MTLPrimitiveTypeTriangle; break;
+    case 0x05: case 0x15: topology = MTLPrimitiveTypeTriangle; convert = Convert::kFan; break;
+    case 0x06: topology = MTLPrimitiveTypeTriangleStrip; break;
+    case 0x13: topology = MTLPrimitiveTypeTriangle; convert = Convert::kQuads; break;
+    case 0x14: topology = MTLPrimitiveTypeTriangle; convert = Convert::kQuadStrip; break;
+    default:
+        report_once("unsupported primitive type", r(reg::VGT_PRIMITIVE_TYPE));
+        ++skipped_;
+        return;
+    }
+    if (d.use_opaque) {
+        report_once("unsupported stream-out draw", 0);
+        ++skipped_;
+        return;
+    }
+    if (d.count == 0) return;
+    const bool indexed = d.source != Draw::kAuto || convert != Convert::kNone;
+    const bool restart = indexed && (r(reg::VGT_MULTI_PRIM_IB_RESET_EN) & 1) && d.source != Draw::kAuto;
+
+    // Render targets.
+    std::array<Target*, 8> colors{};
+    uint32_t color_count = 0;
+    const uint32_t target_mask = r(reg::CB_TARGET_MASK);
+    for (uint32_t t = 0; t < 8; ++t) {
+        const uint32_t info = r(reg::CB_COLOR0_INFO + t * 4), base = r(reg::CB_COLOR0_BASE + t * 4);
+        if (((target_mask >> (4 * t)) & 0xF) == 0 || ((info >> 2) & 0x3F) == 0 || base == 0) continue;
+        const uint32_t size = r(reg::CB_COLOR0_SIZE + t * 4);
+        const uint32_t slice = r(reg::CB_COLOR0_VIEW + t * 4) & 0x7FF;
+        colors[t] = color_target(vk::slice_base(base, size, info, slice), size, info);
+        if (colors[t]) color_count = t + 1;
+    }
+    const uint32_t depth_control = r(reg::DB_DEPTH_CONTROL);
+    Target* depth = nullptr;
+    if ((depth_control & 7) != 0 && (r(reg::DB_DEPTH_INFO) & 7) != 0 && r(reg::DB_DEPTH_BASE) != 0) {
+        depth = depth_target(r(reg::DB_DEPTH_BASE), r(reg::DB_DEPTH_SIZE), r(reg::DB_DEPTH_INFO));
+    }
+    const bool rasterizer_discard = (r(reg::PA_CL_CLIP_CNTL) >> 22) & 1;
+    const bool stream_out = r(reg::VGT_STRMOUT_EN) & 1;
+    if (color_count == 0 && depth == nullptr && !stream_out) return;
+
+    const bool only_cube = cube_interval_ >= 2 && color_count > 0 &&
+        std::all_of(colors.begin(), colors.begin() + color_count, [](const Target* t) { return !t || t->cube_face; });
+    if (!stream_out && color_count && hidden_drc(drc_target_) &&
+        std::all_of(colors.begin(), colors.begin() + color_count, [&](const Target* t) { return !t || t == drc_target_; }) &&
+        (!depth || (depth->pitch == drc_target_->pitch && depth->height == drc_target_->height))) {
+        ++drc_skips_;
+        return;
+    }
+    if (cube_interval_ >= 2 && !stream_out) {
+        if (depth && color_count) {
+            if (only_cube) depth->cube_depth = true;
+            else depth->shared_depth = true;
+        }
+        if ((only_cube && std::all_of(colors.begin(), colors.begin() + color_count,
+                                     [&](const Target* t) { return !t || reuse_cube(t); })) ||
+            (!color_count && depth && depth->cube_depth && !depth->shared_depth && reuse_cube(depth))) {
+            ++cube_skips_;
+            return;
+        }
+    }
+
+    // Shaders.
+    ShaderEnvironment vs_env, ps_env;
+    build_environment(regs.value, Stage::kVertex, vs_env);
+    build_environment(regs.value, Stage::kPixel, ps_env);
+    Shader* vs = shader(Stage::kVertex, r(reg::SQ_PGM_START_VS) << 8, r(reg::SQ_PGM_START_VS + 4) << 3,
+                        r(reg::SQ_PGM_START_FS) << 8, r(reg::SQ_PGM_START_FS + 4) << 3, vs_env);
+    Shader* ps = shader(Stage::kPixel, r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, 0, 0, ps_env);
+    if (vs == nullptr || ps == nullptr) {
+        ++skipped_;
+        return;
+    }
+    const bool band_draw = depth && depth->shadow_band >= 0 && color_count == 0 &&
+                           !ps->reads_frag_coord && !rasterizer_discard && !stream_out;
+    if (atlas_pass_ && !band_draw) end_pass("shadow band layout");
+    static const bool trace_small = option("NFS_METAL_TRACE_SMALL_SHADER");
+    if (trace_small && total_frames_ == 3000) {
+        for (Target* a : colors) {
+            if (a && a->format == 0x019 && a->pitch == 32 && a->height == 32)
+                std::fprintf(stderr, "smallshader %08X VS %016llx PS %016llx count %u\n", a->address,
+                             (unsigned long long)vs->glsl_hash, (unsigned long long)ps->glsl_hash, d.count);
+                for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+                    if (!(ps->info.texture_mask & (1u << slot))) continue;
+                    uint32_t words[7];
+                    for (int i = 0; i < 7; ++i) words[i] = r(kResourceBase + ((resource::kPsTexture + slot) * resource::kWords + i) * 4);
+                    const Resource rr = decode_resource(words);
+                    std::fprintf(stderr, "   slot %u base %08X fmt %03X %ux%u dim %u%c", slot, rr.base, rr.format, rr.width, rr.height, rr.dim, 10);
+                }
+        }
+    }
+
+    if (static const char* tw = std::getenv("NFS_METAL_TRACE_WRITER"); tw != nullptr && depth != nullptr &&
+        depth->address == static_cast<uint32_t>(std::strtoul(tw, nullptr, 16)) && depth->pitch == 1024) {
+        static std::vector<uint64_t> seen;
+        static uint64_t frame = 0, count = 0;
+        if (frame != frame_number_) {
+            if (count && frame % 300 == 0) std::fprintf(stderr, "writer f%llu: %llu draws into the shadow map%c", (unsigned long long)frame, (unsigned long long)count, 10);
+            frame = frame_number_;
+            count = 0;
+        }
+        ++count;
+        const uint64_t k = vs->glsl_hash ^ (ps->glsl_hash * 31) ^ r(reg::SX_ALPHA_TEST_CONTROL);
+        if (std::find(seen.begin(), seen.end(), k) == seen.end() && seen.size() < 40) {
+            seen.push_back(k);
+            std::fprintf(stderr, "writer f%llu vs %016llx ps %016llx colors %u alpha 0x%X ref %g tex 0x%X cull %u dc 0x%X prim 0x%X count %u%c",
+                         (unsigned long long)frame_number_, (unsigned long long)vs->glsl_hash, (unsigned long long)ps->glsl_hash,
+                         color_count, r(reg::SX_ALPHA_TEST_CONTROL), std::bit_cast<float>(r(reg::SX_ALPHA_REF)), ps->info.texture_mask,
+                         r(reg::PA_SU_SC_MODE_CNTL) & 7, depth_control, r(reg::VGT_PRIMITIVE_TYPE), d.count, 10);
+        }
+    }
+    // Textures, before the pass (they may upload or copy).
+    struct Bound {
+        id<MTLTexture> texture;
+        id<MTLSamplerState> sampler;
+        bool scaled;
+        const Target* alias = nullptr;
+    };
+    Bound vs_textures[abi::kTextureSlots]{}, ps_textures[abi::kTextureSlots]{};
+    bool samples_target = false; // a texture whose content came from a render target
+    const auto bind_textures = [&](const Shader* s, uint32_t resource_base, uint32_t sampler_base, uint32_t border_base,
+                                   Bound* out) {
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            if (!(s->info.texture_mask & (1u << slot))) continue;
+            uint32_t words[7];
+            for (int i = 0; i < 7; ++i) words[i] = r(kResourceBase + ((resource_base + slot) * resource::kWords + i) * 4);
+            uint32_t sampler_words[3];
+            for (int i = 0; i < 3; ++i) sampler_words[i] = r(kSamplerBase + ((sampler_base + slot) * sampler::kWords + i) * 4);
+            float border[4];
+            for (int i = 0; i < 4; ++i) border[i] = std::bit_cast<float>(r(border_base + slot * 16 + i * 4));
+            const bool compare = (s->info.shadow_mask >> slot) & 1;
+            const bool valid = (words[6] >> 30) == (resource::kTypeValidTexture >> 30);
+            const Texture* t = valid ? texture(words) : nullptr;
+            if (static const bool trace = std::getenv("NFS_METAL_TRACE_SHADOW") != nullptr; trace && compare) {
+                static std::vector<uint64_t> seen;
+                const Resource rr = decode_resource(words);
+                const uint64_t k = uint64_t{rr.base} << 20 | rr.format << 8 | (t ? (t->stack ? 2 : t->direct ? 1 : 3) : 0);
+                if (std::find(seen.begin(), seen.end(), k) == seen.end()) {
+                    seen.push_back(k);
+                    Target* dt = find_target(strip_swizzle(rr.base, rr.tile_mode), 0, true);
+                    std::fprintf(stderr, "shadowtex f%llu slot %u base %08X fmt %03X dim %u %ux%u tile %u: %s; depth target %s %ux%u fmt %u written %llu ovw %llu%c",
+                                 (unsigned long long)frame_number_, slot, rr.base, rr.format, rr.dim, rr.width, rr.height, rr.tile_mode,
+                                 t == nullptr ? "NULL" : t->stack ? "stack" : t->direct ? "direct" : "own image",
+                                 dt ? "yes" : "no", dt ? dt->pitch : 0, dt ? dt->height : 0, dt ? (unsigned)dt->texture.pixelFormat : 0,
+                                 dt ? (unsigned long long)dt->written : 0ull, dt ? (unsigned long long)dt->overwritten : 0ull, 10);
+                }
+            }
+            if (t == nullptr || t->view == nil) {
+                out[slot] = {null_texture(), sampler(sampler_words, border, compare), false};
+                continue;
+            }
+            samples_target = samples_target || t->source != nullptr;
+            static const bool depth_noview = std::getenv("NFS_METAL_DEPTH_NOVIEW") != nullptr;
+            const bool raw = depth_noview && t->source != nullptr && t->source->depth && t->direct == nil;
+            if (cube_interval_ >= 2 && t->source && t->source->depth) {
+                if (only_cube) t->source->cube_depth = true;
+                else t->source->shared_depth = true;
+            }
+            out[slot] = {t->direct != nil ? t->direct : raw ? t->texture : t->view, sampler(sampler_words, border, compare),
+                         t->scale_x != 1.0f || t->scale_y != 1.0f, t->alias ? t->source : nullptr};
+        }
+    };
+    std::copy(colors.begin(), colors.end(), draw_colors_.begin());
+    draw_depth_ = depth;
+    bind_textures(vs, resource::kVsTexture, sampler::kVs, reg::TD_VS_SAMPLER_BORDER0_RED, vs_textures);
+    bind_textures(ps, resource::kPsTexture, sampler::kPs, reg::TD_PS_SAMPLER_BORDER0_RED, ps_textures);
+    draw_colors_.fill(nullptr);
+    draw_depth_ = nullptr;
+    if (pre_hud_wanted() && color_count >= 1 && !stream_out && !rasterizer_discard) {
+        const bool depth_tested = depth != nullptr && (depth_control & 2);
+        if (depth_tested || samples_target) {
+            for (uint32_t i = 0; i < color_count; ++i) {
+                if (colors[i] != nullptr && tv_targets_.count(colors[i])) {
+                    tv_active_ = colors[i];
+                    tv_scene_written_ = true;
+                    pre_hud_valid_ = false;
+                }
+            }
+        } else if (!pre_hud_valid_ && tv_scene_written_ && color_count == 1 && colors[0] == tv_active_ && depth == nullptr) {
+            Target* tv = colors[0];
+            id<MTLTexture> src = tv->texture;
+            if (pre_hud_ == nil || pre_hud_.width != src.width || pre_hud_.height != src.height || pre_hud_.pixelFormat != src.pixelFormat) {
+                MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                                              width:src.width height:src.height mipmapped:NO];
+                dd.usage = MTLTextureUsageShaderRead;
+                dd.storageMode = MTLStorageModePrivate;
+                pre_hud_ = [device_ newTextureWithDescriptor:dd];
+            }
+            flush_clear(tv);
+            if (id<MTLBlitCommandEncoder> blit = blit_encoder("hud snapshot"); blit && pre_hud_) {
+                [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:pre_hud_ destinationSlice:0
+                     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                pre_hud_valid_ = true;
+            }
+        }
+    }
+    if (static const char* tr = std::getenv("NFS_METAL_TRACE_READER"); tr != nullptr) {
+        const uint32_t watch = static_cast<uint32_t>(std::strtoul(tr, nullptr, 16));
+        bool hit = false;
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            if (!(ps->info.texture_mask & (1u << slot))) continue;
+            uint32_t w2 = r(kResourceBase + ((resource::kPsTexture + slot) * resource::kWords + 2) * 4);
+            if (((w2 << 8) & ~0x700u) == watch) hit = true;
+        }
+        static std::vector<uint64_t> seen;
+        if (hit && std::find(seen.begin(), seen.end(), ps->glsl_hash) == seen.end() && seen.size() < 12) {
+            seen.push_back(ps->glsl_hash);
+            std::fprintf(stderr, "reader f%llu ps %016llx colors %u [0]=%08X fmt %03X depth %08X:%c", (unsigned long long)frame_number_,
+                         (unsigned long long)ps->glsl_hash, color_count, colors[0] ? colors[0]->address : 0u,
+                         colors[0] ? colors[0]->format : 0u, depth ? depth->address : 0u, 10);
+            for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+                if (!(ps->info.texture_mask & (1u << slot))) continue;
+                uint32_t words[7];
+                for (int i = 0; i < 7; ++i) words[i] = r(kResourceBase + ((resource::kPsTexture + slot) * resource::kWords + i) * 4);
+                const Resource rr = decode_resource(words);
+                Texture* t = textures_[fnv(words, 28)].get();
+                std::fprintf(stderr, "   slot %2u %08X fmt %03X dim %u %ux%u sel %u%u%u%u tex %s src %08X %s fmt %03X %ux%u%s sampler %08X%c", slot, rr.base, rr.format,
+                             rr.dim, rr.width, rr.height, rr.sel[0], rr.sel[1], rr.sel[2], rr.sel[3],
+                             t == nullptr ? "none" : t->direct ? "direct" : "image",
+                             t && t->source ? t->source->address : 0u, t && t->source ? (t->source->depth ? "depth" : "color") : "-",
+                             t && t->source ? t->source->format : 0u, t && t->source ? t->source->pitch : 0u,
+                             t && t->source ? t->source->height : 0u, (ps->info.shadow_mask >> slot) & 1 ? " COMPARE" : "",
+                             r(kSamplerBase + ((sampler::kPs + slot) * sampler::kWords) * 4), 10);
+            }
+        }
+    }
+
+    const bool subset = subset_on_, predict = predict_on_;
+    const Attachments logical{colors, depth};
+    const auto samples_attachment = [&](const Attachments& layout) {
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            for (const Bound* b : {&vs_textures[slot], &ps_textures[slot]}) {
+                id<MTLTexture> base = b->texture;
+                if (base == nil) continue;
+                while (id<MTLTexture> parent = base.parentTexture) base = parent;
+                for (const Target* a : layout.colors) if (a && a->texture == base) return true;
+                if (layout.depth && layout.depth->texture == base) return true;
+            }
+        }
+        return false;
+    };
+    const bool feedback = pass_ != nil && samples_attachment(pass_targets_);
+    const bool eligible = !rasterizer_discard && !stream_out;
+    const bool separate = (subset || predict) && pass_ != nil && logical != last_logical_ &&
+                          (!eligible || !pass_mergeable_);
+    const bool continuing = pass_ != nil && !feedback && !separate;
+    // Geometry, depth/stencil tests and guest write tracking use the logical targets throughout the draw.
+    // Only the render-pass descriptor and PSO formats use the physical layout.
+    Attachments physical = logical;
+    if (eligible && continuing && logical != pass_targets_ &&
+        ((predicted_prefix_ && logical == last_logical_) ||
+         (subset && (logical == last_logical_ || pass_targets_.can_extend(logical))))) {
+        physical = pass_targets_;
+    }
+    const Attachments baseline_layout = physical;
+    const bool needs_encoder = !continuing || baseline_layout != pass_targets_;
+    if (predict && eligible && needs_encoder) {
+        for (const Growth& g : previous_growth_) {
+            if (g.from == logical && g.to.can_extend(logical) && !samples_attachment(g.to)) {
+                physical = g.to;
+                ++prediction_candidates_;
+                break;
+            }
+        }
+    }
+
+    const auto pipeline_for = [&](const Attachments& layout) {
+        MTLPixelFormat formats[8]{};
+        uint32_t count = 0, active_channels = 0;
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (layout.colors[i]) {
+                formats[i] = layout.colors[i]->texture.pixelFormat;
+                count = i + 1;
+            }
+            if (colors[i]) active_channels |= 0xFu << (4 * i);
+        }
+        const MTLPixelFormat df = layout.depth ? layout.depth->texture.pixelFormat : MTLPixelFormatInvalid;
+        return pipeline(regs, vs, ps, formats, count, df, topology_class, rasterizer_discard, active_channels);
+    };
+    id<MTLRenderPipelineState> pipe = pipeline_for(physical);
+    if (pipe == nil && physical != baseline_layout) {
+        ++prediction_fallbacks_;
+        physical = baseline_layout;
+        pipe = pipeline_for(physical);
+    }
+    if (pipe == nil && physical != logical) {
+        physical = logical;
+        pipe = pipeline_for(logical);
+    }
+    if (pipe == nil) {
+        ++skipped_;
+        return;
+    }
+
+    // Per-draw constants.
+    abi::DrawConstants dc{};
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_VS_0 + i * 4)) {
+            dc.vs_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_VS_0 + i * 4) << 8, 16);
+        }
+        if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_PS_0 + i * 4)) {
+            dc.ps_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_PS_0 + i * 4) << 8, 16);
+        }
+        const auto buffer = [&](uint32_t slot) {
+            const uint32_t base = kResourceBase + slot * resource::kWords * 4;
+            if ((r(base + 24) >> 30) != (resource::kTypeValidBuffer >> 30)) return abi::Buffer{};
+            return buffer_descriptor(r(base), r(base + 4) + 1, (r(base + 8) >> 8) & 0x7FF);
+        };
+        dc.vs_buf[i] = buffer(resource::kVsBuffer + i);
+        dc.ps_buf[i] = buffer(resource::kPsBuffer + i);
+        dc.vb[i] = buffer(resource::kVsAttrib + i);
+    }
+    if (stream_out) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t base = r(reg::VGT_STRMOUT_BUFFER_BASE_0 + i * 16) << 8;
+            const uint32_t offset = r(reg::VGT_STRMOUT_BUFFER_OFFSET_0 + i * 16) * 4;
+            const uint32_t size = r(reg::VGT_STRMOUT_BUFFER_SIZE_0 + i * 16) * 4;
+            if (base == 0 || size <= offset) continue;
+            dc.so[i] = buffer_descriptor(base + offset, size - offset, 0);
+        }
+    }
+    dc.base_vertex = r(reg::SQ_VTX_BASE_VTX_LOC);
+    dc.start_instance = r(reg::SQ_VTX_START_INST_LOC);
+    dc.step_rate[0] = r(reg::VGT_INSTANCE_STEP_RATE_0);
+    dc.step_rate[1] = r(reg::VGT_INSTANCE_STEP_RATE_0 + 4);
+    float pass_scale_x = 0, pass_scale_y = 0;
+    const auto take_scale = [&](const Target* t) {
+        if (t == nullptr) return;
+        pass_scale_x = std::max(pass_scale_x, t->scale_x);
+        pass_scale_y = std::max(pass_scale_y, t->scale_y);
+    };
+    for (uint32_t i = 0; i < color_count; ++i) take_scale(colors[i]);
+    take_scale(depth);
+    if (pass_scale_x == 0) pass_scale_x = 1;
+    if (pass_scale_y == 0) pass_scale_y = 1;
+    {
+        const Target* t = nullptr;
+        for (uint32_t i = 0; i < color_count && t == nullptr; ++i) t = colors[i];
+        if (t == nullptr) t = depth;
+        if (t != nullptr && t->height > 0 && t->pitch > 0 && (t->scale_x != 1.0f || t->scale_y != 1.0f)) {
+            pass_scale_x = static_cast<float>(t->texture.width) / static_cast<float>(t->pitch);
+            pass_scale_y = static_cast<float>(t->texture.height) / static_cast<float>(t->height);
+        }
+    }
+    dc.alpha_ref = std::bit_cast<float>(r(reg::SX_ALPHA_REF));
+    dc.point_size = static_cast<float>((r(reg::PA_SU_POINT_SIZE) >> 16) & 0xFFFF) / 8.0f * pass_scale_y;
+    dc.pixel_scale = pass_scale_x;
+    dc.texture_scale = scale_x_;
+    dc.pixel_scale_x = pass_scale_x;
+    dc.pixel_scale_y = pass_scale_y;
+    dc.texture_scale_x = scale_x_;
+    dc.texture_scale_y = scale_y_;
+    for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+        if (vs_textures[slot].scaled) dc.vs_scaled_textures |= 1u << slot;
+        if (ps_textures[slot].scaled) dc.ps_scaled_textures |= 1u << slot;
+    }
+
+    // Indices, 32-bit host order (and triangles for quads and fans).
+    uint32_t index_count = d.count;
+    id<MTLBuffer> index_buffer = nil;
+    size_t index_offset = 0;
+    if (indexed) {
+        const uint32_t type = r(reg::VGT_DMA_INDEX_TYPE);
+        const bool wide = type & 1;
+        const uint32_t swap = (type >> 2) & 3;
+        const uint32_t restart_index = r(reg::VGT_MULTI_PRIM_IB_RESET_INDX);
+        const uint8_t* source = nullptr;
+        if (d.source != Draw::kAuto) {
+            const uint32_t bytes = d.count * (wide ? 4 : 2);
+            if (d.host_indices) {
+                source = d.host_indices;
+            } else {
+                if (!guest_memory_committed(d.index_address, bytes)) {
+                    ++skipped_;
+                    return;
+                }
+                source = guest_pointer(d.index_address);
+            }
+        }
+        const auto index = [&](uint32_t i) -> uint32_t {
+            if (source == nullptr) return i;
+            uint32_t v;
+            if (d.source == Draw::kImmediate) {
+                const uint32_t word = __builtin_bswap32(reinterpret_cast<const uint32_t*>(source)[wide ? i : i / 2]);
+                v = wide ? word : (i & 1 ? word >> 16 : word & 0xFFFF);
+            } else if (wide) {
+                std::memcpy(&v, source + i * 4, 4);
+                if (swap == 2) v = __builtin_bswap32(v);
+                else if (swap == 1) v = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+            } else {
+                uint16_t h;
+                std::memcpy(&h, source + i * 2, 2);
+                if (swap != 0) h = static_cast<uint16_t>((h >> 8) | (h << 8));
+                v = h;
+            }
+            if (restart && v == restart_index) return 0xFFFFFFFFu;
+            return v;
+        };
+        if (convert == Convert::kQuads) index_count = d.count / 4 * 6;
+        else if (convert == Convert::kQuadStrip) index_count = d.count >= 4 ? (d.count - 2) / 2 * 6 : 0;
+        else if (convert == Convert::kLoop) index_count = d.count + 1;
+        else if (convert == Convert::kFan) index_count = d.count >= 3 ? (d.count - 2) * 3 : 0;
+        if (index_count == 0) return;
+        uint32_t* out = reinterpret_cast<uint32_t*>(upload(size_t{index_count} * 4, 4, index_buffer, index_offset));
+        switch (convert) {
+        case Convert::kNone:
+            for (uint32_t i = 0; i < index_count; ++i) out[i] = index(i);
+            break;
+        case Convert::kQuads:
+            for (uint32_t q = 0; q < d.count / 4; ++q) {
+                static constexpr uint32_t kOrder[6] = {0, 1, 2, 0, 2, 3};
+                for (int k = 0; k < 6; ++k) out[q * 6 + k] = index(q * 4 + kOrder[k]);
+            }
+            break;
+        case Convert::kQuadStrip:
+            for (uint32_t q = 0; q < (d.count - 2) / 2; ++q) {
+                static constexpr uint32_t kOrder[6] = {0, 1, 3, 0, 3, 2};
+                for (int k = 0; k < 6; ++k) out[q * 6 + k] = index(q * 2 + kOrder[k]);
+            }
+            break;
+        case Convert::kLoop:
+            for (uint32_t i = 0; i < d.count; ++i) out[i] = index(i);
+            out[d.count] = index(0);
+            break;
+        case Convert::kFan: {
+            uint32_t out_n = 0, run = 0, v0 = 0, prev = 0;
+            for (uint32_t i = 0; i < d.count; ++i) {
+                const uint32_t v = index(i);
+                if (restart && v == 0xFFFFFFFFu) {
+                    run = 0;
+                    continue;
+                }
+                if (run == 0) {
+                    v0 = v;
+                    run = 1;
+                } else if (run == 1) {
+                    prev = v;
+                    run = 2;
+                } else {
+                    out[out_n++] = v0;
+                    out[out_n++] = prev;
+                    out[out_n++] = v;
+                    prev = v;
+                }
+            }
+            index_count = out_n;
+            if (index_count == 0) return;
+            break;
+        }
+        }
+    }
+
+    // A blit, materialized clear or flush already closed the encoder. Direct reads of an extra
+    // attachment are tracked separately because they can happen without ending the smaller pass.
+    // Learn paid growth; renew a successful prediction when its prefix actually expands.
+    // Subset reuse already covers an ordinary drop and re-add within the same encoder.
+    if (predict && eligible && continuing && (needs_encoder || (predicted_prefix_ && logical == pass_targets_)) &&
+        pass_width_ >= 1024 && logical != last_logical_ &&
+        logical.can_extend(last_logical_, pass_serial_)) {
+        auto it = std::find_if(frame_growth_.begin(), frame_growth_.end(),
+                               [&](const Growth& g) { return g.from == last_logical_; });
+        if (it == frame_growth_.end()) frame_growth_.push_back({last_logical_, logical});
+        else it->to = logical;
+    }
+    if (feedback) end_pass("feedback");
+    else if (separate) end_pass("attachments");
+    if ((subset || predict) && continuing && pass_targets_ == physical && last_logical_ != logical &&
+        pass_width_ >= 1024) ++wide_kept_;
+    if (pass_ == nil || pass_targets_ != physical) {
+        if (static const bool trace = std::getenv("NFS_METAL_TRACE_SWITCH") != nullptr; trace && pass_ != nil && pass_width_ >= 1024) {
+            static uint64_t shown = 0;
+            if (total_frames_ >= 3000 && total_frames_ < 3002 && shown < 80) { // two frames of gameplay
+                ++shown;
+                auto name = [](const Target* x) {
+                    char b[40];
+                    if (!x) return std::string("-");
+                    std::snprintf(b, sizeof(b), "%08X/%03X/%ux%u", x->address, x->format, (unsigned)x->texture.width, (unsigned)x->texture.height);
+                    return std::string(b);
+                };
+                std::string line = "switch f" + std::to_string(total_frames_) + " from [";
+                for (size_t i = 0; i < 8; ++i) if (pass_targets_.colors[i]) line += std::to_string(i) + "=" + name(pass_targets_.colors[i]) + " ";
+                line += "| " + name(pass_targets_.depth) + "] to [";
+                for (size_t i = 0; i < 8; ++i) if (physical.colors[i]) line += std::to_string(i) + "=" + name(physical.colors[i]) + " ";
+                line += "| " + name(physical.depth) + "]";
+                std::fprintf(stderr, "%s%c", line.c_str(), 10);
+            }
+        }
+        end_encoders("attachments");
+        const auto [width, height] = physical.extent();
+        const auto prepare_attachment = [&](Target* t) {
+            if (!t) return;
+            const bool replace = fully_cleared(*t) && width == t->texture.width && height == t->texture.height;
+            detach_copy(*t, !replace);
+        };
+        for (Target* a : physical.colors) prepare_attachment(a);
+        prepare_attachment(physical.depth);
+        const bool use_band = band_draw && physical == logical;
+        if (use_band) {
+            flush_clear(depth);  // a hardware clear on just the standalone 1024x1024 target
+            move_band(*depth, true);
+        } else if (physical.depth && physical.depth->band_live) {
+            move_band(*physical.depth, false);
+        }
+        end_blit();
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        for (uint32_t i = 0; i < 8; ++i)
+            if (physical.colors[i]) apply_clear(rp, physical.colors[i], i);
+        if (use_band) {
+            rp.depthAttachment.texture = shadow_atlas_;
+            rp.depthAttachment.loadAction = MTLLoadActionLoad;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+        } else if (physical.depth) apply_clear(rp, physical.depth);
+        rp.renderTargetWidth = width;
+        rp.renderTargetHeight = use_band ? shadow_atlas_.height : height;
+        if (!color_count && !depth) rp.defaultRasterSampleCount = 1;
+        if (static const uint64_t when = std::getenv("NFS_METAL_PASS_TIME") ? std::strtoull(std::getenv("NFS_METAL_PASS_TIME"), nullptr, 10) : 0;
+            when != 0) {
+            if (time_buffer_ == nil && total_frames_ + 5 >= when) {
+                id<MTLCounterSet> set = nil;
+                for (id<MTLCounterSet> c in device_.counterSets)
+                    if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) set = c;
+                MTLCounterSampleBufferDescriptor* cd = [MTLCounterSampleBufferDescriptor new];
+                cd.counterSet = set;
+                cd.storageMode = MTLStorageModeShared;
+                cd.sampleCount = 4 * 1024;
+                NSError* err = nil;
+                if (set != nil && [device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+                    time_buffer_ = [device_ newCounterSampleBufferWithDescriptor:cd error:&err];
+                std::fprintf(stderr, "ttt2: gpu: pass timing %s%c", time_buffer_ ? "on" : "UNAVAILABLE", 10);
+            }
+            time_frame_req_ = when;
+            if (time_buffer_ != nil && total_frames_ == when && timed_.size() < 1024) {
+                time_frame_ = when;
+                TimedPass tp;
+                tp.sample = static_cast<uint32_t>(timed_.size() * 4);
+                tp.draws_start = draws_;
+                char b[64];
+                std::snprintf(b, sizeof(b), "%ux%u", width, height);
+                tp.label = b;
+                for (uint32_t i = 0; i < color_count; ++i)
+                    if (colors[i]) {
+                        std::snprintf(b, sizeof(b), " c%u:%08X/%03X", i, colors[i]->address, colors[i]->format);
+                        tp.label += b;
+                    }
+                if (depth) {
+                    std::snprintf(b, sizeof(b), " d:%08X/%03X", depth->address, depth->format);
+                    tp.label += b;
+                }
+                auto* sa = rp.sampleBufferAttachments[0];
+                sa.sampleBuffer = time_buffer_;
+                sa.startOfVertexSampleIndex = tp.sample;
+                sa.endOfVertexSampleIndex = tp.sample + 1;
+                sa.startOfFragmentSampleIndex = tp.sample + 2;
+                sa.endOfFragmentSampleIndex = tp.sample + 3;
+                timed_.push_back(std::move(tp));
+                timing_pass_ = true;
+            }
+            if (time_buffer_ != nil && !time_reported_ && !timed_.empty() && total_frames_ >= when + 10) {
+                time_reported_ = true;
+                report_pass_times();
+            }
+        }
+        pass_ = [cmd() renderCommandEncoderWithDescriptor:rp];
+        atlas_pass_ = use_band;
+        if (use_band) ++band_passes_;
+        // Guest memory is read only, unless a draw of the pass streams out (then read-write from that draw on):
+        // passes that only read it need not wait for each other.
+        static const bool guest_rw = std::getenv("NFS_METAL_GUEST_READONLY") == nullptr; // (read-only: no measured win)
+        pass_writes_guest_ = guest_rw;
+        for (const GuestRegion& g : guest_) {
+            [pass_ useResource:g.buffer
+                         usage:guest_rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead
+                        stages:MTLRenderStageVertex | MTLRenderStageFragment];
+        }
+        pass_targets_ = physical;
+        predicted_prefix_ = physical != logical;
+        if (predicted_prefix_) ++wide_predicted_;
+        pass_mergeable_ = true;
+        ++pass_serial_;
+        pass_width_ = width;
+        pass_height_ = height;
+        ++passes_;
+    }
+    if (logical == physical) predicted_prefix_ = false;
+    pass_mergeable_ &= eligible;
+    if (subset || predict) last_logical_ = logical;
+    id<MTLRenderCommandEncoder> e = pass_;
+    if (stream_out && !pass_writes_guest_) {
+        pass_writes_guest_ = true;
+        for (const GuestRegion& g : guest_) {
+            [e useResource:g.buffer
+                     usage:MTLResourceUsageRead | MTLResourceUsageWrite
+                    stages:MTLRenderStageVertex | MTLRenderStageFragment];
+        }
+    }
+    // Stream-out data a draw wrote into guest memory, read by the draws after it.
+    if (stream_out_pending_ && !stream_out) {
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
+        stream_out_pending_ = false;
+    }
+    if (bound_pipeline_ != pipe) {
+        [e setRenderPipelineState:pipe];
+        bound_pipeline_ = pipe;
+    }
+
+    [e setVertexBytes:&dc length:sizeof(dc) atIndex:0];
+    if (!rasterizer_discard) [e setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
+    if (vs->info.uses_registers) {
+        const uint32_t count = vs->info.register_count > 0 ? vs->info.register_count : 256u;
+        [e setVertexBytes:&regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2] length:count * 16 atIndex:1];
+    }
+    if (ps->info.uses_registers && !rasterizer_discard) {
+        const uint32_t count = ps->info.register_count > 0 ? ps->info.register_count : 256u;
+        [e setFragmentBytes:&regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2] length:count * 16 atIndex:1];
+    }
+    for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+        if (vs->info.texture_mask & (1u << slot)) {
+            if (predict && vs_textures[slot].alias) vs_textures[slot].alias->sampled_in_pass = pass_serial_;
+            [e setVertexTexture:vs_textures[slot].texture atIndex:slot];
+            [e setVertexSamplerState:vs_textures[slot].sampler atIndex:slot];
+        }
+        if ((ps->info.texture_mask & (1u << slot)) && !rasterizer_discard) {
+            if (predict && ps_textures[slot].alias) ps_textures[slot].alias->sampled_in_pass = pass_serial_;
+            [e setFragmentTexture:ps_textures[slot].texture atIndex:slot];
+            [e setFragmentSamplerState:ps_textures[slot].sampler atIndex:slot];
+        }
+    }
+
+    // Viewport: the Latte transform as is (negative heights flip y, as in Vulkan; MoltenVK passes them on too).
+    const float xscale = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0));
+    const float xoffset = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0 + 4));
+    const float yscale = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0 + 8));
+    const float yoffset = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0 + 12));
+    const float zscale = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0 + 16));
+    const float zoffset = std::bit_cast<float>(r(reg::PA_CL_VPORT_XSCALE_0 + 20));
+    MTLViewport vp;
+    vp.originX = (xoffset - xscale) * pass_scale_x;
+    vp.width = 2.0f * xscale * pass_scale_x;
+    const NSUInteger band_y = atlas_pass_ ? pass_targets_.depth->shadow_band * pass_height_ : 0;
+    vp.originY = static_cast<double>((yoffset - yscale) * pass_scale_y) + band_y;
+    vp.height = 2.0f * yscale * pass_scale_y;
+    if (vp.width <= 0.0) {
+        vp.originX += vp.width;
+        vp.width = std::max(-vp.width, 1.0);
+    }
+    if (vs_env.clip_space_dx) {
+        vp.znear = zoffset;
+        vp.zfar = zoffset + zscale;
+    } else {
+        vp.znear = zoffset - zscale;
+        vp.zfar = zoffset + zscale;
+    }
+    vp.znear = std::clamp(vp.znear, 0.0, 1.0);
+    vp.zfar = std::clamp(vp.zfar, 0.0, 1.0);
+    if (std::memcmp(&vp, &state_.viewport, sizeof(vp)) != 0 || !state_.valid) {
+        [e setViewport:vp];
+        state_.viewport = vp;
+    }
+    const uint32_t tl = r(reg::PA_SC_GENERIC_SCISSOR_TL), br = r(reg::PA_SC_GENERIC_SCISSOR_TL + 4);
+    const uint32_t vtl = r(reg::PA_SC_VPORT_SCISSOR_0_TL), vbr = r(reg::PA_SC_VPORT_SCISSOR_0_TL + 4);
+    int32_t x0 = std::max<int32_t>(tl & 0x7FFF, vtl & 0x7FFF), y0 = std::max<int32_t>((tl >> 16) & 0x7FFF, (vtl >> 16) & 0x7FFF);
+    int32_t x1 = std::min<int32_t>(br & 0x7FFF, vbr & 0x7FFF), y1 = std::min<int32_t>((br >> 16) & 0x7FFF, (vbr >> 16) & 0x7FFF);
+    const auto edge = [&](int32_t v, float s) { return static_cast<int32_t>(std::ceil(v * s - 0.5f)); };
+    x0 = std::clamp<int32_t>(edge(x0, pass_scale_x), 0, static_cast<int32_t>(pass_width_));
+    y0 = std::clamp<int32_t>(edge(y0, pass_scale_y), 0, static_cast<int32_t>(pass_height_));
+    x1 = std::clamp<int32_t>(edge(x1, pass_scale_x), x0, static_cast<int32_t>(pass_width_));
+    y1 = std::clamp<int32_t>(edge(y1, pass_scale_y), y0, static_cast<int32_t>(pass_height_));
+    if (x1 <= x0 || y1 <= y0) return; // nothing inside: Metal takes no empty scissor
+    const MTLScissorRect sc{static_cast<NSUInteger>(x0), static_cast<NSUInteger>(y0) + band_y, static_cast<NSUInteger>(x1 - x0),
+                            static_cast<NSUInteger>(y1 - y0)};
+    if (std::memcmp(&sc, &state_.scissor, sizeof(sc)) != 0 || !state_.valid) {
+        [e setScissorRect:sc];
+        state_.scissor = sc;
+    }
+    state_.valid = true;
+
+    const uint32_t mode = r(reg::PA_SU_SC_MODE_CNTL);
+    const bool cull_front = mode & 1, cull_back = mode & 2;
+    if (cull_front && cull_back && topology_class == 2) return; // everything culled
+    static const bool no_cull = std::getenv("NFS_METAL_NO_CULL") != nullptr;
+    static const bool flip_winding = std::getenv("NFS_METAL_FLIP_WINDING") != nullptr;
+    const MTLCullMode cull = no_cull ? MTLCullModeNone : cull_front ? MTLCullModeFront : cull_back ? MTLCullModeBack : MTLCullModeNone;
+    if (state_.cull != static_cast<int>(cull)) {
+        [e setCullMode:cull];
+        state_.cull = static_cast<int>(cull);
+    }
+    const MTLWinding winding = (((mode >> 2) & 1) != 0) != flip_winding ? MTLWindingClockwise : MTLWindingCounterClockwise;
+    if (state_.winding != static_cast<int>(winding)) {
+        [e setFrontFacingWinding:winding];
+        state_.winding = static_cast<int>(winding);
+    }
+    const MTLTriangleFillMode fill =
+        ((mode >> 3) & 3) && ((mode >> 5) & 7) == 1 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
+    if (state_.fill != static_cast<int>(fill)) {
+        [e setTriangleFillMode:fill];
+        state_.fill = static_cast<int>(fill);
+    }
+    const uint32_t clip = r(reg::PA_CL_CLIP_CNTL);
+    const MTLDepthClipMode clip_mode = ((clip >> 26) & 3) == 3 ? MTLDepthClipModeClamp : MTLDepthClipModeClip;
+    if (state_.clip != static_cast<int>(clip_mode)) {
+        [e setDepthClipMode:clip_mode];
+        state_.clip = static_cast<int>(clip_mode);
+    }
+    float bias[3] = {0, 0, 0};
+    if ((mode >> 11) & 1) {
+        bias[0] = std::bit_cast<float>(r(reg::PA_SU_POLY_OFFSET_FRONT_SCALE + 4));
+        bias[1] = std::bit_cast<float>(r(reg::PA_SU_POLY_OFFSET_FRONT_SCALE)) / 16.0f;
+        bias[2] = std::bit_cast<float>(r(reg::PA_SU_POLY_OFFSET_CLAMP));
+    }
+    if (std::memcmp(bias, state_.bias, sizeof(bias)) != 0) {
+        [e setDepthBias:bias[0] slopeScale:bias[1] clamp:bias[2]];
+        std::memcpy(state_.bias, bias, sizeof(bias));
+    }
+    const float blend[4] = {std::bit_cast<float>(r(reg::CB_BLEND_RED)), std::bit_cast<float>(r(reg::CB_BLEND_RED + 4)),
+                            std::bit_cast<float>(r(reg::CB_BLEND_RED + 8)), std::bit_cast<float>(r(reg::CB_BLEND_RED + 12))};
+    if (std::memcmp(blend, state_.blend, sizeof(blend)) != 0) {
+        [e setBlendColorRed:blend[0] green:blend[1] blue:blend[2] alpha:blend[3]];
+        std::memcpy(state_.blend, blend, sizeof(blend));
+    }
+    const bool stencil_aspect = depth != nullptr && has_stencil(depth->texture.pixelFormat);
+    const bool backface = (depth_control >> 7) & 1;
+    const uint32_t ref = r(reg::DB_STENCILREFMASK), ref_bf = backface ? r(reg::DB_STENCILREFMASK_BF) : ref;
+    id<MTLDepthStencilState> dss = depth_stencil(depth_control, depth != nullptr, stencil_aspect, ref, ref_bf);
+    if (dss != bound_dss_) {
+        [e setDepthStencilState:dss];
+        bound_dss_ = dss;
+    }
+    if (stencil_aspect) {
+        const int64_t sr = int64_t{ref & 0xFF} << 8 | (ref_bf & 0xFF);
+        if (state_.stencil_ref != sr) {
+            [e setStencilFrontReferenceValue:ref & 0xFF backReferenceValue:ref_bf & 0xFF];
+            state_.stencil_ref = sr;
+        }
+    }
+
+    if (indexed) {
+        [e drawIndexedPrimitives:topology
+                      indexCount:index_count
+                       indexType:MTLIndexTypeUInt32
+                     indexBuffer:index_buffer
+               indexBufferOffset:index_offset
+                   instanceCount:instances];
+    } else {
+        [e drawPrimitives:topology vertexStart:0 vertexCount:d.count instanceCount:instances];
+    }
+    if (stream_out) stream_out_pending_ = true;
+
+    const uint64_t now = ++events_;
+    for (uint32_t i = 0; i < color_count; ++i) {
+        if (colors[i] && ((target_mask >> (4 * i)) & 0xF) != 0) {
+            colors[i]->ever_drawn = true;
+            colors[i]->written = now;
+            note_written(colors[i]);
+        }
+    }
+    if (depth && (((depth_control >> 2) & 1) || (stencil_aspect && (depth_control & 1)))) {
+        depth->ever_drawn = true;
+        depth->written = now;
+    }
+}
+
+} // namespace
+} // namespace mtl
+
+std::unique_ptr<Backend> make_metal_backend() { return std::make_unique<mtl::Renderer>(); }
+
+} // namespace cafe::gpu
