@@ -212,7 +212,11 @@ Watcher::Stamp Watcher::stamp() const {
     host::io::Stat st{};
     if (host::io::stat(file_, &st) != 0) return {};
     const auto ns = [](const timespec& t) { return int64_t{t.tv_sec} * 1'000'000'000 + t.tv_nsec; };
+#ifdef __APPLE__
+    return {true, static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size), ns(st.st_mtimespec), ns(st.st_ctimespec)};
+#else
     return {true, st.st_dev, st.st_ino, static_cast<uint64_t>(st.st_size), ns(st.st_mtim), ns(st.st_ctim)};
+#endif
 #endif
 }
 

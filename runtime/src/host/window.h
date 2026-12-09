@@ -89,6 +89,8 @@ bool run_event_loop(const std::function<bool()>& finished);
 // For the renderer (any thread).
 std::vector<const char*> vulkan_instance_extensions();
 VkSurfaceKHR create_vulkan_surface(VkInstance instance);
+// The window's CAMetalLayer (macOS, TTT2_GPU=metal: the window is made for Metal then), as a void*.
+void* create_metal_layer();
 void drawable_size(uint32_t& width, uint32_t& height);
 // Where the last image was shown: its rectangle in a swapchain of extent_w x
 // extent_h pixels (letterboxed, host/touch_screen.h).

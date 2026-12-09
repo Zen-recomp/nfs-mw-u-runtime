@@ -4,6 +4,7 @@
 #include "cafe/runtime.h"
 #include "host/display_settings.h"
 #include "host/keymap.h"
+#include "nfs_aspect.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -20,7 +21,10 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <string_view>
 #include <vector>
+
+void nfs_set_triggers(float left, float right); // nfs_analog.cpp
 
 namespace cafe::host {
 namespace {
@@ -95,6 +99,77 @@ constexpr PadButton kPadButtons[] = {
     {SDL_GAMEPAD_BUTTON_GUIDE, os::vpad::kHome},       {SDL_GAMEPAD_BUTTON_LEFT_STICK, os::vpad::kStickL},
     {SDL_GAMEPAD_BUTTON_RIGHT_STICK, os::vpad::kStickR},
 };
+
+// NFS_SWAP_AB=1 (default OFF): swap face buttons A<->B and X<->Y on host gamepads (keyboard untouched).
+uint32_t map_pad_button(uint32_t vpad, bool swap_ab) {
+    if (!swap_ab) return vpad;
+    switch (vpad) {
+    case os::vpad::kA: return os::vpad::kB;
+    case os::vpad::kB: return os::vpad::kA;
+    case os::vpad::kX: return os::vpad::kY;
+    case os::vpad::kY: return os::vpad::kX;
+    default: return vpad;
+    }
+}
+
+// NFS_PAD_MAP (the Mac launcher's controller mapping, via settings.env): which Wii U input each host gamepad button
+// sends, as "a=B,b=A,y=X,x=Y,..." (SDL button names, by position as on an Xbox pad: a = bottom, b = right, x = left,
+// y = top; back guide start leftstick
+// rightstick leftshoulder rightshoulder dpup dpdown dpleft dpright; Wii U names: A B X Y L R ZL ZR PLUS MINUS HOME
+// UP DOWN LEFT RIGHT STICKL STICKR NONE). Buttons left out keep their default. Set, it replaces NFS_SWAP_AB.
+// The analog triggers stay ZL/ZR (analog brake/throttle).
+uint32_t wiiu_input(std::string_view s) {
+    static constexpr std::pair<std::string_view, uint32_t> kNames[] = {
+        {"A", os::vpad::kA},        {"B", os::vpad::kB},         {"X", os::vpad::kX},       {"Y", os::vpad::kY},
+        {"L", os::vpad::kL},        {"R", os::vpad::kR},         {"ZL", os::vpad::kZL},     {"ZR", os::vpad::kZR},
+        {"PLUS", os::vpad::kPlus},  {"MINUS", os::vpad::kMinus}, {"HOME", os::vpad::kHome}, {"UP", os::vpad::kUp},
+        {"DOWN", os::vpad::kDown},  {"LEFT", os::vpad::kLeft},   {"RIGHT", os::vpad::kRight},
+        {"STICKL", os::vpad::kStickL}, {"STICKR", os::vpad::kStickR}, {"NONE", 0},
+    };
+    for (const auto& [name, v] : kNames) {
+        if (name.size() == s.size() && std::equal(name.begin(), name.end(), s.begin(), [](char a, char b) {
+                return a == (b >= 'a' && b <= 'z' ? static_cast<char>(b - 'a' + 'A') : b);
+            })) {
+            return v;
+        }
+    }
+    return ~0u;
+}
+
+std::vector<PadButton> pad_buttons(bool swap_ab) {
+    const char* e = std::getenv("NFS_PAD_MAP");
+    const bool mapped = e != nullptr && e[0] != '\0'; // the map is complete on its own: no swap under it
+    std::vector<PadButton> out;
+    for (const PadButton& b : kPadButtons) out.push_back({b.button, mapped ? b.vpad : map_pad_button(b.vpad, swap_ab)});
+    if (!mapped) return out;
+    std::string_view rest(e);
+    int applied = 0;
+    while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        const std::string_view item = rest.substr(0, comma);
+        rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        const size_t eq = item.find('=');
+        if (eq == std::string_view::npos) continue;
+        const std::string sdl_name(item.substr(0, eq));
+        const SDL_GamepadButton button = SDL_GetGamepadButtonFromString(sdl_name.c_str());
+        const uint32_t vpad = wiiu_input(item.substr(eq + 1));
+        if (button == SDL_GAMEPAD_BUTTON_INVALID || vpad == ~0u) {
+            std::fprintf(stderr, "nfs: input: NFS_PAD_MAP: ignored \"%.*s\"%c", static_cast<int>(item.size()), item.data(), 10);
+            continue;
+        }
+        bool found = false;
+        for (PadButton& b : out) {
+            if (b.button == button) {
+                b.vpad = vpad;
+                found = true;
+            }
+        }
+        if (!found) out.push_back({button, vpad});
+        ++applied;
+    }
+    std::fprintf(stderr, "nfs: input: NFS_PAD_MAP: %d buttons mapped%c", applied, 10);
+    return out;
+}
 
 // ------------------------------------------------------------ controller kind
 
@@ -459,16 +534,28 @@ void update_input() {
 
     int count = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    float trigger_l = 0.0f, trigger_r = 0.0f; // NFS analog triggers (nfs_analog.cpp)
+    bool has_pad = false;
+    static const bool swap_ab = [] {
+        const char* e = std::getenv("NFS_SWAP_AB");
+        const bool on = e != nullptr && e[0] == '1';
+        if (on && std::getenv("NFS_PAD_MAP") == nullptr) std::fprintf(stderr, "nfs: input: NFS_SWAP_AB=1 (gamepad A<->B, X<->Y)\n");
+        return on;
+    }();
+    static const std::vector<PadButton> buttons = pad_buttons(swap_ab); // parsed (and logged) once, pad or not
     for (int i = 0; i < count; ++i) {
         SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
         if (pad == nullptr) pad = SDL_OpenGamepad(ids[i]);
         if (pad == nullptr) continue;
         os::GamepadState state{};
-        for (const PadButton& b : kPadButtons) {
+        for (const PadButton& b : buttons) {
             if (SDL_GetGamepadButton(pad, b.button)) state.buttons |= b.vpad;
         }
         if (axis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.5f) state.buttons |= os::vpad::kZL;
         if (axis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.5f) state.buttons |= os::vpad::kZR;
+        trigger_l = std::max(trigger_l, axis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+        trigger_r = std::max(trigger_r, axis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+        has_pad = true;
         state.left_x = axis(pad, SDL_GAMEPAD_AXIS_LEFTX);
         state.left_y = -axis(pad, SDL_GAMEPAD_AXIS_LEFTY);
         state.right_x = axis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
@@ -483,6 +570,13 @@ void update_input() {
     update_touch(devices, scripted.mouse);
     merge(devices[0].state, devices.back().state);
     devices.pop_back();
+    // Analog ZL/ZR: with a gamepad, a keyboard/scripted press counts as a fully pressed trigger, so the guest-side
+    // hook needs no guessing from the (30 Hz, possibly stale) digital bit. -1 = no gamepad (stay digital).
+    if (has_pad) {
+        if (devices[0].state.buttons & os::vpad::kZL) trigger_l = 1.0f;
+        if (devices[0].state.buttons & os::vpad::kZR) trigger_r = 1.0f;
+    }
+    nfs_set_triggers(has_pad ? trigger_l : -1.0f, has_pad ? trigger_r : -1.0f);
     assign(devices);
 }
 
@@ -507,8 +601,16 @@ bool open_window(const char* title) {
     // the renderer takes the scale and the frame rate when it starts.
     const display::Loaded loaded = display::load(display::file_path());
     std::vector<std::string> log = loaded.log;
-    display::set_active(display::resolve(loaded.settings, std::getenv("TTT2_FULLSCREEN"), std::getenv("TTT2_SCALE"),
-                                         std::getenv("TTT2_FPS"), std::getenv("TTT2_INPUT_DELAY"),
+    display::set_active(display::resolve(loaded.settings, std::getenv("TTT2_FULLSCREEN"),
+                                         // NFS probe: other titles render at 3x by default (3840x2112: supersampled on
+                                         // 1440p/1080p screens; 30/60 fps verified on the RTX 5070 Ti); TTT2_SCALE wins.
+                                         std::getenv("TTT2_SCALE") ? std::getenv("TTT2_SCALE")
+                                                                   : (std::getenv("CAFE_RPX") ? "3" : nullptr),
+                                         // NFS probe: other titles (30 fps) get one interpolated in-between frame =
+                                         // 60 presented ("120": the runtime assumes a 60 fps title); TTT2_FPS wins.
+                                         std::getenv("TTT2_FPS") ? std::getenv("TTT2_FPS")
+                                                                 : (std::getenv("CAFE_RPX") ? "120" : nullptr),
+                                         std::getenv("TTT2_INPUT_DELAY"),
                                          std::getenv("TTT2_ASYNC_SHADERS"), log));
     for (const std::string& line : log) std::fprintf(stderr, "ttt2: %s\n", line.c_str());
     const display::Active& active = display::active();
@@ -516,19 +618,73 @@ bool open_window(const char* title) {
     // with room to spare, else at the largest multiple of 640x360 that does
     // (1280x720 on 1080p, 1920x1080 on 1440p, 3200x1800 on 4K at 100 %).
     int window_w = 1280, window_h = 720;
+    int desktop_w = 0, desktop_h = 0;
     if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
+        desktop_w = mode->w;
+        desktop_h = mode->h;
         g_display_width = static_cast<uint32_t>(mode->w * mode->pixel_density);
         g_display_height = static_cast<uint32_t>(mode->h * mode->pixel_density);
         if (const float hz = refresh_of(SDL_GetPrimaryDisplay()); hz > 0.0f) g_display_refresh = g_window_refresh = hz;
         std::tie(window_w, window_h) = display::window_size(mode->w, mode->h, mode->pixel_density, active.scale);
     }
+    // NFS: optional explicit windowed size (NFS_WINDOW=WxH, e.g. 1920x1200) or automatic
+    // aspect-matched window size when NFS_ASPECT is enabled (default OFF).
+    if (!active.fullscreen) {
+        bool custom_window = false;
+        if (const char* wenv = std::getenv("NFS_WINDOW"); wenv != nullptr && wenv[0] != '\0') {
+            int cw = 0, ch = 0;
+            if (std::sscanf(wenv, "%dx%d", &cw, &ch) == 2 && cw >= 320 && ch >= 200) {
+                window_w = cw;
+                window_h = ch;
+                custom_window = true;
+            }
+        }
+        if (!custom_window) {
+            if (const float aspect = nfs_aspect_ratio(); aspect > 0.0f) {
+                if (aspect < kNfsBaseAspect) {
+                    window_h = static_cast<int>(std::lround(window_w / static_cast<double>(aspect)));
+                } else {
+                    window_w = static_cast<int>(std::lround(window_h * static_cast<double>(aspect)));
+                }
+                if (desktop_w > 0 && desktop_h > 0) {
+                    const int max_w = std::max(320, desktop_w - 40);
+                    const int max_h = std::max(200, desktop_h - 80);
+                    if (window_w > max_w || window_h > max_h) {
+                        const double fit = std::min(static_cast<double>(max_w) / window_w,
+                                                    static_cast<double>(max_h) / window_h);
+                        window_w = std::max(320, static_cast<int>(std::lround(window_w * fit)));
+                        window_h = std::max(200, static_cast<int>(std::lround(window_h * fit)));
+                    }
+                }
+            }
+        }
+    }
     // Fullscreen keeps the desktop's mode (F11 switches it in the game; that is not saved).
+    // TTT2_GPU=metal: the native Metal renderer draws into the window's Metal view (create_metal_layer).
+    const char* gpu_choice = std::getenv("TTT2_GPU");
+    const bool metal_window = gpu_choice != nullptr && std::string_view(gpu_choice) == "metal";
     g_window = SDL_CreateWindow(title, window_w, window_h,
-                                SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                                (metal_window ? SDL_WINDOW_METAL : SDL_WINDOW_VULKAN) | SDL_WINDOW_RESIZABLE |
+                                    SDL_WINDOW_HIGH_PIXEL_DENSITY |
                                     (active.fullscreen ? SDL_WINDOW_FULLSCREEN : 0));
     if (g_window == nullptr) {
         std::fprintf(stderr, "ttt2: no window: %s\n", SDL_GetError());
         return false;
+    }
+    // NFS probe: NFS_WINDOW_SECONDARY=1 opens the window on a display other than the primary one (keeps
+    // test runs off the user's main monitor).
+    if (std::getenv("NFS_WINDOW_SECONDARY") != nullptr && std::getenv("NFS_WINDOW_SECONDARY")[0] == '1') {
+        int count = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&count);
+        const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+        for (int i = 0; ids && i < count; ++i) {
+            if (ids[i] == primary) continue;
+            SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(ids[i]), SDL_WINDOWPOS_CENTERED_DISPLAY(ids[i]));
+            std::fprintf(stderr, "nfs: window moved to secondary display %u", static_cast<unsigned>(ids[i]));
+            std::fputc(10, stderr);
+            break;
+        }
+        SDL_free(ids);
     }
     update_size();
     update_window_refresh();
@@ -612,6 +768,10 @@ bool run_event_loop(const std::function<bool()>& finished) {
     using namespace std::chrono_literals;
     track_thread_cpu("window");
     auto keymap_check = std::chrono::steady_clock::now();
+    const int wait_ms = [] {
+        const char* e = std::getenv("NFS_WINDOW_WAIT_MS");
+        return e ? std::clamp(std::atoi(e), 0, 100) : 16;
+    }();
     while (!finished()) {
         // A stat about once a second; the file is read only when it changed.
         if (const auto now = std::chrono::steady_clock::now(); now - keymap_check >= 1s) {
@@ -619,7 +779,8 @@ bool run_event_loop(const std::function<bool()>& finished) {
             reload_keymap();
         }
         SDL_Event event;
-        while (SDL_PollEvent(&event)) {
+        bool have_event = wait_ms > 0 ? SDL_WaitEventTimeout(&event, wait_ms) : SDL_PollEvent(&event);
+        while (have_event) {
             note_controller(event);
             note_key(event);
             note_mouse(event);
@@ -640,9 +801,10 @@ bool run_event_loop(const std::function<bool()>& finished) {
                 break;
             default: break;
             }
+            have_event = SDL_PollEvent(&event);
         }
         update_input();
-        std::this_thread::sleep_for(4ms);
+        if (wait_ms == 0) std::this_thread::sleep_for(4ms);
     }
     return true;
 }
@@ -655,11 +817,37 @@ std::vector<const char*> vulkan_instance_extensions() {
 }
 
 VkSurfaceKHR create_vulkan_surface(VkInstance instance) {
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    if (!SDL_Vulkan_CreateSurface(g_window, instance, nullptr, &surface)) {
-        fatal("cannot create a Vulkan surface for the window: %s", SDL_GetError());
-    }
-    return surface;
+    // NFS probe (macOS): the renderer starts on the GPU thread, but Cocoa views (SDL's Metal view behind the Vulkan
+    // surface) must be made on the main thread - made elsewhere, MoltenVK presents into a layer the window never
+    // shows (black window, sound playing). Create it on the main thread there (the window loop pumps SDL events).
+    struct Call {
+        VkInstance instance;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        bool ok = false;
+    } call{instance};
+    const auto make = [](void* p) {
+        auto* c = static_cast<Call*>(p);
+        c->ok = SDL_Vulkan_CreateSurface(g_window, c->instance, nullptr, &c->surface);
+    };
+    if (SDL_IsMainThread()) make(&call);
+    else if (!SDL_RunOnMainThread(make, &call, true)) fatal("cannot reach the main thread: %s", SDL_GetError());
+    if (!call.ok) fatal("cannot create a Vulkan surface for the window: %s", SDL_GetError());
+    return call.surface;
+}
+
+void* create_metal_layer() {
+    // On the main thread, as create_vulkan_surface (Cocoa views are made there).
+    struct Call {
+        void* layer = nullptr;
+    } call;
+    const auto make = [](void* p) {
+        auto* c = static_cast<Call*>(p);
+        if (SDL_MetalView view = SDL_Metal_CreateView(g_window)) c->layer = SDL_Metal_GetLayer(view);
+    };
+    if (SDL_IsMainThread()) make(&call);
+    else if (!SDL_RunOnMainThread(make, &call, true)) fatal("cannot reach the main thread: %s", SDL_GetError());
+    if (call.layer == nullptr) fatal("cannot create a Metal view for the window: %s", SDL_GetError());
+    return call.layer;
 }
 
 float display_refresh_rate() { return g_display_refresh; }
