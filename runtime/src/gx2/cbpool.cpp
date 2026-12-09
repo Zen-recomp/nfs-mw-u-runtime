@@ -15,6 +15,7 @@
 #include "cafe/runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 
 namespace cafe::gx2 {
@@ -39,7 +40,7 @@ struct InFlight {
     uint64_t timestamp;
 };
 
-bool g_initialized = false;
+std::atomic<bool> g_initialized{false};
 uint32_t g_pool_base = 0;
 uint32_t g_pool_end = 0;
 Buffer g_main;
@@ -117,7 +118,7 @@ uint32_t reserve(uint32_t words) {
         list.pos += words;
         return address;
     }
-    if (!g_initialized) fatal("GX2: a command was written before GX2Init");
+    if (!g_initialized.load(std::memory_order_acquire)) fatal("GX2: a command was written before GX2Init");
     if (g_main.pos + words > g_main.size) {
         submit_main();
         allocate(words);
@@ -140,11 +141,11 @@ void init_command_buffers(PPCContext& ctx, uint32_t pool_base, uint32_t pool_siz
     g_pool_end = pool_base + pool_size;
     g_main = {pool_base, 0, 0};
     g_in_flight.clear();
-    g_initialized = true;
+    g_initialized.store(true, std::memory_order_release);
     allocate(kMinBufferWords);
 }
 
-bool initialized() { return g_initialized; }
+bool initialized() { return g_initialized.load(std::memory_order_acquire); }
 
 void write(std::span<const uint32_t> dwords) {
     const uint32_t address = reserve(static_cast<uint32_t>(dwords.size()));

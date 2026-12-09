@@ -1,3 +1,4 @@
+#include <cstdlib>
 // GX2 initialisation, the default GPU state, context states and cache
 // invalidation.
 //
@@ -184,7 +185,14 @@ void set_default_state() {
 void invalidate_caches(uint32_t mode, uint32_t address, uint32_t size) {
     // CPU caches are coherent here, but the renderer keeps GPU copies of what
     // the CPU wrote (textures, shaders).
-    if (mode & invalidate::kCpu) gpu::cpu_wrote(address, size);
+    // NFS probe: in command order, not on the side: applied out of order it could land after the title had
+    // rendered the memory again (NFS MW U invalidates its light buffer each frame; applied late, the lighting
+    // read the buffer as CPU data = black frames). NFS_CPU_WROTE_SIDE=1 restores the old path.
+    static const bool side = std::getenv("NFS_CPU_WROTE_SIDE") != nullptr;
+    if ((mode & invalidate::kCpu) && size != 0) {
+        if (side || !initialized()) gpu::cpu_wrote(address, size);
+        else HlePacket(pm4::kHleCpuWrote).u32(address).u32(size).write();
+    }
     if (mode == 0 || mode == invalidate::kCpu) return;
     if (size != 0xFFFFFFFF) size = (size + 0xFF) & ~0xFFu;
     uint32_t control = 1u << 31; // ENGINE_ME

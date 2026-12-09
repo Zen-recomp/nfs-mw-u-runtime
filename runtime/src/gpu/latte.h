@@ -247,6 +247,8 @@ enum Opcode : uint32_t {
     kHleResolveColor = 0x06,
     kHleExpandDepth = 0x07,
     kHleConvertDepth = 0x08,
+    kHleDmaFill = 0x0A, // NFS probe: DMAEFillMem's effect on render targets, in command order
+    kHleCpuWrote = 0x09, // NFS probe: GX2Invalidate(CPU) in command order (address, size)
 
     kNop = 0x10,
     kSetPredication = 0x20,

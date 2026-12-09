@@ -55,6 +55,12 @@ struct DrawConstants {
     // translated for one (ShaderEnvironment::fighter_look).
     uint32_t look;
     uint32_t pad;
+    // Anisotropic upscaling (NFS_ASPECT): per-axis pixel and texture scales.
+    // Equal to (pixel_scale, pixel_scale, texture_scale, texture_scale) when NFS_ASPECT is off.
+    float pixel_scale_x;
+    float pixel_scale_y;
+    float texture_scale_x;
+    float texture_scale_y;
 };
 static_assert(sizeof(DrawConstants) % 16 == 0);
 

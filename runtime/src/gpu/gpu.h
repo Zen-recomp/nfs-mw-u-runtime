@@ -30,6 +30,10 @@ bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns);
 // GX2Invalidate with the CPU flag and DMA engine transfers. Takes effect
 // before the next submission executes. Any thread.
 void cpu_wrote(uint32_t address, uint32_t size);
+// Marks cached textures overlapping [address, address + size) dirty before the
+// next submission executes without invalidating live render targets. Any thread.
+// Disabled when NFS_TEX_DIRTY_OFF is set.
+void textures_dirty(uint32_t address, uint32_t size);
 
 // Render targets the title reads with the CPU, beyond those the backend
 // copies to guest memory by itself (small ones at the title's size, as the

@@ -6,6 +6,7 @@
 // what GX2GetSwapStatus reports; titles pace their main loops on them.
 
 #include "gpu/gpu.h"
+#include "host/thread_name.h"
 #include "os/kernel.h"
 
 #include <algorithm>
@@ -56,7 +57,7 @@ void vsync_locked() {
 }
 
 void display_main() {
-    pthread_setname_np(pthread_self(), "display");
+    cafe_set_thread_name("display");
     track_thread_cpu("display");
     auto next = std::chrono::steady_clock::now();
     for (;;) {

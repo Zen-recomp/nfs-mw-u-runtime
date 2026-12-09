@@ -2,6 +2,7 @@
 
 #include "latte/shader_abi.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <bit>
 #include <cstdarg>
@@ -155,11 +156,13 @@ private:
     int max_depth_ = 0;
     int loop_counter_ = 0;
     uint32_t texture_mask_ = 0;
+    uint32_t color_written_mask_ = 0;
     uint32_t constant_bank_mask_ = 0; // kcache banks read
     uint32_t constant_bank_extent_[16] = {}; // bytes of each bank read (UINT32_MAX: any)
     uint32_t buffer_mask_ = 0;        // buffer resources fetched from
     uint32_t shadow_mask_ = 0;
     bool uses_registers_ = false;
+    uint32_t register_count_ = 0;     // vec4 registers read (256 if relative indexing is used)
     // What the renderer may predict (TranslatedShader::vb_extent,
     // stream_out_complete): whether the main program has had an instruction
     // before (CALL_FS first leaves R0.x the vertex index), whether a
@@ -273,8 +276,10 @@ std::string Translator::raw_source(const AluInstruction& in, int s, const AluGro
         uses_registers_ = true;
         const uint32_t index = sel - alu::kConstFile;
         if (src.rel) {
+            register_count_ = 256;
             return format("int(regs.c[(%u + %s) & 255].%c)", index, index_register(in.index_mode).c_str(), c);
         }
+        register_count_ = std::max(register_count_, std::min(index + 1, 256u));
         return format("int(regs.c[%u].%c)", index, c);
     }
     switch (sel) {
@@ -338,9 +343,12 @@ std::string Translator::alu_result(const AluInstruction& in, const AluGroup& g, 
             if (in.clamp) r = fb("clamp(intBitsToFloat(" + r + "), 0.0, 1.0)");
             return r;
         }
-        case kCndEInt: return "((" + I(0) + " == 0) ? " + I(1) + " : " + I(2) + ")";
-        case kCndGtInt: return "((" + I(0) + " > 0) ? " + I(1) + " : " + I(2) + ")";
-        case kCndGeInt: return "((" + I(0) + " >= 0) ? " + I(1) + " : " + I(2) + ")";
+        // A negated/abs value operand makes the select a float one (Cemu: requiresFloatResult). NFS's car
+        // vertex shaders pick n or -n by the mirrored-half flag this way; dropping the sign gave the
+        // mirrored panels inverted normals (silver patches in sunlight).
+        case kCndEInt: return "((" + I(0) + " == 0) ? " + pass(1) + " : " + pass(2) + ")";
+        case kCndGtInt: return "((" + I(0) + " > 0) ? " + pass(1) + " : " + pass(2) + ")";
+        case kCndGeInt: return "((" + I(0) + " >= 0) ? " + pass(1) + " : " + pass(2) + ")";
         case kBfeUint: return "int(bitfieldExtract(" + U(0) + ", " + I(1) + " & 31, " + I(2) + " & 31))";
         case kBfeInt: return "bitfieldExtract(" + I(0) + ", " + I(1) + " & 31, " + I(2) + " & 31)";
         case kBfiInt: return "((" + I(0) + " & " + I(1) + ") | (~" + I(0) + " & " + I(2) + "))";
@@ -812,8 +820,11 @@ void Translator::emit_texture(const TexInstruction& t) {
         }
         coord += ")";
         if (unnormalized) {
-            line(format("vec%d size = vec%d(textureSize(%s, 0)) / tex_scale(%uu);", std::max(coords, 2), std::max(coords, 2),
-                        sampler.c_str(), slot));
+            if (coords <= 2) {
+                line(format("vec2 size = vec2(textureSize(%s, 0)) / tex_scale(%uu);", sampler.c_str(), slot));
+            } else {
+                line(format("vec3 size = vec3(textureSize(%s, 0)) / vec3(tex_scale(%uu), 1.0);", sampler.c_str(), slot));
+            }
             std::string scaled = std::string(kVec[coords]) + "(";
             for (int i = 0; i < coords; ++i) {
                 if (i) scaled += ", ";
@@ -840,15 +851,18 @@ void Translator::emit_texture(const TexInstruction& t) {
             else if (spatial == 2) o = format("%s(%d, %d)", kIvec[2], t.offset[0] / 2, t.offset[1] / 2);
             else o = format("%s(%d, %d, %d)", kIvec[3], t.offset[0] / 2, t.offset[1] / 2, t.offset[2] / 2);
             offset = ", " + o;
+            const std::string ts = spatial == 1   ? format("tex_scale(%uu).x", slot)
+                                   : spatial == 2 ? format("tex_scale(%uu)", slot)
+                                                  : format("vec3(tex_scale(%uu), 1.0)", slot);
             if (coords == spatial) {
-                scaled_coord = format("(%s + %s(%s) * tex_scale(%uu) / %s(textureSize(%s, 0)))", coord.c_str(),
-                                      kVec[spatial], o.c_str(), slot, kVec[spatial], sampler.c_str());
+                scaled_coord = format("(%s + %s(%s) * %s / %s(textureSize(%s, 0)))", coord.c_str(),
+                                      kVec[spatial], o.c_str(), ts.c_str(), kVec[spatial], sampler.c_str());
             } else {
                 // Arrays: the layer is the last coordinate and takes no offset.
                 const char* sw = spatial == 1 ? "x" : "xy";
-                scaled_coord = format("vec%d(%s.%s + %s(%s) * tex_scale(%uu) / %s(textureSize(%s, 0).%s), %s.%c)", coords,
-                                      coord.c_str(), sw, kVec[spatial], o.c_str(), slot, kVec[spatial], sampler.c_str(),
-                                      sw, coord.c_str(), kChan[spatial]);
+                scaled_coord = format("vec%d(%s.%s + %s(%s) * %s / %s(textureSize(%s, 0).%s), %s.%c)", coords,
+                                      coord.c_str(), sw, kVec[spatial], o.c_str(), ts.c_str(), kVec[spatial],
+                                      sampler.c_str(), sw, coord.c_str(), kChan[spatial]);
             }
         } else {
             fail("texture offset in half texels");
@@ -924,50 +938,56 @@ void Translator::emit_texture(const TexInstruction& t) {
     case kFetch4:
         call = sample_call(coord, offset);
         if (!scaled_coord.empty()) {
-            call = format("(tex_scale(%uu) == 1.0 ? %s : %s)", slot, call.c_str(), sample_call(scaled_coord, "").c_str());
+            call = format("(tex_scale(%uu) == vec2(1.0) ? %s : %s)", slot, call.c_str(), sample_call(scaled_coord, "").c_str());
         }
         break;
     case kLd: {
         const std::string ic = format("ivec%d(", std::max(coords, 2));
         std::string args;
         // Texel coordinates scale with the texture; an array layer does not.
-        // floor(c * scale + 0.5) is c * scale at the whole scales, and at
-        // 1.5 an image texel inside the title's texel c.
-        constexpr const char* kScaled = "int(floor(float(%s.%c) * tex_scale(%uu) + 0.5))";
+        // floor(c * scale + 0.5 * min(scale, 1.0)) matches c * scale at whole scales,
+        // picks an interior texel at 1.5, and stays strictly in-bounds for sub-1.0 scales (0.75/0.5).
+        constexpr const char* kScaled = "int(floor(float(%s.%c) * tex_scale(%uu).%c + 0.5 * min(tex_scale(%uu).%c, 1.0)))";
         for (int i = 0; i < coords; ++i) {
-            const bool texel = i < spatial;
-            args += (i ? ", " : "") + format(texel ? kScaled : "%s.%c", gpr(t.src_gpr, t.src_rel, kLoopIndex).c_str(),
-                                            kChan[t.src_sel[i] & 3], slot);
+            const bool texel = i < spatial && i < 2;
+            if (texel) {
+                const char axis = i == 0 ? 'x' : 'y';
+                args += (i ? ", " : "") + format(kScaled, gpr(t.src_gpr, t.src_rel, kLoopIndex).c_str(),
+                                                 kChan[t.src_sel[i] & 3], slot, axis, slot, axis);
+            } else {
+                args += (i ? ", " : "") + format("%s.%c", gpr(t.src_gpr, t.src_rel, kLoopIndex).c_str(),
+                                                 kChan[t.src_sel[i] & 3]);
+            }
         }
         if (coords == 1) call = format("texelFetch(%s, %s, %s.%c)", sampler.c_str(),
                                        format(kScaled, gpr(t.src_gpr, t.src_rel, kLoopIndex).c_str(),
-                                              kChan[t.src_sel[0] & 3], slot).c_str(),
+                                              kChan[t.src_sel[0] & 3], slot, 'x', slot, 'x').c_str(),
                                        gpr(t.src_gpr, t.src_rel, kLoopIndex).c_str(), kChan[t.src_sel[3] & 3]);
         else call = format("texelFetch(%s, %s%s), %s.%c)", sampler.c_str(), ic.c_str(), args.c_str(), gpr(t.src_gpr, t.src_rel, kLoopIndex).c_str(), kChan[t.src_sel[3] & 3]);
         break;
     }
     case kGetTextureInfo: {
         const std::string lod = format("%s.%c", gpr(t.src_gpr, t.src_rel, kLoopIndex).c_str(), kChan[t.src_sel[0] & 3]);
-        const std::string ts = format("int(tex_scale(%uu))", slot);
-        if (coords == 1) call = format("ivec4(textureSize(%s, %s) / %s, 0, 0, textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), ts.c_str(), sampler.c_str());
-        else if (coords == 2) call = format("ivec4(textureSize(%s, %s) / %s, 0, textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), ts.c_str(), sampler.c_str());
-        else if (array) call = format("ivec4(textureSize(%s, %s) / ivec3(%s, %s, 1), textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), ts.c_str(), ts.c_str(), sampler.c_str());
-        else call = format("ivec4(textureSize(%s, %s) / %s, textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), ts.c_str(), sampler.c_str());
+        const std::string tsx = format("max(1, int(tex_scale(%uu).x))", slot);
+        const std::string tsxy = format("max(ivec2(1), ivec2(tex_scale(%uu)))", slot);
+        if (coords == 1) call = format("ivec4(textureSize(%s, %s) / %s, 0, 0, textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), tsx.c_str(), sampler.c_str());
+        else if (coords == 2 && array) call = format("ivec4(textureSize(%s, %s) / ivec2(%s, 1), 0, textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), tsx.c_str(), sampler.c_str());
+        else if (coords == 2) call = format("ivec4(textureSize(%s, %s) / %s, 0, textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), tsxy.c_str(), sampler.c_str());
+        else call = format("ivec4(textureSize(%s, %s) / ivec3(%s, 1), textureQueryLevels(%s))", sampler.c_str(), lod.c_str(), tsxy.c_str(), sampler.c_str());
         // Queried once: the destination may be the LOD's register.
         line("ivec4 q = " + call + ";");
         // An upscaled texture's size divides exactly at the whole scales.
-        // At 1.5 the image's levels halve its rounded-up size, which can
-        // give a texel more than the title's level: the title's size is
-        // then level 0's divided, halved down to the level. (Only the texel
-        // dimensions: layers and a 3D texture's depth are not upscaled.)
+        // At fractional scales (1.5 or anisotropic aspect), the image's levels
+        // halve its rounded-up size: recover the title's level 0 size via floor(+eps)
+        // (exact inverse of ceil()) and halve down to the requested level.
         if (!cube) {
             const std::string size0 = format("textureSize(%s, 0)", sampler.c_str());
-            const std::string fractional = format("if (fract(tex_scale(%uu)) != 0.0) ", slot);
+            const std::string fractional = format("if (any(notEqual(fract(tex_scale(%uu)), vec2(0.0)))) ", slot);
             if (spatial == 1) {
-                line(fractional + format("q.x = max(1, int(round(float(%s) / tex_scale(%uu))) >> %s);",
+                line(fractional + format("q.x = max(1, int(floor(float(%s) / tex_scale(%uu).x + 0.001)) >> %s);",
                                          (array ? size0 + ".x" : size0).c_str(), slot, lod.c_str()));
             } else {
-                line(fractional + format("q.xy = max(ivec2(1), ivec2(round(vec2(%s.xy) / tex_scale(%uu))) >> %s);",
+                line(fractional + format("q.xy = max(ivec2(1), ivec2(floor(vec2(%s.xy) / tex_scale(%uu) + 0.001)) >> %s);",
                                          size0.c_str(), slot, lod.c_str()));
             }
         }
@@ -1077,6 +1097,7 @@ void Translator::emit_export(const CfInstruction& cf) {
             uses_kill_ = true;
         }
         for (int target : targets) {
+            color_written_mask_ |= 0xFu << (4 * target);
             switch (env_.color_kind[target]) {
             case TextureKind::kFloat:
                 if (index == 0 && env_.fighter_look == 1) line(format("o%d = look_colour(%s);", target, vec(b).c_str()));
@@ -1317,10 +1338,11 @@ std::string Translator::header() const {
     }
     h += format("layout(set = 0, binding = %u, std140) uniform DrawConstants {\n", abi::kDrawConstantsBinding);
     h += "    uvec4 vs_cb[16];\n    uvec4 ps_cb[16];\n    uvec4 vs_buf[16];\n    uvec4 ps_buf[16];\n";
-    h += "    uvec4 vb[16];\n    uvec4 so[4];\n    uvec4 vtx;\n    vec4 params;\n    uvec4 scaled;\n} dc;\n";
+    h += "    uvec4 vb[16];\n    uvec4 so[4];\n    uvec4 vtx;\n    vec4 params;\n    uvec4 scaled;\n    vec4 scale_xy;\n} dc;\n";
     if (out_.uses_registers) {
-        h += format("layout(set = 0, binding = %u, std140) uniform Registers { uvec4 c[256]; } regs;\n",
-                    vs_ ? abi::kVsRegistersBinding : abi::kPsRegistersBinding);
+        const uint32_t count = out_.register_count > 0 ? out_.register_count : 256u;
+        h += format("layout(set = 0, binding = %u, std140) uniform Registers { uvec4 c[%u]; } regs;\n",
+                    vs_ ? abi::kVsRegistersBinding : abi::kPsRegistersBinding, count);
     }
     // Textures.
     for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
@@ -1367,7 +1389,7 @@ std::string Translator::header() const {
     // Helpers.
     // Textures copied from upscaled render targets have more texels than the
     // title knows of: texel coordinates, sizes and offsets are scaled.
-    h += format("float tex_scale(uint slot) { return ((dc.scaled.%c >> slot) & 1u) != 0u ? dc.params.w : 1.0; }\n",
+    h += format("vec2 tex_scale(uint slot) { return ((dc.scaled.%c >> slot) & 1u) != 0u ? dc.scale_xy.zw : vec2(1.0); }\n",
                 vs_ ? 'x' : 'y');
     h += "uint bswap(uint x) { return (x << 24) | ((x << 8) & 0xFF0000u) | ((x >> 8) & 0xFF00u) | (x >> 24); }\n";
     h += "uvec4 swap16(uvec4 x) { return ((x & 0x00FF00FFu) << 8) | ((x >> 8) & 0x00FF00FFu); }\n";
@@ -1406,11 +1428,11 @@ std::string Translator::header() const {
              "float look_byte(uint shift) { return float((dc.scaled.z >> shift) & 0xFFu) / 255.0; }\n"
              "void look_cut() {\n"
              "    float w = 1.0 / gl_FragCoord.w;\n"
-             "    float slope = length(vec2(dFdx(w), dFdy(w))) * dc.params.z / max(w, 1e-6);\n"
+             "    float slope = length(vec2(dFdx(w), dFdy(w))) * max(dc.scale_xy.x, dc.scale_xy.y) / max(w, 1e-6);\n"
              "    look_rim = smoothstep(0.002, 0.007, slope);\n"
              "    look_lit = smoothstep(0.0003, 0.004, slope);\n"
              "    const float bayer[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);\n"
-             "    ivec2 p = ivec2(gl_FragCoord.xy / dc.params.z) & 3;\n"
+             "    ivec2 p = ivec2(gl_FragCoord.xy / dc.scale_xy.xy) & 3;\n"
              "    bool kept = (bayer[p.y * 4 + p.x] + 0.5) / 16.0 < look_byte(0u) || look_rim * look_byte(16u) > 0.5;\n"
              "    if ((dc.scaled.z & 0x2000000u) != 0u || !kept) demote;\n"
              "}\n";
@@ -1512,7 +1534,7 @@ bool Translator::run(std::string& error) {
             const ShaderEnvironment::PsInput& in = env_.ps_inputs[k];
             if (k == env_.ps_position_input) {
                 // In the title's pixels when the pass renders upscaled.
-                line(format("R[%d] = floatBitsToInt(vec4(gl_FragCoord.xy / dc.params.z, gl_FragCoord.z, 1.0 / gl_FragCoord.w));", k));
+                line(format("R[%d] = floatBitsToInt(vec4(gl_FragCoord.xy / dc.scale_xy.xy, gl_FragCoord.z, 1.0 / gl_FragCoord.w));", k));
                 continue;
             }
             bool exported = false;
@@ -1555,8 +1577,10 @@ bool Translator::run(std::string& error) {
     for (int d = 0; d < max_depth_; ++d) main_vars += format("    bool st%d = false;\n", d);
 
     out_.texture_mask = texture_mask_;
+    out_.color_written_mask = color_written_mask_;
     out_.shadow_mask = shadow_mask_ & texture_mask_;
     out_.uses_registers = uses_registers_;
+    out_.register_count = register_count_;
     out_.constant_bank_mask = constant_bank_mask_;
     std::copy(std::begin(constant_bank_extent_), std::end(constant_bank_extent_), std::begin(out_.constant_bank_extent));
     out_.buffer_mask = buffer_mask_;
@@ -1600,13 +1624,61 @@ bool Translator::run(std::string& error) {
     return true;
 }
 
+// NFS (Apple GPUs): the register file as one variable per register used (R5, R123) instead of the array
+// ivec4 R[128]. Most shaders touch the clause temporaries R122-R127, so the array is 2 KB per invocation, which
+// Apple's shader compiler can keep in memory instead of registers. Every access already has a constant index
+// (relative ones go through rel_load / rel_store's switches), so this is a rename. On by default (Mac GPU 180 -> 20 ms/frame); NFS_GPR_VARS=0 = the array.
+std::string gprs_as_variables(const std::string& glsl) {
+    const auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    std::string out;
+    out.reserve(glsl.size());
+    bool used[256] = {};
+    int declared = -1;
+    for (size_t i = 0; i < glsl.size();) {
+        if (glsl[i] == 'R' && i + 1 < glsl.size() && glsl[i + 1] == '[' && (i == 0 || !ident(glsl[i - 1]))) {
+            size_t j = i + 2;
+            int n = 0;
+            while (j < glsl.size() && n < 1000 && std::isdigit(static_cast<unsigned char>(glsl[j]))) n = n * 10 + (glsl[j++] - '0');
+            if (j > i + 2 && j < glsl.size() && glsl[j] == ']' && n < 256) {
+                if (declared < 0 && i >= 6 && glsl.compare(i - 6, 6, "ivec4 ") == 0) {
+                    declared = n;
+                    out += "R_DECL";
+                } else {
+                    used[n] = true;
+                    out += "R" + std::to_string(n);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out += glsl[i++];
+    }
+    if (declared < 0) return glsl;
+    std::string decl, zero;
+    for (int n = 0; n < 256; ++n) {
+        if (!used[n]) continue;
+        decl += (decl.empty() ? "R" : ", R") + std::to_string(n);
+        zero += "    R" + std::to_string(n) + " = ivec4(0);\n";
+    }
+    if (decl.empty()) decl = "R_unused";
+    out.replace(out.find("R_DECL"), 6, decl);
+    // The array's zeroing loop becomes one line per register.
+    const std::string loop = "    for (int i = 0; i < " + std::to_string(declared) + "; ++i) R[i] = ivec4(0);\n";
+    if (const size_t at = out.find(loop); at != std::string::npos) out.replace(at, loop.size(), zero);
+    if (out.find("R[") != std::string::npos) return glsl; // something else indexes the array: keep it
+    return out;
+}
+
 } // namespace
 
 bool translate(const Program& program, const Program* fetch, const ShaderEnvironment& env, TranslatedShader& out,
                std::string& error) {
     out = TranslatedShader{};
     Translator translator(program, fetch, env, out);
-    return translator.run(error);
+    if (!translator.run(error)) return false;
+    static const bool vars = [] { const char* e = std::getenv("NFS_GPR_VARS"); return e == nullptr || e[0] != '0'; }();
+    if (vars) out.glsl = gprs_as_variables(out.glsl);
+    return true;
 }
 
 } // namespace cafe::latte

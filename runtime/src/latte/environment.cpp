@@ -6,10 +6,16 @@
 #include "gpu/latte.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace cafe::latte {
 
 void build_environment(const uint32_t* regs, Stage stage, ShaderEnvironment& env) {
+    static const bool fastpath = [] {
+        const char* e = std::getenv("NFS_GPU_FASTPATH");
+        return e == nullptr || e[0] != '0';
+    }();
     const auto r = [&](uint32_t address) { return regs[address >> 2]; };
     env = ShaderEnvironment{};
     env.stage = stage;
@@ -28,21 +34,23 @@ void build_environment(const uint32_t* regs, Stage stage, ShaderEnvironment& env
         }
     }
 
-    // SQ_VTX_SEMANTIC_CLEAR marks the entries the vertex shader does not use.
-    const uint32_t cleared = r(reg::SQ_VTX_SEMANTIC_CLEAR);
-    for (int n = 0; n < 32; ++n) {
-        env.vtx_semantic[n] = (cleared >> n) & 1 ? 0xFF : static_cast<uint8_t>(r(reg::SQ_VTX_SEMANTIC_0 + n * 4));
+    if (!fastpath || stage == Stage::kVertex) {
+        // SQ_VTX_SEMANTIC_CLEAR marks the entries the vertex shader does not use.
+        const uint32_t cleared = r(reg::SQ_VTX_SEMANTIC_CLEAR);
+        for (int n = 0; n < 32; ++n) {
+            env.vtx_semantic[n] = (cleared >> n) & 1 ? 0xFF : static_cast<uint8_t>(r(reg::SQ_VTX_SEMANTIC_0 + n * 4));
+        }
+        env.clip_space_dx = (r(reg::PA_CL_CLIP_CNTL) >> 19) & 1;
+        env.point_size_export = (r(reg::PA_CL_VS_OUT_CNTL) >> 24) & 1;
+        if (r(reg::VGT_STRMOUT_EN) & 1) {
+            env.stream_out_mask = static_cast<uint8_t>(r(reg::VGT_STRMOUT_BUFFER_EN) & 0xF);
+            for (int i = 0; i < 4; ++i) {
+                env.stream_out_stride[i] = static_cast<uint16_t>(r(reg::VGT_STRMOUT_VTX_STRIDE_0 + i * 16) * 4);
+            }
+        }
     }
     for (int n = 0; n < 32; ++n) {
         env.vs_out_semantic[n] = static_cast<uint8_t>(r(reg::SPI_VS_OUT_ID_0 + (n / 4) * 4) >> ((n % 4) * 8));
-    }
-    env.clip_space_dx = (r(reg::PA_CL_CLIP_CNTL) >> 19) & 1;
-    env.point_size_export = (r(reg::PA_CL_VS_OUT_CNTL) >> 24) & 1;
-    if (r(reg::VGT_STRMOUT_EN) & 1) {
-        env.stream_out_mask = static_cast<uint8_t>(r(reg::VGT_STRMOUT_BUFFER_EN) & 0xF);
-        for (int i = 0; i < 4; ++i) {
-            env.stream_out_stride[i] = static_cast<uint16_t>(r(reg::VGT_STRMOUT_VTX_STRIDE_0 + i * 16) * 4);
-        }
     }
 
     const uint32_t in0 = r(reg::SPI_PS_IN_CONTROL_0);
@@ -59,26 +67,28 @@ void build_environment(const uint32_t* regs, Stage stage, ShaderEnvironment& env
         in.linear = (c >> 12) & 1;
         in.point_sprite = (c >> 17) & 1;
     }
-    if ((in0 >> 15) & 0xF) env.ps_param_gen_gpr = static_cast<int8_t>((in0 >> 19) & 0x7F);
-    const uint32_t interp = r(reg::SPI_INTERP_CONTROL_0);
-    for (int i = 0; i < 4; ++i) env.point_sprite_override[i] = static_cast<uint8_t>((interp >> (2 + 3 * i)) & 7);
-    env.point_sprite_top_1 = (interp >> 14) & 1;
-    env.ps_front_face = (in1 >> 8) & 1;
-    env.ps_front_face_chan = static_cast<uint8_t>((in1 >> 9) & 3);
-    env.ps_front_face_all_bits = (in1 >> 11) & 1;
-    env.ps_front_face_gpr = static_cast<uint8_t>((in1 >> 12) & 0x1F);
+    if (!fastpath || stage == Stage::kPixel) {
+        if ((in0 >> 15) & 0xF) env.ps_param_gen_gpr = static_cast<int8_t>((in0 >> 19) & 0x7F);
+        const uint32_t interp = r(reg::SPI_INTERP_CONTROL_0);
+        for (int i = 0; i < 4; ++i) env.point_sprite_override[i] = static_cast<uint8_t>((interp >> (2 + 3 * i)) & 7);
+        env.point_sprite_top_1 = (interp >> 14) & 1;
+        env.ps_front_face = (in1 >> 8) & 1;
+        env.ps_front_face_chan = static_cast<uint8_t>((in1 >> 9) & 3);
+        env.ps_front_face_all_bits = (in1 >> 11) & 1;
+        env.ps_front_face_gpr = static_cast<uint8_t>((in1 >> 12) & 0x1F);
 
-    env.cb_shader_mask = r(reg::CB_SHADER_MASK);
-    env.multiwrite = (r(reg::CB_COLOR_CONTROL) >> 1) & 1;
-    for (int t = 0; t < 8; ++t) {
-        switch ((r(reg::CB_COLOR0_INFO + t * 4) >> 12) & 7) { // NUMBER_TYPE
-        case 4: env.color_kind[t] = TextureKind::kUint; break;
-        case 5: env.color_kind[t] = TextureKind::kSint; break;
-        default: env.color_kind[t] = TextureKind::kFloat; break;
+        env.cb_shader_mask = r(reg::CB_SHADER_MASK);
+        env.multiwrite = (r(reg::CB_COLOR_CONTROL) >> 1) & 1;
+        for (int t = 0; t < 8; ++t) {
+            switch ((r(reg::CB_COLOR0_INFO + t * 4) >> 12) & 7) { // NUMBER_TYPE
+            case 4: env.color_kind[t] = TextureKind::kUint; break;
+            case 5: env.color_kind[t] = TextureKind::kSint; break;
+            default: env.color_kind[t] = TextureKind::kFloat; break;
+            }
         }
+        const uint32_t alpha = r(reg::SX_ALPHA_TEST_CONTROL);
+        env.alpha_func = (alpha >> 3) & 1 ? static_cast<uint8_t>(alpha & 7) : 7;
     }
-    const uint32_t alpha = r(reg::SX_ALPHA_TEST_CONTROL);
-    env.alpha_func = (alpha >> 3) & 1 ? static_cast<uint8_t>(alpha & 7) : 7;
 }
 
 namespace {
@@ -90,9 +100,67 @@ struct Hasher {
     }
 };
 
+struct FastHasher {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    void add(uint64_t v) {
+        h = (h ^ (v * 0xBF58476D1CE4E5B9ull)) * 0x94D049BB133111EBull;
+        h ^= h >> 29;
+    }
+    void add_bytes32(const uint8_t p[32]) {
+        for (int i = 0; i < 4; ++i) {
+            uint64_t w;
+            std::memcpy(&w, p + i * 8, 8);
+            add(w);
+        }
+    }
+};
+
 } // namespace
 
 uint64_t environment_key(const ShaderEnvironment& env) {
+    static const bool fastpath = [] {
+        const char* e = std::getenv("NFS_GPU_FASTPATH");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (fastpath) {
+        FastHasher h;
+        h.add(static_cast<uint64_t>(env.stage) | (uint64_t{env.uniform_registers} << 8) |
+              (uint64_t{env.ps_input_count} << 16) | (uint64_t{static_cast<uint8_t>(env.ps_position_input)} << 24));
+        for (int i = 0; i < 18; i += 4) {
+            uint64_t packed = 0;
+            for (int j = 0; j < 4 && i + j < 18; ++j) {
+                const auto& t = env.textures[i + j];
+                packed |= uint64_t(t.dim | (static_cast<uint32_t>(t.kind) << 8)) << (j * 16);
+            }
+            h.add(packed);
+        }
+        h.add_bytes32(env.vs_out_semantic);
+        for (int k = 0; k < env.ps_input_count; ++k) {
+            const auto& in = env.ps_inputs[k];
+            h.add(in.semantic | (in.default_value << 8) | (in.flat << 16) | (in.linear << 17) | (in.centroid << 18) |
+                  (in.point_sprite << 19));
+        }
+        if (env.stage == Stage::kVertex) {
+            h.add_bytes32(env.vtx_semantic);
+            h.add(env.clip_space_dx | (env.point_size_export << 1) | (env.stream_out_mask << 2));
+            uint64_t strides;
+            std::memcpy(&strides, env.stream_out_stride, 8);
+            h.add(strides);
+        } else {
+            h.add(env.ps_front_face | (env.ps_front_face_all_bits << 1) | (env.ps_front_face_gpr << 2) |
+                  (env.ps_front_face_chan << 10) | (uint64_t{static_cast<uint8_t>(env.ps_param_gen_gpr)} << 16) |
+                  (uint64_t{env.point_sprite_top_1} << 24) | (uint64_t{env.point_sprite_override[0]} << 25) |
+                  (uint64_t{env.point_sprite_override[1]} << 28) | (uint64_t{env.point_sprite_override[2]} << 31) |
+                  (uint64_t{env.point_sprite_override[3]} << 34) | (uint64_t{env.multiwrite} << 38) |
+                  (uint64_t{env.alpha_func} << 40));
+            uint64_t kinds = 0;
+            for (int i = 0; i < 8; ++i) kinds |= uint64_t(static_cast<uint8_t>(env.color_kind[i])) << (i * 8);
+            h.add(env.cb_shader_mask);
+            h.add(kinds);
+            if (env.fighter_look) h.add(0x4C4F4F4B00ull | env.fighter_look);
+        }
+        return h.h;
+    }
     Hasher h;
     h.add(static_cast<uint64_t>(env.stage));
     h.add(env.uniform_registers);

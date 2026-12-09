@@ -1,3 +1,4 @@
+#include <cstdlib>
 // GX2 display: TV and GamePad (DRC) scan buffers, swapping, vertical blank
 // and flip waits, and GPU timer samples.
 //
@@ -97,8 +98,14 @@ void GX2SetDRCBuffer(uint32_t buffer, uint32_t, uint32_t mode, uint32_t format, 
     g_drc.buffering = buffering;
 }
 
-void GX2SetTVEnable(bool enable) { g_tv.enabled = enable; }
-void GX2SetDRCEnable(bool enable) { g_drc.enabled = enable; }
+void GX2SetTVEnable(bool enable) {
+    ApiLock lock;
+    g_tv.enabled = enable;
+}
+void GX2SetDRCEnable(bool enable) {
+    ApiLock lock;
+    g_drc.enabled = enable;
+}
 void GX2SetTVScale(uint32_t, uint32_t) {}
 void GX2SetDRCScale(uint32_t, uint32_t) {}
 
@@ -119,6 +126,10 @@ void GX2SwapScanBuffers() {
         write_packet(pm4::kHleSwapBuffers, {0});
         flush();
     }
+    // NFS probe experiment: NFS_SYNC_SWAP=1 waits for the GPU to retire the whole frame before the title goes on,
+    // so GPU results the CPU reads back (auto exposure) are as fresh as on the console.
+    static const bool sync_swap = std::getenv("NFS_SYNC_SWAP") != nullptr;
+    if (sync_swap) gpu::wait_timestamp(gpu::last_submitted_timestamp(), 100000000ull);
     for (;;) {
         const gpu::SwapStatus status = gpu::swap_status();
         if (status.swaps - status.flips <= kMaxPendingSwaps) break;
@@ -137,7 +148,14 @@ void GX2GetSwapStatus(be<uint32_t>* swaps, be<uint32_t>* flips, be<uint64_t>* la
     if (last_vsync) *last_vsync = status.last_vsync;
 }
 
-void GX2SetSwapInterval(uint32_t interval) { gpu::set_swap_interval(interval); }
+void GX2SetSwapInterval(uint32_t interval) {
+    // NFS_TRUE60=1 (experimental): the game asks for 2 (30 fps); show every refresh instead.
+    static const bool true60 = [] {
+        const char* e = std::getenv("NFS_TRUE60");
+        return e != nullptr && e[0] == '1';
+    }();
+    gpu::set_swap_interval(true60 && interval == 2 ? 1 : interval);
+}
 uint32_t GX2GetSwapInterval() { return gpu::swap_interval(); }
 
 // GPU timer samples: the GPU overwrites the -1 when the command executes.

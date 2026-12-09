@@ -10,6 +10,7 @@
 // produced here regardless of backend.
 
 #include "gpu/backend.h"
+#include "host/thread_name.h"
 #include "gpu/gpu.h"
 #include "gpu/latte.h"
 #include "host/window.h"
@@ -19,6 +20,7 @@
 #include "cafe/runtime.h"
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -48,12 +50,20 @@ std::deque<Submission> g_queue;
 uint64_t g_submitted = 0; // under g_queue_mutex
 uint64_t g_retired = 0;   // under the kernel lock
 
+struct PendingWrite {
+    uint32_t address;
+    uint32_t size;
+    bool textures_only;
+};
+
 std::mutex g_written_mutex;
-std::vector<std::pair<uint32_t, uint32_t>> g_written; // CPU writes not yet seen by the backend
+std::vector<PendingWrite> g_written; // CPU writes not yet seen by the backend
 
 std::once_flag g_started;
 std::unique_ptr<Backend> g_backend;
 Registers* g_regs = nullptr;
+bool g_saw_swap = false;
+bool g_saw_wait = false;
 
 // One register type as CONTEXT_CONTROL and the LOAD_*/SET_* packets see it.
 struct Space {
@@ -85,7 +95,7 @@ uint32_t g_shadow_enable = 0;
 // title can observe.
 struct LogEvent {
     enum Kind : uint8_t {
-        kRegister, kDraw, kClearColor, kClearDepth, kCopySurface, kResolve, kExpandDepth, kConvertDepth, kCopyToScan
+        kRegister, kDraw, kClearColor, kClearDepth, kCopySurface, kResolve, kExpandDepth, kConvertDepth, kCopyToScan, kDmaFill
     };
     Kind kind;
     uint32_t a; // register: index; others: offset of the arguments in FrameLog::data
@@ -97,6 +107,7 @@ struct CopySurfaceArgs { gx2::Surface src; uint32_t src_level, src_slice; gx2::S
 struct ResolveArgs { gx2::ColorBuffer src; gx2::Surface dst; uint32_t level, slice; };
 struct ConvertDepthArgs { gx2::DepthBuffer src; gx2::Surface dst; uint32_t level, slice; };
 struct CopyToScanArgs { gx2::ColorBuffer buffer; uint32_t target; };
+struct DmaFillArgs { uint32_t address, value, size; }; // NFS probe
 
 struct FrameLog {
     bool enabled = false;  // the backend replays frames (interpolation, a view from another camera)
@@ -123,9 +134,15 @@ void write_register(uint32_t index, uint32_t value) {
     if (g_log.enabled) g_log.events.push_back({LogEvent::kRegister, index, value});
 }
 
-uint32_t rd32(uint32_t address) { return byteswap_value(*guest<uint32_t>(address)); }
-void wr32(uint32_t address, uint32_t value) { *guest<uint32_t>(address) = byteswap_value(value); }
-void wr64(uint32_t address, uint64_t value) { *guest<uint64_t>(address) = byteswap_value(value); }
+uint32_t rd32(uint32_t address) {
+    return byteswap_value(__atomic_load_n(guest<uint32_t>(address), __ATOMIC_ACQUIRE));
+}
+void wr32(uint32_t address, uint32_t value) {
+    __atomic_store_n(guest<uint32_t>(address), byteswap_value(value), __ATOMIC_RELEASE);
+}
+void wr64(uint32_t address, uint64_t value) {
+    __atomic_store_n(guest<uint64_t>(address), byteswap_value(value), __ATOMIC_RELEASE);
+}
 
 void set_register(uint32_t address, uint32_t value) {
     if (address >= kRegisterSpaceSize) fatal("GPU: register write outside the register space: 0x%05X", address);
@@ -202,7 +219,7 @@ void retire_later(const Retirement& r) {
 
 void retire(uint64_t timestamp);
 void retirement_main() {
-    pthread_setname_np(pthread_self(), "gpu retire");
+    cafe_set_thread_name("gpu retire");
     track_thread_cpu("gpu retire");
     for (;;) {
         Retirement r;
@@ -275,6 +292,11 @@ void replay_frame(uint32_t n) {
         case LogEvent::kConvertDepth: {
             const auto* c = reinterpret_cast<const ConvertDepthArgs*>(args(e));
             g_backend->convert_depth(c->src, c->dst, c->level, c->slice);
+            break;
+        }
+        case LogEvent::kDmaFill: {
+            const auto* c = reinterpret_cast<const DmaFillArgs*>(args(e));
+            g_backend->dma_fill(c->address, c->value, c->size);
             break;
         }
         case LogEvent::kCopyToScan: {
@@ -410,9 +432,23 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         // [function/space, address lo, address hi, reference, mask, poll interval]
         const uint32_t function = arg(0) & 7;
         if (!(arg(0) & (1u << 4))) break; // register space: nothing to wait for
+        static const bool coalesce = [] {
+            const char* e = std::getenv("NFS_COALESCE_SUBMIT");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (coalesce) {
+            g_backend->flush();
+            g_saw_wait = true;
+        }
         const uint32_t target = arg(1) & ~3u;
+        static const int max_us = [] {
+            const char* e = std::getenv("NFS_WAIT_REG_MEM_US");
+            return e ? std::clamp(std::atoi(e), 10, 5000) : 200;
+        }();
+        int sleep_us = 20;
         while (!compare(function, rd32(target) & arg(4), arg(3))) {
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
+            std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+            if (sleep_us < max_us) sleep_us = std::min(sleep_us * 2, max_us);
         }
         break;
     }
@@ -455,6 +491,14 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         if (g_log.enabled) start_frame_log();
         else g_log.complete = false;
         retire_later({Retirement::kFrame, g_backend->flush(), 0, 0});
+        g_saw_swap = true;
+        break;
+    case pm4::kHleDmaFill:
+        g_log.op(LogEvent::kDmaFill, DmaFillArgs{arg(0), arg(1), arg(2)});
+        g_backend->dma_fill(arg(0), arg(1), arg(2));
+        break;
+    case pm4::kHleCpuWrote:
+        g_backend->cpu_invalidated(arg(0), arg(1));
         break;
     case pm4::kHleCopyColorToScan:
         g_log.op(LogEvent::kCopyToScan, CopyToScanArgs{*guest<gx2::ColorBuffer>(payload + 4), arg(0)});
@@ -554,8 +598,14 @@ void retire(uint64_t timestamp) {
 std::chrono::steady_clock::duration g_idle{};
 
 void command_processor_main() {
-    pthread_setname_np(pthread_self(), "gpu");
+    cafe_set_thread_name("gpu");
     track_thread_cpu("gpu");
+    static const bool coalesce = [] {
+        const char* e = std::getenv("NFS_COALESCE_SUBMIT");
+        return e != nullptr && e[0] == '1';
+    }();
+    std::vector<uint64_t> batch_ts;
+    batch_ts.reserve(32);
     for (;;) {
         Submission s;
         {
@@ -568,16 +618,39 @@ void command_processor_main() {
             s = g_queue.front();
             g_queue.pop_front();
         }
-        {
-            std::vector<std::pair<uint32_t, uint32_t>> written;
+        batch_ts.clear();
+        for (;;) {
             {
-                std::lock_guard lock(g_written_mutex);
-                written.swap(g_written);
+                std::vector<PendingWrite> written;
+                {
+                    std::lock_guard lock(g_written_mutex);
+                    written.swap(g_written);
+                }
+                for (const auto& w : written) {
+                    if (w.textures_only) g_backend->textures_dirty(w.address, w.size);
+                    else g_backend->cpu_wrote(w.address, w.size);
+                }
             }
-            for (const auto& [address, size] : written) g_backend->cpu_wrote(address, size);
+            g_saw_swap = false;
+            g_saw_wait = false;
+            execute(s.buffer, s.words, 0);
+            batch_ts.push_back(s.timestamp);
+            if (!coalesce || g_saw_swap || g_saw_wait || batch_ts.size() >= 32) break;
+            std::unique_lock lock(g_queue_mutex);
+            // NFS_COALESCE_WAIT_US=n (Metal study, opt-in): mid-frame, wait up to n us for the game's next
+            // submission instead of committing at once (a commit ends the open render pass: the G-buffer was cut
+            // in two, ~80 MB stored and reloaded per frame on the M1).
+            static const auto linger = std::chrono::microseconds([] {
+                const char* e = std::getenv("NFS_COALESCE_WAIT_US");
+                return e ? std::clamp(std::atoi(e), 0, 20000) : 0;
+            }());
+            if (g_queue.empty() && linger.count() > 0) g_queue_cv.wait_for(lock, linger, [] { return !g_queue.empty(); });
+            if (g_queue.empty()) break;
+            s = g_queue.front();
+            g_queue.pop_front();
         }
-        execute(s.buffer, s.words, 0);
-        retire_later({Retirement::kTimestamp, g_backend->flush(), 0, s.timestamp});
+        const uint64_t done = g_backend->flush();
+        for (uint64_t ts : batch_ts) retire_later({Retirement::kTimestamp, done, 0, ts});
     }
 }
 
@@ -590,6 +663,10 @@ void start() {
         g_regs = new Registers{};
         // TTT2_GPU=null renders nothing (headless); otherwise Vulkan in the window.
         const char* choice = std::getenv("TTT2_GPU");
+#ifdef __APPLE__
+        if (host::window_open() && choice && std::strcmp(choice, "metal") == 0) g_backend = make_metal_backend();
+        else
+#endif
         if (host::window_open() && !(choice && std::strcmp(choice, "null") == 0)) g_backend = make_vulkan_backend();
         else g_backend = make_null_backend();
         std::fprintf(stderr, "ttt2: GPU backend: %s\n", g_backend->name());
@@ -641,8 +718,19 @@ uint32_t cpu_read_targets() { return g_cpu_read_targets.load(std::memory_order_r
 
 void cpu_wrote(uint32_t address, uint32_t size) {
     if (size == 0) return;
+    if (static const char* ts = std::getenv("NFS_TRACE_SRC"); ts && static_cast<uint32_t>(std::strtoul(ts, nullptr, 16)) == address) {
+        static int n = 0;
+        if (n++ < 5) std::fprintf(stderr, "sidewrite %08X %u bytes (out-of-band cpu_wrote)%c", address, size, 10);
+    }
     std::lock_guard lock(g_written_mutex);
-    g_written.emplace_back(address, size);
+    g_written.push_back({address, size, false});
+}
+
+void textures_dirty(uint32_t address, uint32_t size) {
+    static const bool off = std::getenv("NFS_TEX_DIRTY_OFF") != nullptr;
+    if (off || size == 0) return;
+    std::lock_guard lock(g_written_mutex);
+    g_written.push_back({address, size, true});
 }
 
 } // namespace cafe::gpu

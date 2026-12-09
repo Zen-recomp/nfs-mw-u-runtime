@@ -54,6 +54,13 @@ public:
     virtual void invalidate(uint32_t address, uint32_t size, uint32_t coherency_flags) = 0;
     // The CPU (or the DMA engine) wrote guest memory in [address, address + size).
     virtual void cpu_wrote(uint32_t, uint32_t) {}
+    // Guest memory in [address, address + size) was written or flushed out-of-band (FS reads,
+    // zlib inflate, DCFlushRange, H.264 decode): mark overlapping cached textures dirty only.
+    virtual void textures_dirty(uint32_t, uint32_t) {}
+    // NFS probe: GX2Invalidate(CPU): the CPU's cache dropped, which may follow a CPU write or not.
+    virtual void cpu_invalidated(uint32_t address, uint32_t size) { cpu_wrote(address, size); }
+    // NFS probe: the DMA engine filled guest memory with a 32-bit pattern (already in memory).
+    virtual void dma_fill(uint32_t address, uint32_t value, uint32_t size) { cpu_wrote(address, size); }
     // Everything requested so far has finished on the GPU: called before the
     // command processor makes the CPU see that it has (retired timestamps,
     // end-of-pipe writes).
@@ -99,6 +106,8 @@ double take_idle_seconds();
 std::unique_ptr<Backend> make_null_backend();
 // The Vulkan renderer, presenting in the window (host/window.h).
 std::unique_ptr<Backend> make_vulkan_backend();
+// The native Metal renderer (macOS; TTT2_GPU=metal; gpu/metal/renderer.mm).
+std::unique_ptr<Backend> make_metal_backend();
 
 // `ttt2 --precompile` (vulkan/draw.cpp): makes every pipeline the game
 // has needed on this computer, ahead of the game. The process's result.
