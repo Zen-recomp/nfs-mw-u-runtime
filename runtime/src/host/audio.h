@@ -21,10 +21,16 @@ constexpr uint32_t kAudioQueueTarget = 2048;
 // Opens the playback device. Main thread, before the title starts.
 void open_audio();
 
+// Closes/restores the playback device (must run before std::_Exit on window close).
+void close_audio();
+
 // True if output goes to a device (frames are then paced by it).
 bool audio_device_active();
 
-// Queues interleaved stereo frames, samples in [-1, 1]. Any thread.
+// NFS: 2, or 6 with NFS_SURROUND=1 (5.1, SDL order FL FR FC LFE BL BR). Valid from start-up.
+uint32_t audio_channels();
+
+// Queues interleaved frames of audio_channels() samples, in [-1, 1]. Any thread.
 void queue_audio(const float* frames, uint32_t count);
 
 // Frames queued for the device and not yet consumed.
