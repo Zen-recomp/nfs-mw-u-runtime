@@ -1,4 +1,5 @@
 #include "cafe/runtime.h"
+#include "host/thread_name.h"
 #include "memory_keeper.h"
 
 #ifdef _WIN32
@@ -84,7 +85,16 @@ void reserve_guest_memory() {
     if (aligned > start) munmap(p, aligned - start);
     munmap(reinterpret_cast<void*>(aligned + kGuestSpace + kGuard), start + kHugePage - aligned);
     p = reinterpret_cast<void*>(aligned);
+#ifdef MADV_HUGEPAGE
     madvise(p, kGuestSpace, MADV_HUGEPAGE); // (refused by a kernel without them: 4 KiB pages then)
+#endif
+#ifdef __APPLE__
+    // Apple Silicon pages are 16 KiB, so 4 KiB commits cannot be mprotect-ed one by one: the whole guest space is
+    // readable and writable at once (anonymous memory, backed only where touched).
+    if (mprotect(p, kGuestSpace, PROT_READ | PROT_WRITE) != 0) {
+        fatal("cannot make guest memory writable: %s", std::strerror(errno));
+    }
+#endif
 #endif
     g_base = static_cast<uint8_t*>(p);
 }
@@ -103,6 +113,8 @@ void commit_guest_memory(uint32_t address, uint32_t size) {
         fatal("cannot commit guest memory 0x%08X+0x%X: Windows error %lu",
               address, size, GetLastError());
     }
+#elif defined(__APPLE__)
+    // (already readable and writable: reserve_guest_memory)
 #else
     if (mprotect(g_base + begin, end - begin, PROT_READ | PROT_WRITE) != 0) {
         fatal("cannot commit guest memory 0x%08X+0x%X: %s", address, size,
@@ -166,7 +178,7 @@ bool guest_memory_committed(uint32_t address, uint32_t size) {
 // the page map (a kernel before 6.7) the blocks are asked in turn, 0.1 s of
 // calls a second, a block with its huge page returning at once.
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 namespace {
 
 #ifndef MADV_COLLAPSE
@@ -253,7 +265,7 @@ constexpr double kSettleMs = 500;
 std::string mb_text(uint64_t kb) { return std::to_string(kb >> 10); }
 
 void keeper_main() {
-    pthread_setname_np(pthread_self(), "memory");
+    cafe_set_thread_name("memory");
     static const bool trace = std::getenv("TTT2_TRACE_MEMORY") != nullptr;
     using Clock = std::chrono::steady_clock;
     const auto ms_since = [](Clock::time_point then) {
@@ -498,7 +510,7 @@ void keeper_main() {
 #endif
 
 void keep_guest_memory_fast(uint32_t address, uint32_t size) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     (void)address;
     (void)size;
 #else

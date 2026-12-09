@@ -9,6 +9,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #else
 #include <openssl/evp.h>
 #endif
@@ -29,6 +31,16 @@ template<size_t N> inline std::array<uint8_t,N> digest(std::span<const uint8_t> 
     if(hash) BCryptDestroyHash(hash);
     if(algorithm) BCryptCloseAlgorithmProvider(algorithm,0);
     if(status<0) throw std::runtime_error("Windows digest failed");
+#elif defined(__APPLE__)
+    if constexpr (N == 16) {
+        CC_MD5_CTX c; CC_MD5_Init(&c);
+        while(!data.empty()) { const auto n=static_cast<CC_LONG>(std::min<size_t>(data.size(),0x40000000u)); CC_MD5_Update(&c,data.data(),n); data=data.subspan(n); }
+        CC_MD5_Final(out.data(),&c);
+    } else {
+        CC_SHA256_CTX c; CC_SHA256_Init(&c);
+        while(!data.empty()) { const auto n=static_cast<CC_LONG>(std::min<size_t>(data.size(),0x40000000u)); CC_SHA256_Update(&c,data.data(),n); data=data.subspan(n); }
+        CC_SHA256_Final(out.data(),&c);
+    }
 #else
     unsigned length=0;
     if(EVP_Digest(data.data(),data.size(),out.data(),&length,N==16?EVP_md5():EVP_sha256(),nullptr)!=1 || length!=N)

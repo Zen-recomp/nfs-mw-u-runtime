@@ -11,13 +11,25 @@
 #include "host/game_settings.h"
 #include "host/window.h"
 #include "install.h"
+#ifndef NFS_PROBE
 #include "title/controllers.h"
+#endif
 #include "title/language.h"
+#ifndef NFS_PROBE
 #include "title/paint.h"
+#endif
+#ifndef NFS_PROBE
 #include "title/player_name.h"
+#endif
+#ifndef NFS_PROBE
 #include "title/presentation.h"
+#endif
+#ifndef NFS_PROBE
 #include "title/roster.h"
+#endif
+#ifndef NFS_PROBE
 #include "title/solo_ghost.h"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -114,8 +126,12 @@ int main(int argc, char** argv) {
         vfs::set_save_root(std::filesystem::path(home ? home : ".") / ".local/share/ttt2/save");
 #endif
     }
-    const auto rpx = vfs::read_whole("/vol/code/Tekken.rpx");
-    if (!rpx) fatal("the game source has no code/Tekken.rpx");
+    // NFS probe: CAFE_RPX=Hawaii.rpx runs another title without Tekken's patches.
+    const char* rpx_env = std::getenv("CAFE_RPX");
+    const std::string rpx_name = rpx_env ? rpx_env : "Tekken.rpx";
+    const bool tekken = !rpx_env;
+    const auto rpx = vfs::read_whole("/vol/code/" + rpx_name);
+    if (!rpx) fatal("the game source has no code/ RPX");
     reserve_guest_memory();
     init_system_heap();
     const LoadedImage image = load_image(*rpx);
@@ -128,10 +144,12 @@ int main(int argc, char** argv) {
     for (const std::string& line : game_settings.log) std::fprintf(stderr, "ttt2: %s\n", line.c_str());
     const host::game::Language& language = host::game::language_of(game_settings.settings);
     os::set_system_language(language.wiiu);
-    title::language::set(language);
+    if (tekken) title::language::set(language);
     std::fprintf(stderr, "ttt2: the console's language: %.*s (cafe.language %u%s)\n",
                  static_cast<int>(language.name.size()), language.name.data(), language.wiiu,
                  language.added ? "; the port's own texts over English's" : "");
+#ifndef NFS_PROBE
+    if (tekken) {
     title::prepare_presentation();
     title::prepare_controllers();
     title::prepare_paint();
@@ -140,13 +158,15 @@ int main(int argc, char** argv) {
     title::prepare_solo_ghost_battle();
     title::prepare_player_name(game_settings.settings.player_name);
     title::prepare_customize_select();
+    }
+#endif
     std::fprintf(stderr, "ttt2: loaded image, entry 0x%08X, %zu/%zu guest entries compiled\n",
                  image.entry_point, cafe_program_info.compiled_entries,
                  cafe_program_info.total_entries);
 
     // argv[0] is the executable name, as the Cafe loader passes it.
     const uint32_t guest_argv = system_alloc(8);
-    *reinterpret_cast<uint32_t*>(guest_pointer(guest_argv)) = __builtin_bswap32(guest_strdup("Tekken.rpx"));
+    *reinterpret_cast<uint32_t*>(guest_pointer(guest_argv)) = __builtin_bswap32(guest_strdup(rpx_name.c_str()));
     const auto run = [&] {
         return os::run_main_thread(image.entry_point, 1, guest_argv, image.stack_size, image.sda_base,
                                    image.sda2_base);
@@ -154,7 +174,7 @@ int main(int argc, char** argv) {
     // The window's event loop needs the process's main thread; the title
     // runs beside it. TTT2_GPU=null runs headless.
     const char* gpu = std::getenv("TTT2_GPU");
-    const bool headless = (gpu && std::strcmp(gpu, "null") == 0) || !host::open_window("Tekken Tag Tournament 2");
+    const bool headless = (gpu && std::strcmp(gpu, "null") == 0) || !host::open_window("Need for Speed Most Wanted U");
     if (!headless) {
         std::vector<uint8_t> icon;
         uint32_t width = 0, height = 0;
@@ -170,7 +190,11 @@ int main(int argc, char** argv) {
         result = run();
         finished = true;
     });
-    if (!host::run_event_loop([&] { return finished.load(); })) std::_Exit(0); // window closed
+    if (!host::run_event_loop([&] { return finished.load(); })) {
+        host::close_audio(); // restore exclusive CoreAudio HDMI format before _Exit bypasses atexit
+        std::_Exit(0); // window closed
+    }
     title.join();
+    host::close_audio();
     return result;
 }

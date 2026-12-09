@@ -1,6 +1,9 @@
 #pragma once
 // Installer adapters share the runtime's Unicode and synchronized file I/O.
 #include "file_io.h"
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <cstdlib>
 #include <stdexcept>
 #ifdef _WIN32
@@ -34,6 +37,11 @@ inline std::filesystem::path executable() {
     auto n = GetModuleFileNameW(nullptr, p.data(), p.size());
     if (!n || n >= p.size()) throw std::runtime_error("cannot locate executable");
     p.resize(n); return p;
+#elif defined(__APPLE__)
+    char path[4096];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) throw std::runtime_error("cannot locate executable");
+    return std::filesystem::weakly_canonical(path);
 #else
     return std::filesystem::read_symlink("/proc/self/exe");
 #endif

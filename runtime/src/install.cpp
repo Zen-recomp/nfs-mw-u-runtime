@@ -84,7 +84,7 @@ fs::path config_file() {
 
 // This executable, readable even when its file has been replaced (a
 // rebuild during an install).
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 const fs::path kSelf = host::file::executable();
 #else
 const fs::path kSelf = "/proc/self/exe";
@@ -651,7 +651,11 @@ int install(const std::vector<std::string>& positional, bool launcher) {
     install_icon(source.read_all("meta/iconTex.tga"), folder);
 #ifndef _WIN32
     if (const int fd = ::open(folder.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd >= 0) {
+#ifdef __APPLE__
+        ::fsync(fd);
+#else
         ::syncfs(fd); // (the renames too)
+#endif
         ::close(fd);
     }
 #endif
@@ -714,7 +718,7 @@ int run(const std::vector<std::string>& args) {
 std::optional<fs::path> installed_game() {
     std::vector<fs::path> folders;
     std::error_code ec;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     const fs::path self = host::file::executable();
 #else
     const fs::path self = fs::read_symlink("/proc/self/exe", ec);

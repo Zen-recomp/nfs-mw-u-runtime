@@ -11,6 +11,8 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -36,10 +38,22 @@ uint64_t cafe_ppc_timebase(void);
 // Generated bodies are `name_orig`; `name` is a weak alias of it, and every
 // call goes through `name`. Define `name` yourself (PPC_FUNC(sub_...) { ... })
 // to replace a guest function; call `name_orig` to reuse the original.
+#ifdef __APPLE__
+// Mach-O has no symbol aliases: `name` is a weak function that tail-calls `name_orig` (NFS probe, macOS port).
+#define PPC_WEAK_ALIAS(name)                                                   \
+    extern "C" void name##_orig(::cafe::PPCContext& __restrict ctx,            \
+                                uint8_t* __restrict base);                     \
+    extern "C" __attribute__((weak)) void name(::cafe::PPCContext& __restrict ctx, \
+                                               uint8_t* __restrict base) {     \
+        [[clang::musttail]] return name##_orig(ctx, base);                     \
+    }                                                                          \
+    static_assert(true)
+#else
 #define PPC_WEAK_ALIAS(name)                                                   \
     extern "C" void name(::cafe::PPCContext& __restrict ctx,                   \
                          uint8_t* __restrict base)                             \
         __attribute__((weak, alias(#name "_orig")))
+#endif
 
 #if defined(__clang__)
 #define PPC_MUSTTAIL [[clang::musttail]]
@@ -91,10 +105,51 @@ namespace mem {
 using u16 = uint16_t __attribute__((aligned(1), may_alias));
 using u32 = uint32_t __attribute__((aligned(1), may_alias));
 using u64 = uint64_t __attribute__((aligned(1), may_alias));
+#if defined(NFS_ARM_STRICT) && NFS_ARM_STRICT
+template <size_t N> struct AlignedUint;
+template <> struct AlignedUint<1> { using type = uint8_t; };
+template <> struct AlignedUint<2> { using type = uint16_t; };
+template <> struct AlignedUint<4> { using type = uint32_t; };
+template <> struct AlignedUint<8> { using type = uint64_t; };
+
+// NFS_ARM_STRICT=1: acquire loads / release stores (ldar/stlr on ARM64) for all widths.
+// NFS_ARM_STRICT=2: acquire/release for 8/16/32-bit integer accesses only (64-bit FP/PSQ stay relaxed).
+template <typename T>
+inline T load(const uint8_t* p) {
+    if constexpr (NFS_ARM_STRICT == 2 && sizeof(T) > 4) {
+        return *reinterpret_cast<const volatile T*>(p);
+    } else if constexpr (sizeof(T) == 1) {
+        return static_cast<T>(__atomic_load_n(p, __ATOMIC_ACQUIRE));
+    } else if (__builtin_expect((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0, 1)) {
+        using N = typename AlignedUint<sizeof(T)>::type;
+        return static_cast<T>(__atomic_load_n(reinterpret_cast<const N*>(p), __ATOMIC_ACQUIRE));
+    } else {
+        T v = *reinterpret_cast<const volatile T*>(p);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return v;
+    }
+}
+template <typename T, typename V>
+inline void store(uint8_t* p, V v) {
+    const T val = static_cast<T>(v);
+    if constexpr (NFS_ARM_STRICT == 2 && sizeof(T) > 4) {
+        *reinterpret_cast<volatile T*>(p) = val;
+    } else if constexpr (sizeof(T) == 1) {
+        __atomic_store_n(p, static_cast<uint8_t>(val), __ATOMIC_RELEASE);
+    } else if (__builtin_expect((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0, 1)) {
+        using N = typename AlignedUint<sizeof(T)>::type;
+        __atomic_store_n(reinterpret_cast<N*>(p), static_cast<N>(val), __ATOMIC_RELEASE);
+    } else {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        *reinterpret_cast<volatile T*>(p) = val;
+    }
+}
+#else
 template <typename T>
 inline T load(const uint8_t* p) { return *reinterpret_cast<const volatile T*>(p); }
 template <typename T, typename V>
 inline void store(uint8_t* p, V v) { *reinterpret_cast<volatile T*>(p) = v; }
+#endif
 } // namespace mem
 
 inline uint8_t ld8(const uint8_t* base, uint32_t ea) { return mem::load<uint8_t>(base + ea); }
@@ -110,11 +165,6 @@ inline uint16_t ld16_le(const uint8_t* base, uint32_t ea) { return mem::load<mem
 inline uint32_t ld32_le(const uint8_t* base, uint32_t ea) { return mem::load<mem::u32>(base + ea); }
 inline void st16_le(uint8_t* base, uint32_t ea, uint16_t v) { mem::store<mem::u16>(base + ea, v); }
 inline void st32_le(uint8_t* base, uint32_t ea, uint32_t v) { mem::store<mem::u32>(base + ea, v); }
-
-inline void dcbz(uint8_t* base, uint32_t ea) {
-    uint8_t* line = base + (ea & ~31u);
-    for (int i = 0; i < 32; i += 8) mem::store<mem::u64>(line + i, uint64_t{0});
-}
 
 inline void lmw(PPCContext& ctx, const uint8_t* base, uint32_t rd, uint32_t ea) {
     for (uint32_t r = rd; r < 32; ++r, ea += 4) {
@@ -150,13 +200,95 @@ inline void stsw(const PPCContext& ctx, uint8_t* base, uint32_t rs, uint32_t ea,
     }
 }
 
-// lwarx/stwcx. as a compare-and-swap on the observed word.
+// lwarx/stwcx. with ABA protection (NFS MW U probe; ported from our Xbox ReXGlue fix, itself modelled on
+// Xenia). A bare compare-and-swap against the value lwarx saw succeeds after another thread changed the
+// word and changed it back (A-B-A), which real hardware rejects: any store-conditional to the 128-byte
+// reservation granule kills other reservations on it. EA's lock-free job lists depend on that.
+// Each granule has a generation: lwarx snapshots it (even = free, odd = store in flight); stwcx. claims
+// it, does the CAS, then bumps it so every other reservation taken before fails.
+namespace resv {
+inline constexpr uint32_t kGranuleShift = 7;
+inline constexpr uint32_t kEntries = 1u << 22; // 512 MB of granules: no aliasing in the guest's RAM
+inline uint32_t* generations() {
+    static uint32_t* table = new uint32_t[kEntries]();
+    return table;
+}
+inline uint32_t* granule(uint32_t ea) {
+    return &generations()[(ea >> kGranuleShift) & (kEntries - 1)];
+}
+inline bool invalidate_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NFS_RESV_INVALIDATE");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
+inline bool trace_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NFS_TRACE_RESV");
+        return e != nullptr && e[0] != '0';
+    }();
+    return on;
+}
+struct TraceStats {
+    uint64_t total = 0;
+    uint64_t ok = 0;
+    uint64_t gen_fail = 0;
+    uint64_t plain_store_race = 0;
+    uint64_t invalidated = 0;
+};
+inline TraceStats& stats() {
+    static TraceStats s;
+    return s;
+}
+// Called after HLE bulk writes (FSRead, OSBlockMove/Set, memcpy/memset, DMAE, DCZeroRange, dcbz)
+// so any live lwarx reservation on an overwritten 128-byte granule is cancelled.
+// Granules that have never seen lwarx stay 0 and are skipped with a single relaxed load.
+inline void invalidate_range(uint32_t ea, uint32_t size) {
+    if (size == 0 || !invalidate_enabled()) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t* const table = generations();
+    const uint32_t first = ea >> kGranuleShift;
+    const uint32_t last = (ea + size - 1) >> kGranuleShift;
+    const uint32_t count = (last - first) + 1;
+    const uint32_t limit = count > kEntries ? kEntries : count;
+    for (uint32_t i = 0; i < limit; ++i) {
+        uint32_t* const gen = &table[(first + i) & (kEntries - 1)];
+        uint32_t g = __atomic_load_n(gen, __ATOMIC_RELAXED);
+        if (g == 0) continue;
+        for (;;) {
+            while (g & 1) g = __atomic_load_n(gen, __ATOMIC_ACQUIRE);
+            if (__atomic_compare_exchange_n(gen, &g, g + 2, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+        }
+        if (trace_enabled()) __atomic_fetch_add(&stats().invalidated, 1, __ATOMIC_RELAXED);
+    }
+}
+} // namespace resv
+
+inline void dcbz(uint8_t* base, uint32_t ea) {
+    const uint32_t aligned = ea & ~31u;
+    uint8_t* line = base + aligned;
+    for (int i = 0; i < 32; i += 8) mem::store<mem::u64>(line + i, uint64_t{0});
+    resv::invalidate_range(aligned, 32);
+}
+
 inline uint32_t lwarx(PPCContext& ctx, const uint8_t* base, uint32_t ea) {
+    uint32_t* gen = resv::granule(ea);
+    uint32_t g = __atomic_load_n(gen, __ATOMIC_ACQUIRE);
+    for (;;) {
+        while (g & 1) g = __atomic_load_n(gen, __ATOMIC_ACQUIRE);
+        if (g != 0) break;
+        if (__atomic_compare_exchange_n(gen, &g, 2u, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            g = 2u;
+            break;
+        }
+    }
     uint32_t raw;
     __atomic_load(reinterpret_cast<const uint32_t*>(base + ea), &raw,
                   __ATOMIC_SEQ_CST);
     ctx.reserve_address = ea;
     ctx.reserve_value = raw;
+    ctx.reserve_generation = g;
     ctx.reserve_valid = 1;
     return __builtin_bswap32(raw);
 }
@@ -166,11 +298,40 @@ inline bool stwcx(PPCContext& ctx, uint8_t* base, uint32_t ea, uint32_t value) {
     if (!held) {
         return false;
     }
+    const uint32_t g = ctx.reserve_generation;
+    uint32_t* gen = resv::granule(ea);
+    uint32_t claim = g;
+    const bool trace = resv::trace_enabled();
+    if (trace) __atomic_fetch_add(&resv::stats().total, 1, __ATOMIC_RELAXED);
+    if (!__atomic_compare_exchange_n(gen, &claim, g + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (trace) __atomic_fetch_add(&resv::stats().gen_fail, 1, __ATOMIC_RELAXED);
+        return false; // another store-conditional hit this granule since our lwarx
+    }
     uint32_t expected = ctx.reserve_value;
-    return __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(base + ea),
-                                       &expected, __builtin_bswap32(value),
-                                       false, __ATOMIC_SEQ_CST,
-                                       __ATOMIC_SEQ_CST);
+    const bool ok = __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(base + ea),
+                                                &expected, __builtin_bswap32(value),
+                                                false, __ATOMIC_SEQ_CST,
+                                                __ATOMIC_SEQ_CST);
+    __atomic_store_n(gen, g + 2, __ATOMIC_RELEASE);
+    if (trace) {
+        auto& s = resv::stats();
+        if (ok) {
+            __atomic_fetch_add(&s.ok, 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&s.plain_store_race, 1, __ATOMIC_RELAXED);
+        }
+        const uint64_t n = __atomic_load_n(&s.total, __ATOMIC_RELAXED);
+        if (n % 200000 == 0) {
+            std::fprintf(stderr,
+                         "nfs: resv: total=%llu ok=%llu gen_fail=%llu plain_store_race=%llu hle_inval=%llu\n",
+                         static_cast<unsigned long long>(n),
+                         static_cast<unsigned long long>(__atomic_load_n(&s.ok, __ATOMIC_RELAXED)),
+                         static_cast<unsigned long long>(__atomic_load_n(&s.gen_fail, __ATOMIC_RELAXED)),
+                         static_cast<unsigned long long>(__atomic_load_n(&s.plain_store_race, __ATOMIC_RELAXED)),
+                         static_cast<unsigned long long>(__atomic_load_n(&s.invalidated, __ATOMIC_RELAXED)));
+        }
+    }
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +539,7 @@ inline double fcti(double b, bool toward_zero) {
 }
 // lfs keeps signalling NaNs signalling, which a host conversion would not.
 inline double load_single(uint32_t x) {
-    if ((x & 0x7F800000u) == 0x7F800000u && (x & 0x007FFFFFu) != 0) {
+    if (__builtin_expect((x & 0x7F800000u) == 0x7F800000u && (x & 0x007FFFFFu) != 0, 0)) {
         return from_bits(single_nan_to_double(x));
     }
     return static_cast<double>(std::bit_cast<float>(x));
@@ -403,7 +564,9 @@ inline uint32_t store_single(double d) {
 inline uint32_t store_single_ftz(double d) {
     const uint64_t frs = bits(d);
     const uint32_t exponent = static_cast<uint32_t>(frs >> 52) & 0x7FF;
-    if (exponent <= 896 && (frs & ~kSign) != 0) return static_cast<uint32_t>(frs >> 32) & 0x80000000u;
+    if (__builtin_expect(exponent <= 896 && (frs & ~kSign) != 0, 0)) {
+        return static_cast<uint32_t>(frs >> 32) & 0x80000000u;
+    }
     return static_cast<uint32_t>(((frs >> 32) & 0xC0000000u) | ((frs >> 29) & 0x3FFFFFFFu));
 }
 
@@ -523,12 +686,14 @@ inline T quantize(double ps, uint32_t scale) {
 }
 
 template <bool W>
-inline void psq_load(PPCContext& ctx, const uint8_t* base, uint32_t frd,
-                     uint32_t ea, uint32_t gqr) {
+[[gnu::noinline, gnu::cold]] inline void psq_load_quantized(PPCContext& ctx, const uint8_t* base,
+                                                            uint32_t frd, uint32_t ea, uint32_t gqr) {
     const uint32_t type = (gqr >> 16) & 7;
     const float scale = kDequantize[(gqr >> 24) & 0x3F];
     double ps0, ps1 = 1.0;
     switch (type) {
+    default:
+        __builtin_unreachable();
     case 4: // u8
         ps0 = static_cast<float>(ld8(base, ea)) * scale;
         if (!W) ps1 = static_cast<float>(ld8(base, ea + 1)) * scale;
@@ -545,23 +710,39 @@ inline void psq_load(PPCContext& ctx, const uint8_t* base, uint32_t frd,
         ps0 = static_cast<float>(static_cast<int16_t>(ld16(base, ea))) * scale;
         if (!W) ps1 = static_cast<float>(static_cast<int16_t>(ld16(base, ea + 2))) * scale;
         break;
-    default: // 0 = float; 1-3 are reserved and treated as float
-        ps0 = load_single(ld32(base, ea));
-        if (!W) ps1 = load_single(ld32(base, ea + 4));
-        break;
     }
     ctx.f[frd].ps0 = ps0;
     ctx.f[frd].ps1 = ps1;
 }
 
 template <bool W>
-inline void psq_store(const PPCContext& ctx, uint8_t* base, uint32_t frs,
-                      uint32_t ea, uint32_t gqr) {
+[[gnu::always_inline]] inline void psq_load(PPCContext& ctx, const uint8_t* base, uint32_t frd,
+                                            uint32_t ea, uint32_t gqr) {
+    // Fast path: GQR load type 0..3 (float; bit 18 clear) skips scale lookup and switch.
+    if (__builtin_expect((gqr & 0x00040000u) == 0, 1)) {
+        if constexpr (W) {
+            ctx.f[frd].ps0 = load_single(ld32(base, ea));
+            ctx.f[frd].ps1 = 1.0;
+        } else {
+            const uint64_t pair = ld64(base, ea);
+            ctx.f[frd].ps0 = load_single(static_cast<uint32_t>(pair >> 32));
+            ctx.f[frd].ps1 = load_single(static_cast<uint32_t>(pair));
+        }
+        return;
+    }
+    psq_load_quantized<W>(ctx, base, frd, ea, gqr);
+}
+
+template <bool W>
+[[gnu::noinline, gnu::cold]] inline void psq_store_quantized(const PPCContext& ctx, uint8_t* base,
+                                                             uint32_t frs, uint32_t ea, uint32_t gqr) {
     const uint32_t type = gqr & 7;
     const uint32_t scale = (gqr >> 8) & 0x3F;
     const double ps0 = ctx.f[frs].ps0;
     const double ps1 = ctx.f[frs].ps1;
     switch (type) {
+    default:
+        __builtin_unreachable();
     case 4:
         st8(base, ea, quantize<uint8_t>(ps0, scale));
         if (!W) st8(base, ea + 1, quantize<uint8_t>(ps1, scale));
@@ -578,11 +759,24 @@ inline void psq_store(const PPCContext& ctx, uint8_t* base, uint32_t frs,
         st16(base, ea, static_cast<uint16_t>(quantize<int16_t>(ps0, scale)));
         if (!W) st16(base, ea + 2, static_cast<uint16_t>(quantize<int16_t>(ps1, scale)));
         break;
-    default:
-        st32(base, ea, store_single_ftz(ps0));
-        if (!W) st32(base, ea + 4, store_single_ftz(ps1));
-        break;
     }
+}
+
+template <bool W>
+[[gnu::always_inline]] inline void psq_store(const PPCContext& ctx, uint8_t* base, uint32_t frs,
+                                             uint32_t ea, uint32_t gqr) {
+    // Fast path: GQR store type 0..3 (float; bit 2 clear) skips scale lookup and switch.
+    if (__builtin_expect((gqr & 4u) == 0, 1)) {
+        const uint32_t w0 = store_single_ftz(ctx.f[frs].ps0);
+        if constexpr (W) {
+            st32(base, ea, w0);
+        } else {
+            const uint32_t w1 = store_single_ftz(ctx.f[frs].ps1);
+            st64(base, ea, (uint64_t{w0} << 32) | w1);
+        }
+        return;
+    }
+    psq_store_quantized<W>(ctx, base, frs, ea, gqr);
 }
 
 } // namespace cafe::ppc

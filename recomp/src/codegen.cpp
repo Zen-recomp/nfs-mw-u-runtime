@@ -631,13 +631,28 @@ private:
         case Op::sync:
             line("__atomic_thread_fence(__ATOMIC_SEQ_CST);");
             return;
+        // NFS (ARM hosts): real fences, not compiler-only ones. eieio orders the stores before it ahead of
+        // later ones (titles write command buffers / data, eieio, then publish a pointer); isync after a
+        // stwcx./compare-branch is PowerPC's lock-acquire idiom. x86 (TSO) needs neither, so both compile to
+        // nothing there; on ARM, without them, other cores saw the pointer before the data (stale SQ_CONFIG,
+        // "PM4 packet runs past the end of its command buffer").
         case Op::isync:
-        case Op::eieio:
-            line("__atomic_signal_fence(__ATOMIC_SEQ_CST);");
+            line("__atomic_thread_fence(__ATOMIC_ACQUIRE);");
             return;
+        case Op::eieio:
+            line("__atomic_thread_fence(__ATOMIC_RELEASE);");
+            return;
+        // NFS (ARM hosts): on Espresso, cache flush/invalidate instructions are used
+        // with or instead of sync/eieio to publish/consume DMA and streamed buffers
+        // across cores. Emit real fences so ARM64 cannot reorder plain loads/stores
+        // past them.
         case Op::dcbf:
-        case Op::dcbi:
         case Op::dcbst:
+            line("__atomic_thread_fence(__ATOMIC_RELEASE);");
+            return;
+        case Op::dcbi:
+            line("__atomic_thread_fence(__ATOMIC_ACQUIRE);");
+            return;
         case Op::dcbt:
         case Op::dcbtst:
         case Op::icbi:

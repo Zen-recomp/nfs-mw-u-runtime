@@ -1,7 +1,7 @@
 if(NOT TARGET ZLIB::ZLIB)
     find_package(ZLIB REQUIRED)
 endif()
-if(NOT WIN32)
+if(NOT WIN32 AND NOT APPLE) # macOS: CommonCrypto
     find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto)
 endif()
 
@@ -29,7 +29,7 @@ add_executable(cafe-recomp src/recompile_main.cpp)
 target_link_libraries(cafe-recomp PRIVATE cafe_recomp)
 if(WIN32)
     target_link_libraries(cafe-recomp PRIVATE bcrypt)
-else()
+elseif(NOT APPLE)
     target_link_libraries(cafe-recomp PRIVATE OpenSSL::Crypto)
 endif()
 target_compile_options(cafe-recomp PRIVATE -Wall -Wextra -Wpedantic)

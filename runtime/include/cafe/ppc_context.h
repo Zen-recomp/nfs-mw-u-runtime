@@ -29,6 +29,7 @@ struct alignas(64) PPCContext {
     uint32_t reserve_address;
     uint32_t reserve_value; // raw big-endian word observed by lwarx
     uint8_t reserve_valid;
+    uint32_t reserve_generation; // granule generation lwarx saw (ppc_ops.h resv)
     void* host_thread; // owned by the runtime
 };
 

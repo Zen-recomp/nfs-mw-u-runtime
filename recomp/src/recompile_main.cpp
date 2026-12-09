@@ -16,6 +16,8 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <limits>
+#elif defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
 #else
 #include <openssl/evp.h>
 #endif
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -57,6 +60,9 @@ std::string sha256_file(const fs::path& path) {
     if (hash) BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(algorithm, 0);
     if (status < 0) throw std::runtime_error("Windows SHA-256 failed");
+    length = sizeof(digest);
+#elif defined(__APPLE__)
+    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest);
     length = sizeof(digest);
 #else
     if (EVP_Digest(data.data(), data.size(), digest, &length, EVP_sha256(), nullptr) != 1)
@@ -161,6 +167,13 @@ int run(const Options& options) {
             bodies += recomp::emit_entry(program, *entry, emit, referenced);
         }
         std::string text = kHeader;
+        static const int arm_strict = [] {
+            const char* e = std::getenv("NFS_ARM_STRICT");
+            return e ? std::atoi(e) : 0;
+        }();
+        if (arm_strict > 0) {
+            text += text::format("#ifndef NFS_ARM_STRICT\n#define NFS_ARM_STRICT {}\n#endif\n", arm_strict);
+        }
         text += "#include \"cafe/ppc_ops.h\"\n\nnamespace ppc = ::cafe::ppc;\n\n";
         for (const auto& name : defined) {
             text += text::format("PPC_WEAK_ALIAS({});\n", name);

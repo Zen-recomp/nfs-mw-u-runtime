@@ -8,6 +8,11 @@
 #define NOMINMAX
 #include <windows.h>
 #else
+#ifdef __APPLE__
+#define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
+#include <mach/mach.h>
+#endif
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
@@ -85,7 +90,15 @@ void fault_handler(int signal, siginfo_t* info, void* context) {
     // Where in the recompiled code: `addr2line -f -e <executable> <offset>`
     // names the guest function (sub_XXXXXXXX).
     const auto* uc = static_cast<const ucontext_t*>(context);
+#if defined(__APPLE__) && defined(__aarch64__)
+    const auto pc = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__pc);
+#elif defined(__APPLE__)
+    const auto pc = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__rip);
+#elif defined(__aarch64__)
+    const auto pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+#else
     const auto pc = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+#endif
     Dl_info where{};
     if (dladdr(reinterpret_cast<void*>(pc), &where) && where.dli_fname != nullptr) {
         std::fprintf(stderr, "host code: %s+0x%llx\n", where.dli_fname,
@@ -139,6 +152,8 @@ struct TrackedThread {
     uint32_t guest; // 0 for a runtime thread
 #ifdef _WIN32
     HANDLE handle;
+#elif defined(__APPLE__)
+    mach_port_t mach;
 #else
     clockid_t clock;
 #endif
@@ -155,6 +170,12 @@ double cpu_seconds(const TrackedThread& t) {
     if (!GetThreadTimes(t.handle, &created, &exited, &kernel, &user)) return -1;
     const auto ticks = [](FILETIME f) { return (uint64_t{f.dwHighDateTime} << 32) | f.dwLowDateTime; };
     return static_cast<double>(ticks(kernel) + ticks(user)) * 1e-7;
+#elif defined(__APPLE__)
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(t.mach, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) return -1;
+    return info.user_time.seconds + info.user_time.microseconds * 1e-6 + info.system_time.seconds +
+           info.system_time.microseconds * 1e-6;
 #else
     timespec ts;
     if (clock_gettime(t.clock, &ts) != 0) return -1;
@@ -187,7 +208,11 @@ void track_thread_cpu(const char* name, uint32_t guest_thread) {
     t.handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
     if (t.handle == nullptr) return;
 #else
+#ifdef __APPLE__
+    t.mach = mach_thread_self();
+#else
     if (pthread_getcpuclockid(pthread_self(), &t.clock) != 0) return;
+#endif
 #endif
     t.used = std::max(0.0, cpu_seconds(t));
     std::lock_guard lock(g_tracked_mutex);
@@ -222,6 +247,12 @@ std::string thread_cpu_report() {
         if (t.guest != 0) {
             guests += percent;
             if (percent > busiest) busiest = percent, busiest_thread = &t;
+            static const bool all = std::getenv("NFS_CPU_ALL") != nullptr;
+            if (all && percent >= 1.0) {
+                std::snprintf(item, sizeof item, "%s[%s %.0f%%]", out.empty() ? "" : ", ",
+                              guest_thread_name(t).c_str(), percent);
+                out += item;
+            }
             continue;
         }
         std::snprintf(item, sizeof item, "%s%s %.0f%%", out.empty() ? "" : ", ", t.name.c_str(), percent);
