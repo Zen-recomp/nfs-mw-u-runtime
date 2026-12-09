@@ -274,7 +274,7 @@ PPC_FUNC(sub_026D0764) {
 // up the frame clock: sub_02CA0EC4 stores it, sub_02CA09F8 turns it into timebase ticks) and shows a frame every 2nd
 // display refresh (GX2SetSwapInterval(2), see gx2/display.cpp). The PC version of the game steps at 1/60 s.
 // The frame clock sub_02CA0B3C tracks real time: each frame it hands out 1 step plus the whole steps of lag beyond a
-// 10% margin, capped (1 in menus, 3 in play), so game time stays real time at any frame length.
+// 10% margin, capped (max_steps, doubled at 1/60 s below), so game time stays real time down to 30 frames/s.
 // 2026-12-09, M1 Air at 1280x720: 58-60 game frames/s while driving, game time 1.00 s per real second, the same
 // full-throttle speed curve as at 30 fps (within ~2 km/h each second).
 // NFS_TRUE60_DIAG=1 logs game frames/s, game time per real second and the step counts every 300 frames.
@@ -309,16 +309,47 @@ PPC_FUNC(sub_020BDDC4) {
 // Called by sub_02CA0B3C (nfs_diag_timer.cpp, which owns that hook). The steps the game uses are the return value
 // (r3); *out (r6) holds the count before the cap.
 void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restrict base) {
+    // max_steps (r5) caps the game time one frame may cover: 1 step in menus and most of play, so a frame that runs
+    // late slows the game down (the Wii U's slow-motion below 30). At 1/60 s steps the same cap would slow the game
+    // below 60: doubled, a frame covers what it did at 30 fps (2 x 1/60 s), and below 30 the game slows as on the Wii U.
+    const bool true60 = nfs_true60();
+    if (true60 && ctx.r[5] > 0 && ctx.r[5] < 64) ctx.r[5] *= 2;
+    const uint32_t cap = ctx.r[5];
     static const bool diag = [] {
         const char* e = std::getenv("NFS_TRUE60_DIAG");
         return e != nullptr && e[0] == '1';
     }();
-    if (!diag) {
-        sub_02CA0B3C_orig(ctx, base);
-        return;
-    }
     const uint32_t clock = ctx.r[3], min_steps = ctx.r[4], max_steps = ctx.r[5];
     sub_02CA0B3C_orig(ctx, base);
+    if (true60) {
+        // The clock's own lag does not build up in play (the game slows down when a frame runs late, as on the
+        // Wii U below 30). Here: real time against the game time handed out; a whole step behind adds a step (up to
+        // the cap). A gap over 0.25 s (loading, a hitch) is forgiven, not fast-forwarded.
+        static std::mutex cm;
+        // At most one extra step in 3 frames: an extra step costs CPU time, so catching up on every frame locks
+        // the game at 30 frames/s x 2 steps (seen after 2 minutes on an M1 Air). Rationed, a Mac whose CPU cannot
+        // simulate 60 steps a second settles at 45 frames/s x 1.33 steps at full game speed (M1 Air, 2026-12-09:
+        // 60 for the first ~2 minutes, then 45 with and without VSync), and goes back to 60 when it can.
+        static double last = 0, lag = 0, tokens = 0;
+        std::lock_guard<std::mutex> lock(cm);
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const double step = 1.0 / 60.0;
+        uint32_t n = ctx.r[3];
+        if (last > 0) {
+            const double dt = now - last;
+            lag = dt > 0.25 ? 0 : lag + dt - n * step;
+            tokens = std::min(1.0, tokens + 1.0 / 3.0);
+            if (lag >= step && n < cap && tokens >= 1.0) {
+                ++n;
+                lag -= step;
+                tokens -= 1.0;
+            }
+            lag = std::clamp(lag, -0.05, 0.1);
+        }
+        last = now;
+        ctx.r[3] = n;
+    }
+    if (!diag) return;
     static std::mutex m;
     static uint64_t calls = 0, steps = 0, hist[6] = {};
     static double last = 0;
