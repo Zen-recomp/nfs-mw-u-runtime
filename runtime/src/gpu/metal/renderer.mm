@@ -3543,8 +3543,13 @@ private:
     const uint8_t* replay_ps_regs_ = nullptr;
     uint64_t rb_slots_ = 0, rb_reg_slots_ = 0, rb_draws3d_ = 0;
     void record_regs(FrameRec& f, RecDraw& rd, const RegConstants& rc) {
+        static const bool blend_ps = [] { // NFS_REPLAY60_PS=0: blend vertex-shader registers only (diagnosis)
+            const char* e = std::getenv("NFS_REPLAY60_PS");
+            return !(e && e[0] == '0');
+        }();
         for (int k = 0; k < 2 && !f.overflow; ++k) {
             if (rc.data[k] == nullptr || rc.bytes[k] == 0) continue;
+            if (k == 1 && !blend_ps) continue;
             if (f.data.size() + rc.bytes[k] > kRecordBytesMax) {
                 f.overflow = true;
                 ++rb_overflow_;
