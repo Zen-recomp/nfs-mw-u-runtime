@@ -4012,6 +4012,7 @@ private:
             if (second) {
                 real = second;
                 draw_drawable(first, extra);
+                if (replay60_) dump_frame(extra, "replay"); // (NFS_METAL_DUMP: next to the real "frame" image)
                 queue_drawable(first, period * 0.5, hz, true);
                 flush(); // submit the intermediate before scheduling the real image on the same queue
                 ++extra_presents_;
