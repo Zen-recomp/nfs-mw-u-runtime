@@ -26,6 +26,7 @@
 
 #include "gpu/backend.h"
 #include "gpu/latte.h"
+#include "gpu/replay_blend.h"
 #include "gpu/tiling.h"
 #include "gpu/vulkan/formats.h" // the GX2 -> format rules, shared with the Vulkan renderer
 #include "latte/program.h"
@@ -1140,6 +1141,13 @@ public:
                                      "(%.2f ms wall); %llu replays, %llu shown with a replay image in %.1f s\n",
                              replay60_real_cpu_ * 1000 / f, replay60_cpu_ * 1000 / f, replay60_wall_ * 1000 / f,
                              (unsigned long long)replay60_count_, (unsigned long long)extra_presents_, t - window_start_);
+                if (replay_blend_) {
+                    std::fprintf(stderr, "nfs: replay60: blending: %.0f%% of 3D draws paired, %.1f blocks blended/frame, %llu cuts, "
+                                         "%llu draw-order mismatches, %llu overflows\n",
+                                 rb_scene_ ? 100.0 * rb_matched_ / rb_scene_ : 0.0, rb_blended_ / f,
+                                 (unsigned long long)rb_cut_, (unsigned long long)rb_mismatch_, (unsigned long long)rb_overflow_);
+                    rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
+                }
                 replay60_real_cpu_ = replay60_cpu_ = replay60_wall_ = 0;
                 replay60_count_ = 0;
             }
@@ -3438,16 +3446,210 @@ private:
     // the real one 1/60 s later. Stage A of "title at 30, render at 60": the replay uses this frame's constants
     // as they are (no blending yet), so it measures whether a second render fits on the CPU and GPU. Nothing
     // the title can see changes: no write-backs, no guest-memory bookkeeping, no stream-out, no DRC image.
-    const bool replay60_ = [this] {
+    const int replay60_mode_ = [this] {
         const char* e = std::getenv("NFS_REPLAY60");
-        const bool on = e && e[0] == '1';
-        if (on && interp_requested_) {
+        const int mode = e && (e[0] == '1' || e[0] == '2') ? e[0] - '0' : 0;
+        if (mode && interp_requested_) {
             std::fprintf(stderr, "nfs: replay60: off (NFS_METALFX_INTERP is on; use one of them)\n");
-            return false;
+            return 0;
         }
-        if (on) std::fprintf(stderr, "nfs: replay60: every title frame rendered twice (measuring, no blending)\n");
-        return on;
+        if (mode == 1) std::fprintf(stderr, "nfs: replay60: every title frame rendered twice (measuring, no blending)\n");
+        if (mode == 2) std::fprintf(stderr, "nfs: replay60: every title frame rendered twice, 3D constants blended halfway\n");
+        return mode;
     }();
+    const bool replay60_ = replay60_mode_ > 0;
+    const bool replay_blend_ = replay60_mode_ == 2;
+
+    // ---- NFS_REPLAY60=2 (stage B): the replay's 3D (depth-tested) draws read their constant blocks (uniform
+    // blocks and buffer resources) blended halfway between the previous frame's copy and this frame's
+    // (gpu/replay_blend.h, the Vulkan renderer's rules). A real frame records its draws (a key: shaders, count,
+    // targets, primitive) and copies of their blocks on the CPU; the replay pairs each 3D draw with the previous
+    // frame's draw of the same key, in order, blends the blocks that changed into a GPU ring and points the draw
+    // at them. Real frames read guest memory as before. Fewer than half the 3D draws paired (a cut): no blending.
+    struct RecSlot {
+        uint8_t index; // dc_slot()
+        bool swapped;
+        uint32_t offset, size, misalign;
+    };
+    struct RecDraw {
+        uint64_t key;
+        uint32_t first_slot, slot_count;
+        bool blend;
+    };
+    struct RecSnapshot {
+        uint32_t offset;
+        bool swapped;
+    };
+    struct FrameRec {
+        std::vector<RecDraw> draws;
+        std::vector<RecSlot> slots;
+        std::vector<uint8_t> data;
+        std::unordered_map<uint64_t, RecSnapshot> snapshots; // fnv(device address, size) -> copy in data
+        uint64_t frame = 0;
+        bool overflow = false;
+        void clear() {
+            draws.clear();
+            slots.clear();
+            data.clear();
+            snapshots.clear();
+            overflow = false;
+        }
+    };
+    static constexpr uint32_t kRecordSlotMax = 256u << 10;
+    static constexpr size_t kRecordBytesMax = 48u << 20;
+    static constexpr size_t kBlendRingBytes = 16u << 20;
+    FrameRec recs_[2];
+    int rec_cur_ = 0;
+    uint64_t rec_frame_ = 0;
+    id<MTLBuffer> blend_ring_[3] = {nil, nil, nil};
+    uint64_t blend_ring_value_[3] = {0, 0, 0};
+    int blend_ring_k_ = 0;
+    size_t blend_used_ = 0;
+    std::unordered_map<uint64_t, uint32_t> blended_; // (previous offset << 32 | current offset) -> ring offset
+    std::vector<int32_t> match_;                     // this frame's draw -> the previous frame's, -1 none
+    bool blend_frame_ = false;
+    uint32_t replay_draw_ = 0;
+    uint64_t rb_scene_ = 0, rb_matched_ = 0, rb_blended_ = 0, rb_mismatch_ = 0, rb_cut_ = 0, rb_overflow_ = 0;
+
+    static abi::Buffer* dc_slot(abi::DrawConstants& dc, uint32_t s) { // 64 slots, bank by bank
+        switch (s >> 4) {
+        case 0: return &dc.vs_cb[s & 15];
+        case 1: return &dc.ps_cb[s & 15];
+        case 2: return &dc.vs_buf[s & 15];
+        default: return &dc.ps_buf[s & 15];
+        }
+    }
+    const uint8_t* host_of(uint64_t device, uint32_t size) const {
+        for (const GuestRegion& g : guest_) {
+            const uint64_t base = g.buffer.gpuAddress;
+            if (device >= base && device + size <= base + g.size)
+                return static_cast<const uint8_t*>(g.buffer.contents) + (device - base);
+        }
+        return nullptr;
+    }
+    void record_constants(abi::DrawConstants& dc, uint64_t key, bool blend) {
+        FrameRec& f = recs_[rec_cur_];
+        RecDraw rd{key, static_cast<uint32_t>(f.slots.size()), 0, blend};
+        for (uint32_t s = 0; blend && !f.overflow && s < 64; ++s) {
+            const abi::Buffer& b = *dc_slot(dc, s);
+            if (b.size == 0 || b.size > kRecordSlotMax) continue;
+            const uint64_t device = uint64_t{b.address_lo} | uint64_t{b.address_hi} << 32;
+            const uint64_t ids[2] = {device, b.size};
+            const uint64_t sk = fnv(ids, sizeof(ids));
+            RecSnapshot snap;
+            if (auto it = f.snapshots.find(sk); it != f.snapshots.end()) {
+                snap = it->second;
+            } else {
+                const uint8_t* src = host_of(device, b.size);
+                if (src == nullptr) continue;
+                if (f.data.size() + b.size > kRecordBytesMax) {
+                    f.overflow = true;
+                    ++rb_overflow_;
+                    break;
+                }
+                snap.offset = static_cast<uint32_t>(f.data.size());
+                f.data.insert(f.data.end(), src, src + b.size);
+                snap.swapped = replay::big_endian(f.data.data() + snap.offset, b.size);
+                f.snapshots.emplace(sk, snap);
+            }
+            f.slots.push_back({static_cast<uint8_t>(s), snap.swapped, snap.offset, b.size, static_cast<uint32_t>(device & 15)});
+            ++rd.slot_count;
+        }
+        f.draws.push_back(rd);
+    }
+    void blend_constants(abi::DrawConstants& dc, uint64_t key) {
+        const FrameRec& cur = recs_[rec_cur_];
+        const FrameRec& prev = recs_[rec_cur_ ^ 1];
+        uint32_t j = replay_draw_;
+        if (j >= cur.draws.size() || cur.draws[j].key != key) { // (a draw the real frame left out, or the other way)
+            ++rb_mismatch_;
+            uint32_t found = UINT32_MAX;
+            for (uint32_t k = j; k < cur.draws.size() && k < j + 16; ++k) {
+                if (cur.draws[k].key == key) {
+                    found = k;
+                    break;
+                }
+            }
+            if (found == UINT32_MAX) return;
+            j = found;
+        }
+        replay_draw_ = j + 1;
+        if (!blend_frame_ || !cur.draws[j].blend || match_[j] < 0 || blend_ring_[blend_ring_k_] == nil) return;
+        const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
+        const RecDraw& b = cur.draws[j];
+        for (uint32_t i = 0; i < b.slot_count; ++i) {
+            const RecSlot& sa = prev.slots[a.first_slot + i];
+            const RecSlot& sb = cur.slots[b.first_slot + i];
+            if (sa.index != sb.index || sa.size != sb.size) continue;
+            const uint8_t* pa = prev.data.data() + sa.offset;
+            const uint8_t* pb = cur.data.data() + sb.offset;
+            if (std::memcmp(pa, pb, sb.size) == 0) continue;
+            const uint64_t bk = uint64_t{sa.offset} << 32 | sb.offset;
+            uint32_t at;
+            if (auto it = blended_.find(bk); it != blended_.end()) {
+                at = it->second;
+            } else {
+                const size_t need = (size_t{sb.size} + 16 + 15) & ~size_t{15};
+                if (blend_used_ + need > kBlendRingBytes) {
+                    ++rb_overflow_;
+                    return;
+                }
+                at = static_cast<uint32_t>(blend_used_) + sb.misalign; // (the same misalignment as the guest's copy)
+                blend_used_ += need;
+                replay::blend(static_cast<uint8_t*>(blend_ring_[blend_ring_k_].contents) + at, pa, pb, sb.size, 0.5f, sb.swapped);
+                blended_.emplace(bk, at);
+            }
+            const uint64_t device = blend_ring_[blend_ring_k_].gpuAddress + at;
+            abi::Buffer* d = dc_slot(dc, sb.index);
+            d->address_lo = static_cast<uint32_t>(device);
+            d->address_hi = static_cast<uint32_t>(device >> 32);
+            ++rb_blended_;
+        }
+    }
+    void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend) {
+        if (replaying_) blend_constants(dc, key);
+        else record_constants(dc, key, blend);
+    }
+    // At the replay's start: the ring it blends into, and this frame's 3D draws paired with the previous frame's.
+    void start_blend_replay() {
+        replay_draw_ = 0;
+        blended_.clear();
+        blend_used_ = 0;
+        if (blend_ring_[0] == nil) {
+            for (auto& ring : blend_ring_) {
+                ring = [device_ newBufferWithLength:kBlendRingBytes
+                                            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            }
+        }
+        wait_for(blend_ring_value_[blend_ring_k_]); // (the GPU done with what it held three frames ago)
+        const FrameRec& cur = recs_[rec_cur_];
+        const FrameRec& prev = recs_[rec_cur_ ^ 1];
+        match_.assign(cur.draws.size(), -1);
+        blend_frame_ = false;
+        if (prev.draws.empty() || prev.frame + 1 != cur.frame) return;
+        std::unordered_map<uint64_t, std::vector<uint32_t>> by_key;
+        for (uint32_t i = 0; i < prev.draws.size(); ++i) {
+            if (prev.draws[i].blend) by_key[prev.draws[i].key].push_back(i);
+        }
+        std::unordered_map<uint64_t, uint32_t> used;
+        uint32_t scene = 0, matched = 0;
+        for (uint32_t i = 0; i < cur.draws.size(); ++i) {
+            if (!cur.draws[i].blend) continue;
+            ++scene;
+            const auto it = by_key.find(cur.draws[i].key);
+            if (it == by_key.end()) continue;
+            uint32_t& u = used[cur.draws[i].key];
+            if (u >= it->second.size()) continue;
+            const uint32_t m = it->second[u++];
+            if (prev.draws[m].slot_count != cur.draws[i].slot_count) continue;
+            match_[i] = static_cast<int32_t>(m);
+            ++matched;
+        }
+        rb_scene_ += scene;
+        rb_matched_ += matched;
+        blend_frame_ = scene > 0 && matched * 2 >= scene;
+        if (!blend_frame_) ++rb_cut_;
+    }
     bool replaying_ = false;
     bool present_pending_ = false;
     id<MTLTexture> replay_scan_ = nil, replay_values_ = nil;
@@ -3467,6 +3669,8 @@ public:
     void begin_replay(uint32_t n) override {
         if (!replay60_ || n == 0) return;
         copy_write_backs(); // (the real frame's results reach guest memory before the replay draws over them)
+        end_encoders();
+        if (replay_blend_) start_blend_replay();
         replaying_ = true;
         replay_scan_valid_ = false;
         replay60_t0_ = thread_cpu_seconds();
@@ -3489,6 +3693,14 @@ public:
         if (present_pending_) {
             present_pending_ = false;
             present();
+        }
+        if (replay_blend_) {
+            flush();
+            blend_ring_value_[blend_ring_k_] = submitted_; // (everything that reads it is submitted by now)
+            blend_ring_k_ = (blend_ring_k_ + 1) % 3;
+            rec_cur_ ^= 1;
+            recs_[rec_cur_].clear();
+            recs_[rec_cur_].frame = ++rec_frame_;
         }
         replay60_frame_start_ = thread_cpu_seconds();
     }
@@ -4458,6 +4670,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     dc.start_instance = r(reg::SQ_VTX_START_INST_LOC);
     dc.step_rate[0] = r(reg::VGT_INSTANCE_STEP_RATE_0);
     dc.step_rate[1] = r(reg::VGT_INSTANCE_STEP_RATE_0 + 4);
+    if (replay_blend_ && !stream_out) {
+        const uint64_t parts[6] = {reinterpret_cast<uintptr_t>(vs), reinterpret_cast<uintptr_t>(ps), d.count,
+                                   reinterpret_cast<uintptr_t>(colors[0]), reinterpret_cast<uintptr_t>(depth),
+                                   r(reg::VGT_PRIMITIVE_TYPE)};
+        replay_constants(dc, fnv(parts, sizeof(parts)), (depth_control & 2) != 0 && depth != nullptr);
+    }
     float pass_scale_x = 0, pass_scale_y = 0;
     const auto take_scale = [&](const Target* t) {
         if (t == nullptr) return;
@@ -4705,6 +4923,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         for (const GuestRegion& g : guest_) {
             [pass_ useResource:g.buffer
                          usage:guest_rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead
+                        stages:MTLRenderStageVertex | MTLRenderStageFragment];
+        }
+        if (replay_blend_ && blend_ring_[blend_ring_k_] != nil) { // (NFS_REPLAY60=2: blended constants)
+            [pass_ useResource:blend_ring_[blend_ring_k_] usage:MTLResourceUsageRead
                         stages:MTLRenderStageVertex | MTLRenderStageFragment];
         }
         pass_targets_ = physical;
