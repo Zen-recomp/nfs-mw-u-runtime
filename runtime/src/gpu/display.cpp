@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 
 extern "C" uint64_t cafe_ppc_timebase(void);
@@ -120,6 +122,25 @@ void note_swap_requested() {
 void frame_ready() {
     os::KernelLock lock(os::kernel_mutex());
     ++g_frames_ready;
+    // NFS_ADAPTIVE_FLIP=1: a frame that missed its blank (swap interval 2+, the blank it was due at already
+    // passed) flips now instead of at the next blank, so a 34 ms frame costs 34 ms, not 50, and the title's
+    // next frame starts at once (the console would hold it a whole refresh).
+    static const bool adaptive = [] {
+        const char* v = std::getenv("NFS_ADAPTIVE_FLIP");
+        return v && *v && *v != '0';
+    }();
+    static uint32_t late = 0, total = 0;
+    if (adaptive && g_swap_interval >= 2) {
+        ++total;
+        if (g_frames_ready > g_flips && g_vsyncs - g_last_flip_vsync >= g_swap_interval) {
+            ++late;
+            flip(cafe_ppc_timebase());
+        }
+        if (total >= 600) {
+            std::fprintf(stderr, "nfs: adaptive flip: %u of %u frames late, flipped at once\n", late, total);
+            late = total = 0;
+        }
+    }
     if (g_swap_interval == 0) flip(cafe_ppc_timebase());
     os::wake(os::kWaitDisplay);
 }
