@@ -3671,6 +3671,9 @@ public:
         copy_write_backs(); // (the real frame's results reach guest memory before the replay draws over them)
         end_encoders();
         if (replay_blend_) start_blend_replay();
+        // swap() already counted the frame: the replay draws as the frame it repeats (cube throttle, traces).
+        --frame_number_;
+        --total_frames_;
         replaying_ = true;
         replay_scan_valid_ = false;
         replay60_t0_ = thread_cpu_seconds();
@@ -3679,6 +3682,8 @@ public:
     void end_replay() override {
         if (!replaying_) return;
         replaying_ = false;
+        ++frame_number_;
+        ++total_frames_;
         // What the replay's draws set up belongs to no frame: the next real frame starts as after swap().
         tv_scene_written_ = false;
         tv_active_ = nullptr;
