@@ -6,7 +6,9 @@
 
 #include <bit>
 #include <bitset>
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 
@@ -85,11 +87,42 @@ inline bool blend_position(uint8_t* out, const uint8_t* previous, const uint8_t*
 }
 
 // Broader export-filter policy uses the ordinary per-word blend on permitted VS rows.
+// A position row (host-order vec4 x y z w) that changes too much to blend halfway: the xyz part turns more than
+// max_deg or changes length by more than 20% (a spinning wheel: a component-wise midpoint squashes it), or the w part
+// jumps more than 50% of its size plus 4x the row's length (two different objects). Halfway is then wrong; hold.
+inline bool row_blendable(const uint8_t* a, const uint8_t* b, float cos_max) {
+    float x[4], y[4];
+    std::memcpy(x, a, 16);
+    std::memcpy(y, b, 16);
+    for (int k = 0; k < 4; ++k) if (!std::isfinite(x[k]) || !std::isfinite(y[k])) return false;
+    const float la = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    const float lb = std::sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+    if (la > 1e-6f && lb > 1e-6f) {
+        if (lb > la * 1.2f || la > lb * 1.2f) return false;
+        if ((x[0] * y[0] + x[1] * y[1] + x[2] * y[2]) / (la * lb) < cos_max) return false;
+    } else if (la > 1e-6f || lb > 1e-6f) {
+        return false;
+    }
+    const float jump = std::fabs(x[3] - y[3]);
+    return jump <= 0.5f * std::max(std::fabs(x[3]), std::fabs(y[3])) + 4.0f * std::max(la, lb);
+}
+inline float row_cos_max() {
+    static const float c = [] {
+        const char* e = std::getenv("NFS_REPLAY60_MAXDEG"); // (diagnosis: 180 = no rotation limit)
+        const float deg = e ? static_cast<float>(std::atof(e)) : 25.0f;
+        return std::cos(std::min(180.0f, std::max(0.0f, deg)) * 3.14159265f / 180.0f);
+    }();
+    return c;
+}
+
 inline bool blend_export_rows(uint8_t* out, const uint8_t* previous, const uint8_t* current, uint32_t size,
                               const std::bitset<256>& rows, const std::bitset<256>& live) {
     if (size % 16 || size > 4096 || (rows >> (size / 16)).any()) return false;
     std::memcpy(out, current, size);
     bool moved = false;
+    for (uint32_t row = 0; row < size / 16; ++row) if (rows[row] && live[row]) {
+        if (!row_blendable(previous + row * 16, current + row * 16, row_cos_max())) return false;
+    }
     for (uint32_t row = 0; row < size / 16; ++row) if (rows[row]) {
         const uint32_t off = row * 16;
         blend(out + off, previous + off, current + off, 16, 0.5f, false);

@@ -4961,9 +4961,11 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             rc.data[1] = reinterpret_cast<const uint8_t*>(&regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2]);
             rc.bytes[1] = (ps->info.register_count > 0 ? ps->info.register_count : 256u) * 16;
         }
-        const uint64_t parts[6] = {reinterpret_cast<uintptr_t>(vs), reinterpret_cast<uintptr_t>(ps), d.count,
+        // (the mesh's own vertex and index buffers too: different props share shaders and counts, 2026-12-11)
+        const uint64_t parts[8] = {reinterpret_cast<uintptr_t>(vs), reinterpret_cast<uintptr_t>(ps), d.count,
                                    reinterpret_cast<uintptr_t>(colors[0]), reinterpret_cast<uintptr_t>(depth),
-                                   r(reg::VGT_PRIMITIVE_TYPE)};
+                                   r(reg::VGT_PRIMITIVE_TYPE),
+                                   uint64_t{dc.vb[0].address_hi} << 32 | dc.vb[0].address_lo, d.index_address};
         replay_constants(dc, fnv(parts, sizeof(parts)), (depth_control & 2) != 0 && depth != nullptr, rc);
     }
     float pass_scale_x = 0, pass_scale_y = 0;
