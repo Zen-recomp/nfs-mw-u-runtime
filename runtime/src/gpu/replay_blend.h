@@ -115,6 +115,27 @@ inline float row_cos_max() {
     return c;
 }
 
+// Two rows close enough to be the same thing a frame apart: total float change within 15% of their size
+// (+0.02). Two different lights or quads sharing a shader and mesh are not (dark rectangles, 2026-12-11).
+inline bool row_close(const uint8_t* a, const uint8_t* b) {
+    float x[4], y[4];
+    std::memcpy(x, a, 16);
+    std::memcpy(y, b, 16);
+    float d = 0, m = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (!std::isfinite(x[k]) || !std::isfinite(y[k])) return false;
+        d += std::fabs(x[k] - y[k]);
+        m += std::max(std::fabs(x[k]), std::fabs(y[k]));
+    }
+    return d <= 0.15f * m + 0.02f;
+}
+inline bool rows_close(const uint8_t* previous, const uint8_t* current, uint32_t size) {
+    if (size % 16 || size > 4096) return false;
+    for (uint32_t off = 0; off < size; off += 16)
+        if (std::memcmp(previous + off, current + off, 16) != 0 && !row_close(previous + off, current + off)) return false;
+    return true;
+}
+
 // Every changed row blended halfway unless it turns, rescales or jumps too much (that row stays current):
 // for draws whose rows have no proven meaning (lighting and other full-screen passes reconstructing positions
 // with camera matrices, which must follow the in-between geometry).

@@ -3747,6 +3747,19 @@ private:
         if (position_only_ && position_only_ != 3 && !proven) return;
         const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
         const RecDraw& b = cur.draws[j];
+        if (position_only_ == 3 && !rc.position_regs) {
+            // A pass with no proven transform (lights, full-screen quads): blend only if every changed register
+            // row is close, i.e. the same light a frame later; else the real frame's values (2026-12-11).
+            for (uint32_t i = 0; i < b.slot_count; ++i) {
+                const RecSlot& sa = prev.slots[a.first_slot + i];
+                const RecSlot& sb = cur.slots[b.first_slot + i];
+                if (sb.index < 64 || sa.index != sb.index || sa.size != sb.size) continue;
+                if (!replay::rows_close(prev.data.data() + sa.offset, cur.data.data() + sb.offset, sb.size)) {
+                    ++rb_far_;
+                    return;
+                }
+            }
+        }
         for (uint32_t i = 0; i < b.slot_count; ++i) {
             const RecSlot& sa = prev.slots[a.first_slot + i];
             const RecSlot& sb = cur.slots[b.first_slot + i];
