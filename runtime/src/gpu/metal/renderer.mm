@@ -2742,7 +2742,7 @@ private:
         if (position_only_ && stage == Stage::kVertex) {
             ++position_analyzed_;
             if (env.uniform_registers && info.uses_registers)
-                policy = ReplayPolicy::classify(*p, fetch, env, position_only_, info.register_count);
+                policy = ReplayPolicy::classify(*p, fetch, env, std::min(position_only_, 2u), info.register_count);
             info.position_regs = policy.rows;
             ++original_counts_[static_cast<unsigned>(policy.original)];
             ++selected_counts_[static_cast<unsigned>(policy.selected)];
