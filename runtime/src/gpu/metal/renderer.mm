@@ -3759,6 +3759,9 @@ private:
                 std::vector<uint8_t>& out = replay_reg_scratch_[sb.index - 64];
                 out.resize(sb.size);
                 const unsigned stage = sb.index - 64;
+                // (mode 3: depth-tested geometry keeps its PS bank current, as mode 2: blending it dimmed the
+                // wet-road reflections on the in-between frames; only lighting/full-screen passes follow the camera)
+                if (position_only_ == 3 && stage == 1 && rc.position_regs) continue;
                 if (position_only_ == 3 && (stage == 1 || !proven)) {
                     if (rc.bytes[stage] != sb.size || std::memcmp(rc.data[stage], pb, sb.size) != 0) continue;
                     if (!replay::blend_rows_guarded(out.data(), pa, pb, sb.size)) continue;
