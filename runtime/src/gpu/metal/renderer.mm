@@ -565,6 +565,9 @@ struct Shader {
     TranslatedShader info;
     std::vector<uint32_t> spirv;
     uint64_t glsl_hash = 0;
+    ProofReason original_reason = ProofReason::NoRegisters, selected_reason = ProofReason::NoRegisters;
+    uint64_t replay_draw_count = 0;
+    ReplayRows replay_live;
     id<MTLFunction> function[2] = {nil, nil}; // [points]: made on first use
     bool failed[2] = {false, false};
 };
@@ -921,6 +924,7 @@ public:
         window_start_ = now_seconds();
     }
 
+    ~Renderer() override { report_position_coverage(); }
     const char* name() const override { return "Metal (native)"; }
 
     // ------------------------------------------------------------------ draws
@@ -1164,6 +1168,7 @@ public:
                                      (unsigned long long)position_analyzed_, (unsigned long long)position_known_,
                                      (unsigned long long)(position_analyzed_ - position_known_),
                                      (unsigned long long)position_moved_, (unsigned long long)(position_draws_ - position_moved_));
+                        if (frame_number_ >= position_report_frame_) report_position_coverage();
                         position_draws_ = position_moved_ = 0;
                     }
                     rb_far_ = 0;
@@ -2733,10 +2738,14 @@ private:
                          static_cast<unsigned long long>(program_hash), error.c_str());
             return nullptr;
         }
+        ReplayPolicy policy;
         if (position_only_ && stage == Stage::kVertex) {
             ++position_analyzed_;
             if (env.uniform_registers && info.uses_registers)
-                info.position_regs = PositionTransformAnalysis::analyze(*p, fetch, env);
+                policy = ReplayPolicy::classify(*p, fetch, env, position_only_, info.register_count);
+            info.position_regs = policy.rows;
+            ++original_counts_[static_cast<unsigned>(policy.original)];
+            ++selected_counts_[static_cast<unsigned>(policy.selected)];
             if (info.position_regs.any()) ++position_known_;
         }
         const uint64_t glsl_hash = fnv(info.glsl.data(), info.glsl.size());
@@ -2745,12 +2754,17 @@ private:
         for (auto it = shaders_by_glsl_.find(code); it != shaders_by_glsl_.end(); it = shaders_by_glsl_.find(++code)) {
             const TranslatedShader& o = it->second->info;
             if (o.glsl == info.glsl && o.texture_mask == info.texture_mask && o.uses_registers == info.uses_registers &&
-                o.register_count == info.register_count && o.position_regs == info.position_regs) {
+                o.register_count == info.register_count && o.position_regs == info.position_regs &&
+                it->second->original_reason == policy.original && it->second->selected_reason == policy.selected &&
+                it->second->replay_live == policy.live) {
                 return entry = it->second.get();
             }
         }
         auto s = std::make_unique<Shader>();
         s->glsl_hash = glsl_hash;
+        s->replay_live = policy.live;
+        s->original_reason = policy.original;
+        s->selected_reason = policy.selected;
         const uint64_t cache_key = spirv_optimized() ? glsl_hash ^ 0x9E3779B97F4A7C15ull : glsl_hash;
         s->spirv = load_cached_spirv(cache_key);
         if (s->spirv.empty()) {
@@ -3490,7 +3504,51 @@ private:
     }();
     const bool replay60_ = replay60_mode_ > 0;
     const bool replay_blend_ = replay60_mode_ == 2;
-    const bool position_only_ = replay_blend_ && option("NFS_REPLAY60_POSONLY");
+    const unsigned position_only_ = [this] {
+        const char* s = std::getenv("NFS_REPLAY60_POSONLY");
+        if (!replay_blend_ || !s) return 0u;
+        if (!std::strcmp(s, "1")) return 1u;
+        return !std::strcmp(s, "2") ? 2u : 0u;
+    }();
+    const uint64_t position_report_frame_ = [] {
+        const char* s = std::getenv("NFS_REPLAY60_REPORT_FRAME");
+        return s ? std::strtoull(s, nullptr, 10) : 1800ull;
+    }();
+    bool position_report_done_ = false;
+    std::array<uint64_t,std::size(proof_names)> original_counts_{}, selected_counts_{};
+    void report_position_coverage() {
+        if (!position_only_ || position_report_done_ || !position_analyzed_) return;
+        position_report_done_ = true;
+        std::fprintf(stderr, "r60coverage mode=%u frame=%llu VS-variants=%llu\n", position_only_,
+                     (unsigned long long)frame_number_, (unsigned long long)position_analyzed_);
+        for (unsigned i = 0; i < original_counts_.size(); ++i) {
+            std::fprintf(stderr, "r60reason %s task15=%llu active=%llu\n", proof_names[i],
+                         (unsigned long long)original_counts_[i], (unsigned long long)selected_counts_[i]);
+        }
+        struct Rank { uint64_t count = 0; const Shader* busiest = nullptr; };
+        std::unordered_map<uint64_t,Rank> by_hash;
+        for (const auto& entry : shaders_by_glsl_) {
+            const Shader* s = entry.second.get();
+            if (!s->replay_draw_count) continue;
+            Rank& r = by_hash[s->glsl_hash];
+            r.count += s->replay_draw_count;
+            if (!r.busiest || r.busiest->replay_draw_count < s->replay_draw_count) r.busiest = s;
+        }
+        std::vector<Rank> ranked;
+        for (const auto& entry : by_hash) ranked.push_back(entry.second);
+        std::sort(ranked.begin(), ranked.end(), [](const Rank& a, const Rank& b) {
+            if (a.count != b.count) return a.count > b.count;
+            return a.busiest->glsl_hash < b.busiest->glsl_hash;
+        });
+        for (size_t i = 0; i < std::min<size_t>(10, ranked.size()); ++i) {
+            const Rank& r = ranked[i];
+            const Shader& s = *r.busiest;
+            std::fprintf(stderr, "r60top %zu vs=%016llx draws=%llu busiest_variant=%llu task15=%s active=%s rows=%zu\n",
+                         i+1, (unsigned long long)s.glsl_hash, (unsigned long long)r.count,
+                         (unsigned long long)s.replay_draw_count, proof_names[static_cast<unsigned>(s.original_reason)],
+                         proof_names[static_cast<unsigned>(s.selected_reason)], s.info.position_regs.count());
+        }
+    }
     uint64_t position_analyzed_ = 0, position_known_ = 0;
     uint64_t position_draws_ = 0, position_moved_ = 0;
 
@@ -3568,6 +3626,7 @@ private:
         uint32_t bytes[2] = {0, 0};
         uint64_t shader[2] = {};
         const std::bitset<256>* position_regs = nullptr;
+        const ReplayRows* live = nullptr;
         uint32_t color = 0, depth = 0;
     };
     std::vector<uint8_t> replay_reg_scratch_[2];
@@ -3697,7 +3756,10 @@ private:
                 const unsigned stage = sb.index - 64;
                 if (position_only_) {
                     if (rc.bytes[0] != sb.size || std::memcmp(rc.data[0], pb, sb.size) != 0) return;
-                    if (!replay::blend_position(out.data(), pa, pb, sb.size, *rc.position_regs)) return;
+                    const bool moved = position_only_ == 2
+                        ? replay::blend_export_rows(out.data(), pa, pb, sb.size, *rc.position_regs, *rc.live)
+                        : replay::blend_position(out.data(), pa, pb, sb.size, *rc.position_regs);
+                    if (!moved) return;
                     ++position_moved_;
                 } else {
                     register_filter_.apply(out.data(), pa, pb, sb.size, stage == 1, rc.shader[stage]);
@@ -4882,7 +4944,11 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     replay_vs_regs_ = replay_ps_regs_ = nullptr;
     if (replay_blend_ && !stream_out) {
         RegConstants rc;
-        if (replaying_ && position_only_ && (depth_control & 2) && depth) rc.position_regs = &vs->info.position_regs;
+        if (replaying_ && position_only_ && (depth_control & 2) && depth) {
+            rc.position_regs = &vs->info.position_regs;
+            rc.live = &vs->replay_live;
+            if (!position_report_done_) ++vs->replay_draw_count;
+        }
         rc.shader[0] = vs->glsl_hash;
         rc.shader[1] = ps->glsl_hash;
         rc.color = colors[0] ? colors[0]->address : 0;

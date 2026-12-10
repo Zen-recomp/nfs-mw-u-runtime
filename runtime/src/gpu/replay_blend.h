@@ -84,4 +84,18 @@ inline bool blend_position(uint8_t* out, const uint8_t* previous, const uint8_t*
     return moved;
 }
 
+// Broader export-filter policy uses the ordinary per-word blend on permitted VS rows.
+inline bool blend_export_rows(uint8_t* out, const uint8_t* previous, const uint8_t* current, uint32_t size,
+                              const std::bitset<256>& rows, const std::bitset<256>& live) {
+    if (size % 16 || size > 4096 || (rows >> (size / 16)).any()) return false;
+    std::memcpy(out, current, size);
+    bool moved = false;
+    for (uint32_t row = 0; row < size / 16; ++row) if (rows[row]) {
+        const uint32_t off = row * 16;
+        blend(out + off, previous + off, current + off, 16, 0.5f, false);
+        moved |= live[row] && std::memcmp(out + off, current + off, 16) != 0;
+    }
+    return moved;
+}
+
 } // namespace cafe::gpu::replay
