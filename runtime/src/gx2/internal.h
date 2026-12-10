@@ -23,9 +23,18 @@ namespace cafe::gx2 {
 // core. Guest threads run in parallel here, so one recursive lock covers
 // all GX2 state and command writing.
 std::recursive_mutex& api_mutex();
+bool recording_display_list();
+// NFS_GX2_DL_NOLOCK=1: a thread recording its own display list writes only that list (thread-local) and
+// shares nothing with the others, so it does not take the API lock (NFS records on three threads at once).
+bool display_list_nolock();
 struct ApiLock {
-    ApiLock() { api_mutex().lock(); }
-    ~ApiLock() { api_mutex().unlock(); }
+    ApiLock() : held_(!(display_list_nolock() && recording_display_list())) {
+        if (held_) api_mutex().lock();
+    }
+    ~ApiLock() {
+        if (held_) api_mutex().unlock();
+    }
+    const bool held_;
     ApiLock(const ApiLock&) = delete;
     ApiLock& operator=(const ApiLock&) = delete;
 };

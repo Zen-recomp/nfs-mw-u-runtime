@@ -15,6 +15,8 @@
 #include "cafe/runtime.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <atomic>
 #include <deque>
 
@@ -173,6 +175,16 @@ uint32_t end_display_list() {
 }
 
 bool recording_display_list() { return t_recording; }
+
+bool display_list_nolock() {
+    static const bool on = [] {
+        const char* v = std::getenv("NFS_GX2_DL_NOLOCK");
+        const bool b = v && *v && *v != '0';
+        if (b) std::fprintf(stderr, "nfs: GX2 display lists recorded without the API lock\n");
+        return b;
+    }();
+    return on;
+}
 
 void call_display_list(uint32_t buffer, uint32_t bytes) {
     write_packet(pm4::kIndirectBufferPriv, {buffer, 0, bytes / 4});
