@@ -3901,7 +3901,7 @@ private:
 
     bool present_threaded(double dt, uint64_t after) {
         static const bool on = std::getenv("NFS_METAL_PRESENT_THREAD") != nullptr;
-        if (!on || !interp_requested_) return false;
+        if (!on || !(interp_requested_ || replay60_)) return false; // (NFS_REPLAY60: its image as the extra one)
         if (!present_thread_.joinable()) present_thread_ = std::thread([this] { present_loop(); });
         // A free slot: wait a little for the presenter, else drop this frame (the title must not stall).
         int i = -1;
@@ -3927,11 +3927,16 @@ private:
         host::drawable_size(w, h);
         if (w && h && (layer_.drawableSize.width != w || layer_.drawableSize.height != h)) layer_.drawableSize = CGSizeMake(w, h);
         id<MTLTexture> extra = nil;
+        if (replay60_) {
+            if (replay_scan_valid_) extra = display_values(replay_scan_, replay_values_);
+            replay_scan_valid_ = false;
+        } else {
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
-        if (@available(macOS 26.0, *)) {
-            if (scan_[0]) extra = interpolate<NfsCameraSnapshot>(display_values(scan_[0], tv_values_), after, dt);
-        }
+            if (@available(macOS 26.0, *)) {
+                if (scan_[0]) extra = interpolate<NfsCameraSnapshot>(display_values(scan_[0], tv_values_), after, dt);
+            }
 #endif
+        }
         PresentSlot& slot = slots_[i];
         slot.extra = extra ? slot_copy(upscale(extra, w, h), slot.extra) : nil;
         __strong id<MTLTexture>& real_keep = slot.real;
