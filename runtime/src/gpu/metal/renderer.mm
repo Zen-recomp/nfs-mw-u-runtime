@@ -3508,6 +3508,10 @@ private:
         const char* s = std::getenv("NFS_REPLAY60_POSONLY");
         if (!replay_blend_ || !s) return 0u;
         if (!std::strcmp(s, "1")) return 1u;
+        if (!std::strcmp(s, "3")) { // 2 + every other draw (lighting, full-screen passes) and the PS bank, row-guarded
+            std::fprintf(stderr, "nfs: replay60: POSONLY=3: lighting and full-screen passes follow the in-between camera\n");
+            return 3u;
+        }
         return !std::strcmp(s, "2") ? 2u : 0u;
     }();
     const uint64_t position_report_frame_ = [] {
@@ -3739,14 +3743,15 @@ private:
         }
         replay_draw_ = j + 1;
         if (!blend_frame_ || !cur.draws[j].blend || match_[j] < 0 || blend_ring_[blend_ring_k_] == nil) return;
-        if (position_only_ && (!rc.position_regs || rc.position_regs->none())) return;
+        const bool proven = rc.position_regs && rc.position_regs->any();
+        if (position_only_ && position_only_ != 3 && !proven) return;
         const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
         const RecDraw& b = cur.draws[j];
         for (uint32_t i = 0; i < b.slot_count; ++i) {
             const RecSlot& sa = prev.slots[a.first_slot + i];
             const RecSlot& sb = cur.slots[b.first_slot + i];
             if (sa.index != sb.index || sa.size != sb.size) continue;
-            if (position_only_ && sb.index != 64) continue; // live PS, CB and resource-buffer bindings
+            if (position_only_ && sb.index != 64 && !(position_only_ == 3 && sb.index == 65)) continue; // live PS, CB, buffers
             const uint8_t* pa = prev.data.data() + sa.offset;
             const uint8_t* pb = cur.data.data() + sb.offset;
             if (std::memcmp(pa, pb, sb.size) == 0) continue;
@@ -3754,9 +3759,12 @@ private:
                 std::vector<uint8_t>& out = replay_reg_scratch_[sb.index - 64];
                 out.resize(sb.size);
                 const unsigned stage = sb.index - 64;
-                if (position_only_) {
+                if (position_only_ == 3 && (stage == 1 || !proven)) {
+                    if (rc.bytes[stage] != sb.size || std::memcmp(rc.data[stage], pb, sb.size) != 0) continue;
+                    if (!replay::blend_rows_guarded(out.data(), pa, pb, sb.size)) continue;
+                } else if (position_only_) {
                     if (rc.bytes[0] != sb.size || std::memcmp(rc.data[0], pb, sb.size) != 0) return;
-                    const bool moved = position_only_ == 2
+                    const bool moved = position_only_ >= 2
                         ? replay::blend_export_rows(out.data(), pa, pb, sb.size, *rc.position_regs, *rc.live)
                         : replay::blend_position(out.data(), pa, pb, sb.size, *rc.position_regs);
                     if (!moved) return;
@@ -4966,7 +4974,8 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                                    reinterpret_cast<uintptr_t>(colors[0]), reinterpret_cast<uintptr_t>(depth),
                                    r(reg::VGT_PRIMITIVE_TYPE),
                                    uint64_t{dc.vb[0].address_hi} << 32 | dc.vb[0].address_lo, d.index_address};
-        replay_constants(dc, fnv(parts, sizeof(parts)), (depth_control & 2) != 0 && depth != nullptr, rc);
+        replay_constants(dc, fnv(parts, sizeof(parts)),
+                         position_only_ == 3 || ((depth_control & 2) != 0 && depth != nullptr), rc);
     }
     float pass_scale_x = 0, pass_scale_y = 0;
     const auto take_scale = [&](const Target* t) {

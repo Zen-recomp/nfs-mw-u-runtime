@@ -115,6 +115,22 @@ inline float row_cos_max() {
     return c;
 }
 
+// Every changed row blended halfway unless it turns, rescales or jumps too much (that row stays current):
+// for draws whose rows have no proven meaning (lighting and other full-screen passes reconstructing positions
+// with camera matrices, which must follow the in-between geometry).
+inline bool blend_rows_guarded(uint8_t* out, const uint8_t* previous, const uint8_t* current, uint32_t size) {
+    if (size % 16 || size > 4096) return false;
+    std::memcpy(out, current, size);
+    bool moved = false;
+    for (uint32_t off = 0; off < size; off += 16) {
+        if (std::memcmp(previous + off, current + off, 16) == 0) continue;
+        if (!row_blendable(previous + off, current + off, row_cos_max())) continue;
+        blend(out + off, previous + off, current + off, 16, 0.5f, false);
+        moved |= std::memcmp(out + off, current + off, 16) != 0;
+    }
+    return moved;
+}
+
 inline bool blend_export_rows(uint8_t* out, const uint8_t* previous, const uint8_t* current, uint32_t size,
                               const std::bitset<256>& rows, const std::bitset<256>& live) {
     if (size % 16 || size > 4096 || (rows >> (size / 16)).any()) return false;
