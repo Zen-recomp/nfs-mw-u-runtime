@@ -4,6 +4,8 @@
 // value and this frame's when both read as ordinary floats, else it takes this frame's.
 #pragma once
 
+#include <bit>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +58,30 @@ inline void blend(uint8_t* out, const uint8_t* previous, const uint8_t* current,
         std::memcpy(out + i, &v, 4);
     }
     if (size % 4) std::memcpy(out + size / 4 * 4, current + size / 4 * 4, size % 4);
+}
+
+// A changed coefficient rejected by the legacy numeric rules holds the whole draw at its
+// current pose. The caller binds out only on success, so partial matrices never escape.
+inline bool blend_position(uint8_t* out, const uint8_t* previous, const uint8_t* current, uint32_t size,
+                           const std::bitset<256>& rows) {
+    if (size % 16 || size > 4096 || (rows >> (size / 16)).any()) return false;
+    std::memcpy(out, current, size);
+    bool moved = false;
+    for (uint32_t row = 0; row < size / 16; ++row) {
+        if (!rows[row]) continue;
+        const uint32_t offset = row * 16;
+        for (uint32_t i = offset; i < offset + 16; i += 4) {
+            uint32_t a, b;
+            std::memcpy(&a, previous + i, 4);
+            std::memcpy(&b, current + i, 4);
+            if (!ordinary(a) || !ordinary(b)) return false;
+            const float x = std::bit_cast<float>(a), y = std::bit_cast<float>(b);
+            if (x != y && on_grid(x) && on_grid(y)) return false;
+        }
+        blend(out + offset, previous + offset, current + offset, 16, 0.5f, false);
+        moved |= std::memcmp(out + offset, current + offset, 16) != 0;
+    }
+    return moved;
 }
 
 } // namespace cafe::gpu::replay

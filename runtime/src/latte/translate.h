@@ -16,6 +16,7 @@
 
 #include "latte/program.h"
 
+#include <bitset>
 #include <cstdint>
 #include <string>
 
@@ -96,6 +97,7 @@ struct TranslatedShader {
     uint32_t texture_mask = 0;   // texture slots the shader samples
     uint32_t color_written_mask = 0; // NFS probe: 4 bits per render target the pixel shader exports to
     uint32_t shadow_mask = 0;    // slots sampled with a depth compare (SAMPLE_C*)
+    std::bitset<256> position_regs; // Metal replay: proven POS0 matrix rows, empty if unknown or unanalysed
     bool uses_registers = false; // reads the uniform register binding
     uint32_t register_count = 0; // vec4 entries read from regs.c[0..register_count-1] (256 if relative)
     uint32_t constant_bank_mask = 0; // uniform blocks (kcache banks) read

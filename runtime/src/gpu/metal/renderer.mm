@@ -29,6 +29,7 @@
 #include "gpu/replay_register_filter.h"
 #include "gpu/tiling.h"
 #include "gpu/vulkan/formats.h" // the GX2 -> format rules, shared with the Vulkan renderer
+#include "latte/position_transform.h"
 #include "latte/program.h"
 #include "latte/shader_abi.h"
 #include "latte/translate.h"
@@ -1157,6 +1158,14 @@ public:
                     std::fprintf(stderr, "nfs: replay60: recorded per frame: %.0f 3D draws, %.0f block slots, %.0f register slots; "
                                          "%.1f/frame left unblended (no close pair)\n",
                                  rb_draws3d_ / f, rb_slots_ / f, rb_reg_slots_ / f, rb_far_ / f);
+                    if (position_only_) {
+                        std::fprintf(stderr, "nfs: replay60 POSONLY: %llu VS analysed total, %llu with mask, %llu unknown, "
+                                             "%llu 3D replay draws blended / %llu held this window\n",
+                                     (unsigned long long)position_analyzed_, (unsigned long long)position_known_,
+                                     (unsigned long long)(position_analyzed_ - position_known_),
+                                     (unsigned long long)position_moved_, (unsigned long long)(position_draws_ - position_moved_));
+                        position_draws_ = position_moved_ = 0;
+                    }
                     rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
                     rb_draws3d_ = rb_slots_ = rb_reg_slots_ = 0;
@@ -2724,13 +2733,19 @@ private:
                          static_cast<unsigned long long>(program_hash), error.c_str());
             return nullptr;
         }
+        if (position_only_ && stage == Stage::kVertex) {
+            ++position_analyzed_;
+            if (env.uniform_registers && info.uses_registers)
+                info.position_regs = PositionTransformAnalysis::analyze(*p, fetch, env);
+            if (info.position_regs.any()) ++position_known_;
+        }
         const uint64_t glsl_hash = fnv(info.glsl.data(), info.glsl.size());
         // (Shared by environments that translate alike, as gpu/vulkan/draw.cpp's modules.)
         uint64_t code = glsl_hash;
         for (auto it = shaders_by_glsl_.find(code); it != shaders_by_glsl_.end(); it = shaders_by_glsl_.find(++code)) {
             const TranslatedShader& o = it->second->info;
             if (o.glsl == info.glsl && o.texture_mask == info.texture_mask && o.uses_registers == info.uses_registers &&
-                o.register_count == info.register_count) {
+                o.register_count == info.register_count && o.position_regs == info.position_regs) {
                 return entry = it->second.get();
             }
         }
@@ -3475,6 +3490,9 @@ private:
     }();
     const bool replay60_ = replay60_mode_ > 0;
     const bool replay_blend_ = replay60_mode_ == 2;
+    const bool position_only_ = replay_blend_ && option("NFS_REPLAY60_POSONLY");
+    uint64_t position_analyzed_ = 0, position_known_ = 0;
+    uint64_t position_draws_ = 0, position_moved_ = 0;
 
     // ---- NFS_REPLAY60=2 (stage B): the replay's 3D (depth-tested) draws read their constant blocks (uniform
     // blocks and buffer resources) blended halfway between the previous frame's copy and this frame's
@@ -3549,6 +3567,7 @@ private:
         const uint8_t* data[2] = {nullptr, nullptr};
         uint32_t bytes[2] = {0, 0};
         uint64_t shader[2] = {};
+        const std::bitset<256>* position_regs = nullptr;
         uint32_t color = 0, depth = 0;
     };
     std::vector<uint8_t> replay_reg_scratch_[2];
@@ -3661,12 +3680,14 @@ private:
         }
         replay_draw_ = j + 1;
         if (!blend_frame_ || !cur.draws[j].blend || match_[j] < 0 || blend_ring_[blend_ring_k_] == nil) return;
+        if (position_only_ && (!rc.position_regs || rc.position_regs->none())) return;
         const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
         const RecDraw& b = cur.draws[j];
         for (uint32_t i = 0; i < b.slot_count; ++i) {
             const RecSlot& sa = prev.slots[a.first_slot + i];
             const RecSlot& sb = cur.slots[b.first_slot + i];
             if (sa.index != sb.index || sa.size != sb.size) continue;
+            if (position_only_ && sb.index != 64) continue; // live PS, CB and resource-buffer bindings
             const uint8_t* pa = prev.data.data() + sa.offset;
             const uint8_t* pb = cur.data.data() + sb.offset;
             if (std::memcmp(pa, pb, sb.size) == 0) continue;
@@ -3674,7 +3695,13 @@ private:
                 std::vector<uint8_t>& out = replay_reg_scratch_[sb.index - 64];
                 out.resize(sb.size);
                 const unsigned stage = sb.index - 64;
-                register_filter_.apply(out.data(), pa, pb, sb.size, stage == 1, rc.shader[stage]);
+                if (position_only_) {
+                    if (rc.bytes[0] != sb.size || std::memcmp(rc.data[0], pb, sb.size) != 0) return;
+                    if (!replay::blend_position(out.data(), pa, pb, sb.size, *rc.position_regs)) return;
+                    ++position_moved_;
+                } else {
+                    register_filter_.apply(out.data(), pa, pb, sb.size, stage == 1, rc.shader[stage]);
+                }
                 if (trace_replay_frame()) trace_registers(j, static_cast<uint32_t>(match_[j]), rc, stage,
                                                          pa, pb, out.data(), sb.size);
                 (sb.index == 64 ? replay_vs_regs_ : replay_ps_regs_) = out.data();
@@ -3704,8 +3731,10 @@ private:
         }
     }
     void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
-        if (replaying_) blend_constants(dc, key, rc);
-        else record_constants(dc, key, blend, rc);
+        if (replaying_) {
+            if (position_only_ && blend) ++position_draws_;
+            blend_constants(dc, key, rc);
+        } else record_constants(dc, key, blend, rc);
     }
     // How far apart two draws' constants are: the floats' total change relative to their size (over the first
     // 1 KB of each slot), plus 1 per changed word that is not a float. The same object a frame later: small.
@@ -4853,6 +4882,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     replay_vs_regs_ = replay_ps_regs_ = nullptr;
     if (replay_blend_ && !stream_out) {
         RegConstants rc;
+        if (replaying_ && position_only_ && (depth_control & 2) && depth) rc.position_regs = &vs->info.position_regs;
         rc.shader[0] = vs->glsl_hash;
         rc.shader[1] = ps->glsl_hash;
         rc.color = colors[0] ? colors[0]->address : 0;
