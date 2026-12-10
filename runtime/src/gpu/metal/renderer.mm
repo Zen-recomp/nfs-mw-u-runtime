@@ -1146,7 +1146,10 @@ public:
                                          "%llu draw-order mismatches, %llu overflows\n",
                                  rb_scene_ ? 100.0 * rb_matched_ / rb_scene_ : 0.0, rb_blended_ / f,
                                  (unsigned long long)rb_cut_, (unsigned long long)rb_mismatch_, (unsigned long long)rb_overflow_);
+                    std::fprintf(stderr, "nfs: replay60: recorded per frame: %.0f 3D draws, %.0f block slots, %.0f register slots\n",
+                                 rb_draws3d_ / f, rb_slots_ / f, rb_reg_slots_ / f);
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
+                    rb_draws3d_ = rb_slots_ = rb_reg_slots_ = 0;
                 }
                 replay60_real_cpu_ = replay60_cpu_ = replay60_wall_ = 0;
                 replay60_count_ = 0;
@@ -3527,9 +3530,35 @@ private:
         }
         return nullptr;
     }
-    void record_constants(abi::DrawConstants& dc, uint64_t key, bool blend) {
+    // Register constants (SQ_ALU_CONSTANT, uniform-register mode) recorded as slots 64 (VS) and 65 (PS);
+    // the replay binds a blended copy (replay_vs_regs_/replay_ps_regs_) in place of the register file.
+    struct RegConstants {
+        const uint8_t* data[2] = {nullptr, nullptr};
+        uint32_t bytes[2] = {0, 0};
+    };
+    std::vector<uint8_t> replay_reg_scratch_[2];
+    const uint8_t* replay_vs_regs_ = nullptr;
+    const uint8_t* replay_ps_regs_ = nullptr;
+    uint64_t rb_slots_ = 0, rb_reg_slots_ = 0, rb_draws3d_ = 0;
+    void record_regs(FrameRec& f, RecDraw& rd, const RegConstants& rc) {
+        for (int k = 0; k < 2 && !f.overflow; ++k) {
+            if (rc.data[k] == nullptr || rc.bytes[k] == 0) continue;
+            if (f.data.size() + rc.bytes[k] > kRecordBytesMax) {
+                f.overflow = true;
+                ++rb_overflow_;
+                return;
+            }
+            const uint32_t offset = static_cast<uint32_t>(f.data.size());
+            f.data.insert(f.data.end(), rc.data[k], rc.data[k] + rc.bytes[k]);
+            f.slots.push_back({static_cast<uint8_t>(64 + k), false, offset, rc.bytes[k], 0}); // (host order)
+            ++rd.slot_count;
+            ++rb_reg_slots_;
+        }
+    }
+    void record_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
         FrameRec& f = recs_[rec_cur_];
         RecDraw rd{key, static_cast<uint32_t>(f.slots.size()), 0, blend};
+        if (blend) ++rb_draws3d_;
         for (uint32_t s = 0; blend && !f.overflow && s < 64; ++s) {
             const abi::Buffer& b = *dc_slot(dc, s);
             if (b.size == 0 || b.size > kRecordSlotMax) continue;
@@ -3554,7 +3583,9 @@ private:
             }
             f.slots.push_back({static_cast<uint8_t>(s), snap.swapped, snap.offset, b.size, static_cast<uint32_t>(device & 15)});
             ++rd.slot_count;
+            ++rb_slots_;
         }
+        if (blend) record_regs(f, rd, rc);
         f.draws.push_back(rd);
     }
     void blend_constants(abi::DrawConstants& dc, uint64_t key) {
@@ -3584,6 +3615,14 @@ private:
             const uint8_t* pa = prev.data.data() + sa.offset;
             const uint8_t* pb = cur.data.data() + sb.offset;
             if (std::memcmp(pa, pb, sb.size) == 0) continue;
+            if (sb.index >= 64) { // register constants: a CPU copy, bound with setVertexBytes/setFragmentBytes
+                std::vector<uint8_t>& out = replay_reg_scratch_[sb.index - 64];
+                out.resize(sb.size);
+                replay::blend(out.data(), pa, pb, sb.size, 0.5f, false);
+                (sb.index == 64 ? replay_vs_regs_ : replay_ps_regs_) = out.data();
+                ++rb_blended_;
+                continue;
+            }
             const uint64_t bk = uint64_t{sa.offset} << 32 | sb.offset;
             uint32_t at;
             if (auto it = blended_.find(bk); it != blended_.end()) {
@@ -3606,9 +3645,9 @@ private:
             ++rb_blended_;
         }
     }
-    void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend) {
+    void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
         if (replaying_) blend_constants(dc, key);
-        else record_constants(dc, key, blend);
+        else record_constants(dc, key, blend, rc);
     }
     // At the replay's start: the ring it blends into, and this frame's 3D draws paired with the previous frame's.
     void start_blend_replay() {
@@ -4681,11 +4720,21 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     dc.start_instance = r(reg::SQ_VTX_START_INST_LOC);
     dc.step_rate[0] = r(reg::VGT_INSTANCE_STEP_RATE_0);
     dc.step_rate[1] = r(reg::VGT_INSTANCE_STEP_RATE_0 + 4);
+    replay_vs_regs_ = replay_ps_regs_ = nullptr;
     if (replay_blend_ && !stream_out) {
+        RegConstants rc;
+        if (vs->info.uses_registers) {
+            rc.data[0] = reinterpret_cast<const uint8_t*>(&regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2]);
+            rc.bytes[0] = (vs->info.register_count > 0 ? vs->info.register_count : 256u) * 16;
+        }
+        if (ps->info.uses_registers && !rasterizer_discard) {
+            rc.data[1] = reinterpret_cast<const uint8_t*>(&regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2]);
+            rc.bytes[1] = (ps->info.register_count > 0 ? ps->info.register_count : 256u) * 16;
+        }
         const uint64_t parts[6] = {reinterpret_cast<uintptr_t>(vs), reinterpret_cast<uintptr_t>(ps), d.count,
                                    reinterpret_cast<uintptr_t>(colors[0]), reinterpret_cast<uintptr_t>(depth),
                                    r(reg::VGT_PRIMITIVE_TYPE)};
-        replay_constants(dc, fnv(parts, sizeof(parts)), (depth_control & 2) != 0 && depth != nullptr);
+        replay_constants(dc, fnv(parts, sizeof(parts)), (depth_control & 2) != 0 && depth != nullptr, rc);
     }
     float pass_scale_x = 0, pass_scale_y = 0;
     const auto take_scale = [&](const Target* t) {
@@ -4975,11 +5024,13 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if (!rasterizer_discard) [e setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
     if (vs->info.uses_registers) {
         const uint32_t count = vs->info.register_count > 0 ? vs->info.register_count : 256u;
-        [e setVertexBytes:&regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2] length:count * 16 atIndex:1];
+        const void* vs_regs = replay_vs_regs_ ? static_cast<const void*>(replay_vs_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2];
+        [e setVertexBytes:vs_regs length:count * 16 atIndex:1];
     }
     if (ps->info.uses_registers && !rasterizer_discard) {
         const uint32_t count = ps->info.register_count > 0 ? ps->info.register_count : 256u;
-        [e setFragmentBytes:&regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2] length:count * 16 atIndex:1];
+        const void* ps_regs = replay_ps_regs_ ? static_cast<const void*>(replay_ps_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2];
+        [e setFragmentBytes:ps_regs length:count * 16 atIndex:1];
     }
     for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
         if (vs->info.texture_mask & (1u << slot)) {
