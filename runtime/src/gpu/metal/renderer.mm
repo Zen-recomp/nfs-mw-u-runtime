@@ -67,6 +67,7 @@ NfsCameraSnapshot nfs_camera_latest();
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <time.h> // (clock_gettime: NFS_REPLAY60 timing)
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1001,6 +1002,22 @@ public:
     }
 
     void copy_to_scan_buffer(const gx2::ColorBuffer& buffer, uint32_t scan_target) override {
+        if (replaying_) {
+            // NFS_REPLAY60: the replay's TV image goes to replay_scan_ (shown before the real frame's);
+            // the real frame's scan buffer and its present bookkeeping stay as the real frame left them.
+            if (scan_target == gx2::kScanDrc) return;
+            const bool keep_new = new_tv_scan_, keep_pre = pre_hud_scan_valid_;
+            std::swap(scan_[0], replay_scan_);
+            copy_to_scan_now(buffer, scan_target);
+            std::swap(scan_[0], replay_scan_);
+            new_tv_scan_ = keep_new;
+            pre_hud_scan_valid_ = keep_pre;
+            replay_scan_valid_ = replay_scan_ != nil;
+            return;
+        }
+        copy_to_scan_now(buffer, scan_target);
+    }
+    void copy_to_scan_now(const gx2::ColorBuffer& buffer, uint32_t scan_target) {
         const int index = scan_target == gx2::kScanDrc ? 1 : 0;
         Target* t = color_target(buffer);
         if (t == nullptr) return;
@@ -1070,7 +1087,12 @@ public:
     }
 
     void swap() override {
-        present();
+        if (replay60_) {
+            replay60_real_cpu_ += thread_cpu_seconds() - replay60_frame_start_;
+            present_pending_ = true; // (frame_shown: the replay's image first, then this one)
+        } else {
+            present();
+        }
         tv_scene_written_ = false;
         tv_active_ = nullptr;
         pre_hud_valid_ = false;
@@ -1112,6 +1134,15 @@ public:
                              present_wait_[4] * 1000 / real_presents_, 10);
             }
             for (double& w : present_wait_) w = 0;
+            if (replay60_) {
+                const double f = std::max<uint64_t>(frames_, 1);
+                std::fprintf(stderr, "nfs: replay60: command processor per title frame: real %.2f ms CPU, replay %.2f ms CPU "
+                                     "(%.2f ms wall); %llu replays, %llu shown with a replay image in %.1f s\n",
+                             replay60_real_cpu_ * 1000 / f, replay60_cpu_ * 1000 / f, replay60_wall_ * 1000 / f,
+                             (unsigned long long)replay60_count_, (unsigned long long)extra_presents_, t - window_start_);
+                replay60_real_cpu_ = replay60_cpu_ = replay60_wall_ = 0;
+                replay60_count_ = 0;
+            }
             real_presents_ = extra_presents_ = 0;
             missing_camera_ = missing_depth_ = hud_frames_ = nohud_frames_ = 0;
             if ((copy_alias_ || shadow_atlas_on_) && std::getenv("NFS_METAL_PASS_STATS")) {
@@ -1184,7 +1215,7 @@ public:
     // NFS clears its G-buffer, light buffers and shadow maps with DMA fills, not GX2 clears: the targets a fill
     // covers take its value, in command order (gpu/vulkan/targets.cpp dma_fill).
     void dma_fill(uint32_t address, uint32_t value, uint32_t size) override {
-        note_cpu_write(address, size, false);
+        if (!replaying_) note_cpu_write(address, size, false); // (a replay's fills change no guest memory)
         static const bool off = std::getenv("NFS_METAL_NO_DMA_CLEAR") != nullptr;
         if (off) return;
         const uint64_t end = uint64_t{address} + size;
@@ -1715,6 +1746,7 @@ private:
     uint64_t write_back_count_ = 0;
 
     void note_written(Target* t) {
+        if (replaying_) return; // (NFS_REPLAY60: the game sees the real frame's results only)
         if (t->write_back && !t->write_back_queued) {
             t->write_back_queued = true;
             write_back_queue_.push_back(t);
@@ -3400,6 +3432,67 @@ private:
         return f;
     }
     id<MTLTexture> tv_values_ = nil, pre_hud_values_ = nil;
+
+    // ---- NFS_REPLAY60=1 (measuring, off by default): every title frame is rendered a second time from the
+    // command processor's frame log (command_processor.cpp replay_frame), the replay's image shown first and
+    // the real one 1/60 s later. Stage A of "title at 30, render at 60": the replay uses this frame's constants
+    // as they are (no blending yet), so it measures whether a second render fits on the CPU and GPU. Nothing
+    // the title can see changes: no write-backs, no guest-memory bookkeeping, no stream-out, no DRC image.
+    const bool replay60_ = [this] {
+        const char* e = std::getenv("NFS_REPLAY60");
+        const bool on = e && e[0] == '1';
+        if (on && interp_requested_) {
+            std::fprintf(stderr, "nfs: replay60: off (NFS_METALFX_INTERP is on; use one of them)\n");
+            return false;
+        }
+        if (on) std::fprintf(stderr, "nfs: replay60: every title frame rendered twice (measuring, no blending)\n");
+        return on;
+    }();
+    bool replaying_ = false;
+    bool present_pending_ = false;
+    id<MTLTexture> replay_scan_ = nil, replay_values_ = nil;
+    bool replay_scan_valid_ = false;
+    double replay60_frame_start_ = 0, replay60_real_cpu_ = 0, replay60_cpu_ = 0, replay60_wall_ = 0;
+    double replay60_t0_ = 0, replay60_w0_ = 0;
+    uint64_t replay60_count_ = 0;
+    static double thread_cpu_seconds() {
+        timespec ts{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return ts.tv_sec + ts.tv_nsec * 1e-9;
+    }
+
+public:
+    uint32_t frames_per_frame() const override { return replay60_ ? 2 : 1; }
+    bool want_replays() override { return replay60_; }
+    void begin_replay(uint32_t n) override {
+        if (!replay60_ || n == 0) return;
+        copy_write_backs(); // (the real frame's results reach guest memory before the replay draws over them)
+        replaying_ = true;
+        replay_scan_valid_ = false;
+        replay60_t0_ = thread_cpu_seconds();
+        replay60_w0_ = now_seconds();
+    }
+    void end_replay() override {
+        if (!replaying_) return;
+        replaying_ = false;
+        // What the replay's draws set up belongs to no frame: the next real frame starts as after swap().
+        tv_scene_written_ = false;
+        tv_active_ = nullptr;
+        pre_hud_valid_ = false;
+        frame_growth_.clear();
+        last_logical_ = {};
+        replay60_cpu_ += thread_cpu_seconds() - replay60_t0_;
+        replay60_wall_ += now_seconds() - replay60_w0_;
+        ++replay60_count_;
+    }
+    void frame_shown() override {
+        if (present_pending_) {
+            present_pending_ = false;
+            present();
+        }
+        replay60_frame_start_ = thread_cpu_seconds();
+    }
+private:
     static id<MTLTexture> display_values(id<MTLTexture> src, __strong id<MTLTexture>& view) {
         if (!src || display_format(src.pixelFormat) == src.pixelFormat) {
             view = nil;
@@ -3674,6 +3767,8 @@ private:
         }
         id<MTLTexture> extra = nil;
         const double hz = host::window_refresh_rate();
+        if (replay60_ && replay_scan_valid_ && fresh_scan && scan_[0]) extra = display_values(replay_scan_, replay_values_);
+        replay_scan_valid_ = false;
         if (interp_requested_ && fresh_scan && scan_[0]) {
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
             if (@available(macOS 26.0, *)) {
@@ -4075,6 +4170,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     }
     const bool rasterizer_discard = (r(reg::PA_CL_CLIP_CNTL) >> 22) & 1;
     const bool stream_out = r(reg::VGT_STRMOUT_EN) & 1;
+    if (stream_out && replaying_) return; // (NFS_REPLAY60: stream-out writes guest memory; later draws read the real frame's)
     if (color_count == 0 && depth == nullptr && !stream_out) return;
 
     const bool only_cube = cube_interval_ >= 2 && color_count > 0 &&

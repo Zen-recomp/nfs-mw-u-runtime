@@ -192,6 +192,28 @@ if(TTT2_GENERATED_DIR)
     endif()
 endif()
 
+# Profile-guided optimisation (macOS/clang, opt-in, for measuring): NFS_PGO=generate builds an
+# instrumented game that writes LLVM_PROFILE_FILE (default default.profraw) every 30 s and on SIGTERM
+# (runtime/src/nfs_pgo.cpp); merge with `xcrun llvm-profdata merge -o nfs.profdata *.profraw`,
+# then NFS_PGO=/path/nfs.profdata builds with the profile. Empty (default): no change.
+set(NFS_PGO "" CACHE STRING "PGO: 'generate', or the path of a merged .profdata")
+if(NFS_PGO AND TARGET ttt2)
+    if(NFS_PGO STREQUAL "generate")
+        set(NFS_PGO_FLAGS -fprofile-instr-generate)
+        target_link_options(ttt2 PRIVATE -fprofile-instr-generate)
+        target_compile_definitions(ttt2 PRIVATE NFS_PGO_GENERATE)
+    else()
+        set(NFS_PGO_FLAGS -fprofile-instr-use=${NFS_PGO} -Wno-profile-instr-out-of-date
+            -Wno-profile-instr-unprofiled -Wno-profile-instr-missing)
+    endif()
+    foreach(t ttt2_generated cafe_runtime cafe_latte cafe_title ttt2)
+        if(TARGET ${t})
+            target_compile_options(${t} PRIVATE ${NFS_PGO_FLAGS})
+        endif()
+    endforeach()
+    message(STATUS "NFS_PGO: ${NFS_PGO}")
+endif()
+
 # The players' launcher (launcher/): builds the game program on the player's
 # PC from their .wua, installs it and adds Tekken 7's characters.
 if(NOT APPLE) # (the players' launcher is Linux/Windows; the macOS NFS port runs ttt2 directly)
