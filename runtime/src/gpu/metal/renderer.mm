@@ -1146,8 +1146,10 @@ public:
                                          "%llu draw-order mismatches, %llu overflows\n",
                                  rb_scene_ ? 100.0 * rb_matched_ / rb_scene_ : 0.0, rb_blended_ / f,
                                  (unsigned long long)rb_cut_, (unsigned long long)rb_mismatch_, (unsigned long long)rb_overflow_);
-                    std::fprintf(stderr, "nfs: replay60: recorded per frame: %.0f 3D draws, %.0f block slots, %.0f register slots\n",
-                                 rb_draws3d_ / f, rb_slots_ / f, rb_reg_slots_ / f);
+                    std::fprintf(stderr, "nfs: replay60: recorded per frame: %.0f 3D draws, %.0f block slots, %.0f register slots; "
+                                         "%.1f/frame left unblended (no close pair)\n",
+                                 rb_draws3d_ / f, rb_slots_ / f, rb_reg_slots_ / f, rb_far_ / f);
+                    rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
                     rb_draws3d_ = rb_slots_ = rb_reg_slots_ = 0;
                 }
@@ -3649,6 +3651,43 @@ private:
         if (replaying_) blend_constants(dc, key);
         else record_constants(dc, key, blend, rc);
     }
+    // How far apart two draws' constants are: the floats' total change relative to their size (over the first
+    // 1 KB of each slot), plus 1 per changed word that is not a float. The same object a frame later: small.
+    static constexpr float kPairDistanceMax = 0.35f;
+    uint64_t rb_far_ = 0;
+    static float constants_distance(const FrameRec& pf, const RecDraw& a, const FrameRec& cf, const RecDraw& b) {
+        double change = 0, size = 1e-6;
+        uint32_t odd = 0;
+        for (uint32_t k = 0; k < b.slot_count; ++k) {
+            const RecSlot& sa = pf.slots[a.first_slot + k];
+            const RecSlot& sb = cf.slots[b.first_slot + k];
+            if (sa.index != sb.index || sa.size != sb.size) return 1e30f;
+            const uint8_t* pa = pf.data.data() + sa.offset;
+            const uint8_t* pb = cf.data.data() + sb.offset;
+            const uint32_t n = std::min<uint32_t>(sb.size, 1024);
+            for (uint32_t w = 0; w + 4 <= n; w += 4) {
+                uint32_t x, y;
+                std::memcpy(&x, pa + w, 4);
+                std::memcpy(&y, pb + w, 4);
+                if (sb.swapped) {
+                    x = __builtin_bswap32(x);
+                    y = __builtin_bswap32(y);
+                }
+                if (x == y) {
+                    if (replay::ordinary(y)) size += std::fabs(std::bit_cast<float>(y));
+                    continue;
+                }
+                if (!replay::ordinary(x) || !replay::ordinary(y)) {
+                    ++odd;
+                    continue;
+                }
+                const float fx = std::bit_cast<float>(x), fy = std::bit_cast<float>(y);
+                change += std::fabs(fy - fx);
+                size += std::fabs(fy);
+            }
+        }
+        return static_cast<float>(change / size) + static_cast<float>(odd);
+    }
     // At the replay's start: the ring it blends into, and this frame's 3D draws paired with the previous frame's.
     void start_blend_replay() {
         replay_draw_ = 0;
@@ -3670,17 +3709,39 @@ private:
         for (uint32_t i = 0; i < prev.draws.size(); ++i) {
             if (prev.draws[i].blend) by_key[prev.draws[i].key].push_back(i);
         }
-        std::unordered_map<uint64_t, uint32_t> used;
+        // Each 3D draw pairs with the NEAREST unused previous draw of its key (around its place in order), and
+        // only when its constants are close: objects the game adds or drops between frames shift the order, and
+        // pairing two different objects puts one halfway to the other (a stray block on the road, 2026-12-10).
+        std::unordered_map<uint64_t, uint32_t> next; // per key: where in order the next pairing is expected
+        std::vector<uint8_t> taken(prev.draws.size(), 0);
         uint32_t scene = 0, matched = 0;
         for (uint32_t i = 0; i < cur.draws.size(); ++i) {
             if (!cur.draws[i].blend) continue;
             ++scene;
             const auto it = by_key.find(cur.draws[i].key);
             if (it == by_key.end()) continue;
-            uint32_t& u = used[cur.draws[i].key];
-            if (u >= it->second.size()) continue;
-            const uint32_t m = it->second[u++];
-            if (prev.draws[m].slot_count != cur.draws[i].slot_count) continue;
+            const std::vector<uint32_t>& list = it->second;
+            uint32_t& u = next[cur.draws[i].key];
+            const uint32_t lo = u > 8 ? u - 8 : 0, hi = std::min<uint32_t>(static_cast<uint32_t>(list.size()), u + 9);
+            float best = 1e30f;
+            uint32_t best_pos = UINT32_MAX;
+            for (uint32_t pos = lo; pos < hi; ++pos) {
+                const uint32_t m = list[pos];
+                if (taken[m] || prev.draws[m].slot_count != cur.draws[i].slot_count) continue;
+                const float d = constants_distance(prev, prev.draws[m], cur, cur.draws[i]);
+                if (d < best) {
+                    best = d;
+                    best_pos = pos;
+                }
+            }
+            if (best_pos == UINT32_MAX) continue;
+            u = best_pos + 1;
+            if (best > kPairDistanceMax) {
+                ++rb_far_;
+                continue;
+            }
+            const uint32_t m = list[best_pos];
+            taken[m] = 1;
             match_[i] = static_cast<int32_t>(m);
             ++matched;
         }
