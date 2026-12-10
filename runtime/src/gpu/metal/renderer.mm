@@ -26,7 +26,7 @@
 
 #include "gpu/backend.h"
 #include "gpu/latte.h"
-#include "gpu/replay_blend.h"
+#include "gpu/replay_register_filter.h"
 #include "gpu/tiling.h"
 #include "gpu/vulkan/formats.h" // the GX2 -> format rules, shared with the Vulkan renderer
 #include "latte/program.h"
@@ -931,6 +931,7 @@ public:
         if (hidden_drc(t) || (t->cube_face && reuse_cube(t))) return;
         if (pass_uses(t)) end_pass("clear");
         t->pending_clear = true;
+        if (trace_replay_frame()) trace_op("color-clear", 0, t->address);
         t->clear_color = MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
         t->written = ++events_;
         note_written(t);
@@ -944,6 +945,7 @@ public:
         const bool d = (flags & 1) != 0, s = (flags & 2) != 0 && has_stencil(t->texture.pixelFormat);
         if (!d && !s) return;
         if (t->cube_depth && !t->shared_depth && reuse_cube(t)) return;
+        if (trace_replay_frame()) trace_op("depth-clear", 0, t->address, flags);
         if (pass_uses(t)) end_pass();
         t->pending_clear = true;
         if (d) {
@@ -962,6 +964,7 @@ public:
     void copy_surface(const gx2::Surface& src, uint32_t src_level, uint32_t src_slice, const gx2::Surface& dst,
                       uint32_t dst_level, uint32_t dst_slice) override {
         ++copies_;
+        if (trace_replay_frame()) trace_op("copy-request", view_address(src, src_level), view_address(dst, dst_level));
         uint32_t sb, ss, si, db, ds, di;
         surface_level_registers(src, src_level, sb, ss, si);
         surface_level_registers(dst, dst_level, db, ds, di);
@@ -983,15 +986,19 @@ public:
     }
     void resolve_color(const gx2::ColorBuffer& src, const gx2::Surface& dst, uint32_t dst_level, uint32_t) override {
         ++copies_;
+        if (trace_replay_frame()) trace_op("resolve-request", view_address(src.surface, src.view_mip), view_address(dst, dst_level));
         Target* from = color_target(src);
         if (from == nullptr) return;
         uint32_t db, ds, di;
         surface_level_registers(dst, dst_level, db, ds, di);
         if (Target* to = color_target(db, ds, di)) copy_target_region(*from, *to, src.surface.width, src.surface.height, "resolve_color");
     }
-    void expand_depth(const gx2::DepthBuffer&) override {}
+    void expand_depth(const gx2::DepthBuffer& src) override {
+        if (trace_replay_frame()) trace_op("expand-noop", view_address(src.surface, src.view_mip), 0);
+    }
     void convert_depth(const gx2::DepthBuffer& src, const gx2::Surface& dst, uint32_t dst_level, uint32_t) override {
         ++copies_;
+        if (trace_replay_frame()) trace_op("convert-request", view_address(src.surface, src.view_mip), view_address(dst, dst_level));
         Target* from = depth_target(src);
         if (from == nullptr) return;
         const gx2::SurfaceInfo li = gx2::surface_info(dst, dst_level);
@@ -1003,6 +1010,7 @@ public:
     }
 
     void copy_to_scan_buffer(const gx2::ColorBuffer& buffer, uint32_t scan_target) override {
+        if (trace_replay_frame()) trace_op("scan-request", view_address(buffer.surface, buffer.view_mip), 0, scan_target);
         if (replaying_) {
             // NFS_REPLAY60: the replay's TV image goes to replay_scan_ (shown before the real frame's);
             // the real frame's scan buffer and its present bookkeeping stay as the real frame left them.
@@ -1228,6 +1236,7 @@ public:
     // NFS clears its G-buffer, light buffers and shadow maps with DMA fills, not GX2 clears: the targets a fill
     // covers take its value, in command order (gpu/vulkan/targets.cpp dma_fill).
     void dma_fill(uint32_t address, uint32_t value, uint32_t size) override {
+        if (trace_replay_frame()) trace_op("dma-request", 0, address, size);
         if (!replaying_) note_cpu_write(address, size, false); // (a replay's fills change no guest memory)
         static const bool off = std::getenv("NFS_METAL_NO_DMA_CLEAR") != nullptr;
         if (off) return;
@@ -1308,6 +1317,7 @@ public:
             }
             t->written = ++events_;
             note_written(t);
+            if (trace_replay_frame()) trace_op("dma-target-clear", 0, t->address, value);
             ++dma_clears_;
         }
     }
@@ -1935,6 +1945,7 @@ private:
             copy_rectangle(from, 0, dst.texture, 0, w, h, "target copy");
         }
         dst.written = ++events_;
+        if (trace_replay_frame()) trace_op(op, src.address, dst.address, share);
         note_written(&dst);
     }
 
@@ -3537,6 +3548,8 @@ private:
     struct RegConstants {
         const uint8_t* data[2] = {nullptr, nullptr};
         uint32_t bytes[2] = {0, 0};
+        uint64_t shader[2] = {};
+        uint32_t color = 0, depth = 0;
     };
     std::vector<uint8_t> replay_reg_scratch_[2];
     const uint8_t* replay_vs_regs_ = nullptr;
@@ -3595,7 +3608,42 @@ private:
         if (blend) record_regs(f, rd, rc);
         f.draws.push_back(rd);
     }
-    void blend_constants(abi::DrawConstants& dc, uint64_t key) {
+    const replay::RegisterFilter register_filter_{replay_blend_ ? std::getenv("NFS_REPLAY60_REGS") : nullptr};
+    const uint64_t replay_trace_frame_ = [] {
+        const char* s = std::getenv("NFS_REPLAY60_TRACE_FRAME");
+        return s ? std::strtoull(s, nullptr, 10) : 0ull;
+    }();
+    bool trace_replay_frame() const {
+        // present() dumps after swap() has advanced the counter. begin_replay() rewinds it for draws.
+        return replay60_ && replay_trace_frame_ == frame_number_ + 1;
+    }
+    void trace_op(const char* op, uint32_t src, uint32_t dst, uint32_t detail = 0) const {
+        std::fprintf(stderr, "r60op f=%llu %s %s src=%08x dst=%08x detail=%u\n",
+                     (unsigned long long)replay_trace_frame_, replaying_ ? "replay" : "real", op, src, dst, detail);
+    }
+    // One line per contiguous run of changed vec4s with the same outcome. Sample a changed lane.
+    static void trace_registers(uint32_t draw, uint32_t previous, const RegConstants& rc, unsigned stage,
+                                const uint8_t* a, const uint8_t* b, const uint8_t* out, uint32_t bytes) {
+        for (uint32_t i = 0; i < bytes / 16;) {
+            const uint32_t start = i++;
+            if (!std::memcmp(a + start * 16, b + start * 16, 16)) continue;
+            const bool moved = std::memcmp(b + start * 16, out + start * 16, 16) != 0;
+            while (i < bytes / 16 && std::memcmp(a + i * 16, b + i * 16, 16) &&
+                   (std::memcmp(b + i * 16, out + i * 16, 16) != 0) == moved) ++i;
+            const uint8_t* different = moved ? out : a;
+            uint32_t offset = start * 16;
+            while (!std::memcmp(different + offset, b + offset, 4)) offset += 4;
+            uint32_t x, y, v;
+            std::memcpy(&x, a + offset, 4);
+            std::memcpy(&y, b + offset, 4);
+            std::memcpy(&v, out + offset, 4);
+            std::fprintf(stderr, "r60reg draw=%u prev=%u rt=%08x z=%08x %s=%016llx regs=%u-%u %s lane=%u prev/cur/out=%08x/%08x/%08x\n",
+                         draw, previous, rc.color, rc.depth, stage ? "ps" : "vs",
+                         (unsigned long long)rc.shader[stage], start, i - 1, moved ? "moved" : "current",
+                         (offset / 4) % 4, x, y, v);
+        }
+    }
+    void blend_constants(abi::DrawConstants& dc, uint64_t key, const RegConstants& rc) {
         const FrameRec& cur = recs_[rec_cur_];
         const FrameRec& prev = recs_[rec_cur_ ^ 1];
         uint32_t j = replay_draw_;
@@ -3625,7 +3673,10 @@ private:
             if (sb.index >= 64) { // register constants: a CPU copy, bound with setVertexBytes/setFragmentBytes
                 std::vector<uint8_t>& out = replay_reg_scratch_[sb.index - 64];
                 out.resize(sb.size);
-                replay::blend(out.data(), pa, pb, sb.size, 0.5f, false);
+                const unsigned stage = sb.index - 64;
+                register_filter_.apply(out.data(), pa, pb, sb.size, stage == 1, rc.shader[stage]);
+                if (trace_replay_frame()) trace_registers(j, static_cast<uint32_t>(match_[j]), rc, stage,
+                                                         pa, pb, out.data(), sb.size);
                 (sb.index == 64 ? replay_vs_regs_ : replay_ps_regs_) = out.data();
                 ++rb_blended_;
                 continue;
@@ -3653,7 +3704,7 @@ private:
         }
     }
     void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
-        if (replaying_) blend_constants(dc, key);
+        if (replaying_) blend_constants(dc, key, rc);
         else record_constants(dc, key, blend, rc);
     }
     // How far apart two draws' constants are: the floats' total change relative to their size (over the first
@@ -4498,6 +4549,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     }
     const bool rasterizer_discard = (r(reg::PA_CL_CLIP_CNTL) >> 22) & 1;
     const bool stream_out = r(reg::VGT_STRMOUT_EN) & 1;
+    if (stream_out && trace_replay_frame()) {
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t base = r(reg::VGT_STRMOUT_BUFFER_BASE_0 + i * 16) << 8;
+            if (base) trace_op(replaying_ ? "stream-out-skipped" : "stream-out-request", 0, base, i);
+        }
+    }
     if (stream_out && replaying_) return; // (NFS_REPLAY60: stream-out writes guest memory; later draws read the real frame's)
     if (color_count == 0 && depth == nullptr && !stream_out) return;
 
@@ -4593,6 +4650,13 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             const bool compare = (s->info.shadow_mask >> slot) & 1;
             const bool valid = (words[6] >> 30) == (resource::kTypeValidTexture >> 30);
             const Texture* t = valid ? texture(words) : nullptr;
+            if (trace_replay_frame() && t && t->source) {
+                std::fprintf(stderr, "r60read %s %s=%016llx slot=%u src=%08x written=%llu loaded=%llu rt=%08x z=%08x ztest=%u count=%u\n",
+                             replaying_ ? "replay" : "real", resource_base == resource::kVsTexture ? "vs" : "ps",
+                             (unsigned long long)s->glsl_hash, slot, t->source->address,
+                             (unsigned long long)t->source->written, (unsigned long long)t->loaded,
+                             colors[0] ? colors[0]->address : 0u, depth ? depth->address : 0u, (depth_control >> 1) & 1u, d.count);
+            }
             if (static const bool trace = std::getenv("NFS_METAL_TRACE_SHADOW") != nullptr; trace && compare) {
                 static std::vector<uint64_t> seen;
                 const Resource rr = decode_resource(words);
@@ -4789,6 +4853,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     replay_vs_regs_ = replay_ps_regs_ = nullptr;
     if (replay_blend_ && !stream_out) {
         RegConstants rc;
+        rc.shader[0] = vs->glsl_hash;
+        rc.shader[1] = ps->glsl_hash;
+        rc.color = colors[0] ? colors[0]->address : 0;
+        rc.depth = depth ? depth->address : 0;
         if (vs->info.uses_registers) {
             rc.data[0] = reinterpret_cast<const uint8_t*>(&regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2]);
             rc.bytes[0] = (vs->info.register_count > 0 ? vs->info.register_count : 256u) * 16;
@@ -5231,6 +5299,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if (stream_out) stream_out_pending_ = true;
 
     const uint64_t now = ++events_;
+    if (trace_replay_frame()) {
+        std::fprintf(stderr, "r60draw %s serial=%llu vs=%016llx ps=%016llx rt=%08x mask=%x z=%08x dc=%x count=%u\n",
+                     replaying_ ? "replay" : "real", (unsigned long long)now, (unsigned long long)vs->glsl_hash,
+                     (unsigned long long)ps->glsl_hash, colors[0] ? colors[0]->address : 0u, target_mask,
+                     depth ? depth->address : 0u, depth_control, d.count);
+    }
     for (uint32_t i = 0; i < color_count; ++i) {
         if (colors[i] && ((target_mask >> (4 * i)) & 0xF) != 0) {
             colors[i]->ever_drawn = true;
