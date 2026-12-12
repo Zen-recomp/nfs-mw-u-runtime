@@ -4151,16 +4151,84 @@ private:
     };
     std::unordered_map<std::array<uint8_t, 16>, std::array<uint8_t, 16>, RowHash> row_out_;
     uint64_t sel_row_shared_ = 0;
+    // (2026-12-13 tester: "first draw decides" froze whole cars at tick B — a car's first pass is often one that
+    // cannot pair. Now the frame's blended rows are worked out BEFORE the replay (build_row_cache) and any pass
+    // that left such a row at this tick takes the blended value: blended wins.)
     void share_rows(const uint8_t* cur, uint32_t size, std::vector<uint8_t>& out) {
+        if (row_out_.empty()) return;
         for (uint32_t off = 64; off + 16 <= size; off += 16) {
-            if (shared_rows_.count(row_key(off, cur + off))) continue; // (scene settings: always this tick's)
-            std::array<uint8_t, 16> k, v;
+            if (std::memcmp(out.data() + off, cur + off, 16) != 0) continue; // (this draw moved it itself)
+            std::array<uint8_t, 16> k;
             std::memcpy(k.data(), cur + off, 16);
-            std::memcpy(v.data(), out.data() + off, 16);
-            auto [it, fresh] = row_out_.try_emplace(k, v);
-            if (!fresh && it->second != v) {
+            if (auto it = row_out_.find(k); it != row_out_.end()) {
                 std::memcpy(out.data() + off, it->second.data(), 16);
                 ++sel_row_shared_;
+            }
+        }
+    }
+    // One object decision (shared by select_constants and build_row_cache): which rows of pb blend toward pa.
+    // Returns false when the object stays as this tick has it.
+    bool object_rows(const uint8_t* pa, const uint8_t* pb, uint32_t size, uint8_t* out, bool count) {
+        if (std::memcmp(pa, cam_prev_.data(), 64) != 0) return false; // (not under the TV camera last tick)
+        if (std::memcmp(pa + 64, pb + 64, size - 64) == 0) return false; // (a still object)
+        // Rigid props (8/9-row banks: trees, lamps, signs) never blend: they do not move, and when detail levels
+        // swap at speed the draw order shifts and they pair with a NEIGHBOUR (tester: trees jump out of place).
+        if (size <= 9 * 16) {
+            if (count) ++sel_prop_;
+            return false;
+        }
+        if (cam_state_ == 2 && previous_objects_.count(fnv(pb + 64, size - 64) ^ size)) {
+            if (count) ++sel_prop_;
+            return false;
+        }
+        uint32_t changed = 0, near = 0;
+        for (uint32_t off = 64; off < size; off += 16) {
+            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off))) continue;
+            ++changed;
+            near += replay::row_close(pa + off, pb + off);
+        }
+        if (!changed) {
+            if (count) ++sel_shared_;
+            return false;
+        }
+        if (size < 24 * 16 && near * 4 < changed * 3) { // (skinned banks, 24+ rows, blend row by row)
+            if (count) ++sel_obj_far_;
+            return false;
+        }
+        bool moved = false;
+        for (uint32_t off = 64; off < size; off += 16) {
+            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off)) ||
+                !replay::row_close(pa + off, pb + off) || !replay::row_blendable(pa + off, pb + off, replay::row_cos_max())) continue;
+            for (int w = 0; w < 4; ++w) {
+                float x, y;
+                std::memcpy(&x, pa + off + w * 4, 4);
+                std::memcpy(&y, pb + off + w * 4, 4);
+                const float v = x + (y - x) * 0.5f;
+                std::memcpy(out + off + w * 4, &v, 4);
+            }
+            moved = true;
+        }
+        if (moved && count) ++sel_obj_;
+        return moved;
+    }
+    void build_row_cache(const FrameRec& prev, const FrameRec& cur) {
+        row_out_.clear();
+        if (!objects_on() || !cam_state_ || !blend_frame_) return;
+        std::vector<uint8_t> tmp;
+        for (uint32_t j = 0; j < cur.draws.size(); ++j) {
+            if (match_[j] < 0 || wheel_out_.count(j)) continue;
+            uint32_t sb = 0, sa = 0;
+            const uint8_t* pb = vs_bank(cur, cur.draws[j], sb);
+            const uint8_t* pa = vs_bank(prev, prev.draws[static_cast<uint32_t>(match_[j])], sa);
+            if (!pb || !pa || sa != sb || sb <= 64 || sb > 4096 || std::memcmp(pb, cam_cur_.data(), 64)) continue;
+            tmp.assign(pb, pb + sb);
+            if (!object_rows(pa, pb, sb, tmp.data(), false)) continue;
+            for (uint32_t off = 64; off < sb; off += 16) {
+                if (!std::memcmp(tmp.data() + off, pb + off, 16)) continue;
+                std::array<uint8_t, 16> k, v;
+                std::memcpy(k.data(), pb + off, 16);
+                std::memcpy(v.data(), tmp.data() + off, 16);
+                row_out_.try_emplace(k, v);
             }
         }
     }
@@ -4263,54 +4331,7 @@ private:
             size = sb.size;
         }
         if (!pa || size != rc.bytes[0] || std::memcmp(pb, rc.data[0], size) != 0) return;
-        if (std::memcmp(pa, cam_prev_.data(), 64) != 0) return; // (the pair was not under the TV camera last frame)
-        if (std::memcmp(pa + 64, pb + 64, size - 64) == 0) return; // (a still object)
-        if (cam_state_ == 2 && resolve_on()) {
-            std::array<uint8_t, 64> t;
-            if ((prop_transform(pb, size, t) && std::binary_search(previous_props_.begin(), previous_props_.end(), t)) ||
-                previous_objects_.count(fnv(pb + 64, size - 64) ^ size)) {
-                ++sel_prop_;
-                outcome = "camera, static prop";
-                return;
-            }
-        }
-        // The same object a frame later: most changed rows close (a few may jump: timers, wheel spin, which stay
-        // current; PC test 2026-12-12: all-rows-close held up to 780 draws/frame, the player car among them).
-        uint32_t changed = 0, near = 0;
-        for (uint32_t off = 64; off < size; off += 16) {
-            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off))) continue;
-            ++changed;
-            near += replay::row_close(pa + off, pb + off);
-        }
-        if (!changed) {
-            ++sel_shared_; // (only scene-setting rows changed: a still object)
-            return;
-        }
-        // Skinned banks (car bodies: 24+ rows of bones, wheels spinning among them) blend row by row: the
-        // majority rule held whole cars, drawn ahead of a halfway camera (tester: the car smaller and higher).
-        if (size < 24 * 16 && near * 4 < changed * 3) {
-            ++sel_obj_far_; // (two different objects sharing a mesh)
-            outcome = "camera, object held (not close)";
-            return;
-        }
-        bool moved = false;
-        for (uint32_t off = 64; off < size; off += 16) {
-            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off)) ||
-                !replay::row_close(pa + off, pb + off) ||
-                !replay::row_blendable(pa + off, pb + off, replay::row_cos_max())) continue;
-            for (int w = 0; w < 4; ++w) {
-                float x, y;
-                std::memcpy(&x, pa + off + w * 4, 4);
-                std::memcpy(&y, pb + off + w * 4, 4);
-                const float v = x + (y - x) * 0.5f;
-                std::memcpy(out.data() + off + w * 4, &v, 4);
-            }
-            moved = true;
-        }
-        if (moved) {
-            ++sel_obj_;
-            outcome = "camera + object";
-        }
+        if (object_rows(pa, pb, size, out.data(), true)) outcome = "camera + object";
     }
     void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
         if (replaying_ && position_only_ == 4) {
@@ -4421,6 +4442,7 @@ private:
         rb_matched_ += matched;
         blend_frame_ = scene > 0 && matched * 2 >= scene;
         if (!blend_frame_) ++rb_cut_;
+        if (position_only_ == 4) build_row_cache(prev, cur);
     }
     bool replaying_ = false;
     bool present_pending_ = false;
