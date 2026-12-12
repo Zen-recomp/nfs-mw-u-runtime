@@ -4463,7 +4463,15 @@ private:
             const char* e = std::getenv("NFS_METAL_DUMP_EVERY"); // frames between dumps (diagnosis)
             return e ? std::max<uint64_t>(1, std::strtoull(e, nullptr, 10)) : 0;
         }();
-        if (every) {
+        static const std::pair<uint64_t, uint64_t> range = [] { // NFS_METAL_DUMP_RANGE=a-b: every frame from a to b
+            const char* e = std::getenv("NFS_METAL_DUMP_RANGE");
+            uint64_t lo = 0, hi = 0;
+            if (e) std::sscanf(e, "%llu-%llu", reinterpret_cast<unsigned long long*>(&lo), reinterpret_cast<unsigned long long*>(&hi));
+            return std::make_pair(lo, hi);
+        }();
+        if (range.second) {
+            if (frame_number_ < range.first || frame_number_ > range.second) return;
+        } else if (every) {
             if (frame_number_ % every) return;
         } else if (frame_number_ % 600 != 300 && !(image && frame_number_ % 600 == 301)) return; // (301: a real/generated/real triple)
         const uint32_t w = 1280, h = static_cast<uint32_t>(1280.0 * scan.height / scan.width);
