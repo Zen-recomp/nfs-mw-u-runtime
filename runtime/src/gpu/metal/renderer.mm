@@ -3931,6 +3931,8 @@ private:
             std::memcpy(world, vs + vs_bytes - 16, 12);
             for (int i = 0; i < 3; ++i) rel[i] = world[i] - real.eye[i];
             if (!same_xyz(vs + 4 * 16, rel, 0.01f)) return false;
+            if (task22_on() && move_light22(vs, vs_bytes, world))
+                std::memcpy(out.data() + vs_bytes - 16, world, 12);
             for (int i = 0; i < 3; ++i) rel[i] = world[i] - half.eye[i];
             std::memcpy(out.data() + 4 * 16, rel, 12);
             pout.assign(ps, ps + rc.bytes[1]);
@@ -3991,6 +3993,37 @@ private:
     // keeping this tick's rotation/spin/w. Ambiguous: the whole wheel stays at this tick, never half of it.
     // NFS_REPLAY60_WHEELS=0 turns it off.
     using Center = std::array<float, 3>;
+    // Task 22. Opt-in until tested on device with the same capture.
+    static bool task22_on() {
+        static const char* flag = std::getenv("NFS_REPLAY60_TASK22");
+        return flag && flag[0] == '1';
+    }
+    bool vehicle_step_valid_ = false;
+    Center vehicle_now_{}, vehicle_step_{};
+    bool move_light22(const uint8_t* vs, uint32_t size, float* world) {
+        if (!vehicle_step_valid_ || !objects_on()) return false;
+        Center p{world[0],world[1],world[2]}, predicted = p, found{};
+        if (!(dist2(p, vehicle_now_) < 16.f)) return false;
+        for (int i = 0; i < 3; ++i) predicted[i] += vehicle_step_[i];
+        const float len2 = dist2(predicted, p);
+        if (!(len2 > .0025f)) return false;
+        int hits = 0;
+        const FrameRec& prev = recs_[rec_cur_ ^ 1];
+        for (const auto& d : prev.draws) {
+            uint32_t n = 0;
+            const auto* a = vs_bank(prev, d, n);
+            if (!a || n != size || std::memcmp(a, cam_prev_.data(), 64) || std::memcmp(a + 80, vs + 80, 16)) continue;
+            Center loc;
+            std::memcpy(loc.data(), a + n - 16, 12);
+            if (dist2(loc, p) < 1e-6f) return false;
+            if (!(dist2(loc, predicted) < std::min(.0625f, len2 * .25f))) continue;
+            found = loc;
+            ++hits;
+        }
+        if (hits != 1) return false;
+        for (int i = 0; i < 3; ++i) world[i] = found[i] + .5f * (p[i] - found[i]);
+        return true;
+    }
     struct WheelSet {
         std::array<Center, 4> points{};
         size_t count = 0;
@@ -4039,13 +4072,47 @@ private:
             for (int k = 0; k < 3; ++k) w.mean[k] += p[k] * 0.25f;
         }
         WheelSet chosen{};
+        unsigned eligible = 0;
+        float nearest = 36.f, runner = 36.f;
         for (const auto& [bits, c] : groups) {
             if (c.count != 4) continue;
             Center focus;
             for (int k = 0; k < 3; ++k) focus[k] = eye[k] + 6.f * view.axis[2][k];
-            if (!(dist2(c.mean, focus) < 36.f)) continue;
-            if (chosen.count) return {};
-            chosen = c;
+            const float d = dist2(c.mean, focus);
+            if (!(d < 36.f)) continue;
+            ++eligible;
+            if (d < nearest) { runner = nearest; nearest = d; chosen = c; }
+            else runner = std::min(runner, d);
+        }
+        // In a collision two cars can be near the camera. Confirm the
+        // wheel group with two skinned body draws sharing its same-tick tag.
+        if (eligible > 1) {
+            if (!task22_on()) return {};
+            const auto focused = chosen;
+            chosen = {};
+            for (const auto& [bits, c] : groups) {
+                if (c.count != 4) continue;
+                Center focus;
+                for (int k = 0; k < 3; ++k) focus[k] = eye[k] + 6.f * view.axis[2][k];
+                if (!(dist2(c.mean, focus) < 36.f)) continue;
+                int seen = 0;
+                for (const auto& d : f.draws) {
+                    uint32_t n = 0;
+                    const auto* vs = vs_bank(f, d, n);
+                    if (!vs || n < 384 || n > 4096 || std::memcmp(vs, camera.data(), 64)) continue;
+                    for (uint32_t off = 64; off + 16 <= n; off += 16) {
+                        if (std::memcmp(vs + off + 12, &bits, 4)) continue;
+                        Center p;
+                        std::memcpy(p.data(), vs + off, 12);
+                        if (dist2(c.mean, p) < 9.f) { ++seen; break; }
+                    }
+                    if (seen >= 2) break;
+                }
+                if (seen < 2) continue;
+                if (eligible == 2 && nearest < 9.f && runner >= 25.f && c.points == focused.points) return c;
+                if (chosen.count) return {};
+                chosen = c;
+            }
         }
         return chosen;
     }
@@ -4067,6 +4134,9 @@ private:
             } else second = std::min(second, worst);
         } while (std::next_permutation(order.begin(), order.end()));
         if (lowest > 0.25f * 0.25f || second < 1.f) return;
+        vehicle_now_ = b.mean;
+        for (int i = 0; i < 3; ++i) vehicle_step_[i] = a.mean[i] - b.mean[i];
+        vehicle_step_valid_ = true;
         for (auto& [draw, out] : wheel_out_) {
             for (int j = 0; j < 4; ++j) {
                 if (out.xyz != b.points[j]) continue;
@@ -4156,8 +4226,15 @@ private:
     // that left such a row at this tick takes the blended value: blended wins.)
     void share_rows(const uint8_t* cur, uint32_t size, std::vector<uint8_t>& out) {
         if (row_out_.empty()) return;
+        if (task22_on() && (size < 384 || (cam_state_ == 2 && previous_objects_.count(fnv(cur + 64, size - 64) ^ size)))) return;
         for (uint32_t off = 64; off + 16 <= size; off += 16) {
-            if (std::memcmp(out.data() + off, cur + off, 16) != 0) continue; // (this draw moved it itself)
+            if (task22_on()) {
+                if (shared_rows_.count(row_key(off, cur + off))) continue;
+                float r[4];
+                std::memcpy(r, cur + off, 16);
+                if (!std::isfinite(r[3]) || !(std::fabs(r[3]) > 4.f) ||
+                    !(std::max(std::fabs(r[0]), std::fabs(r[2])) > 10.f)) continue;
+            } else if (std::memcmp(out.data() + off, cur + off, 16) != 0) continue;
             std::array<uint8_t, 16> k;
             std::memcpy(k.data(), cur + off, 16);
             if (auto it = row_out_.find(k); it != row_out_.end()) {
@@ -4221,6 +4298,7 @@ private:
             const uint8_t* pb = vs_bank(cur, cur.draws[j], sb);
             const uint8_t* pa = vs_bank(prev, prev.draws[static_cast<uint32_t>(match_[j])], sa);
             if (!pb || !pa || sa != sb || sb <= 64 || sb > 4096 || std::memcmp(pb, cam_cur_.data(), 64)) continue;
+            if (task22_on() && sb < 384) continue;
             tmp.assign(pb, pb + sb);
             if (!object_rows(pa, pb, sb, tmp.data(), false)) continue;
             for (uint32_t off = 64; off < sb; off += 16) {
@@ -4235,6 +4313,7 @@ private:
     void pick_cameras(const FrameRec& prev, const FrameRec& cur) {
         cam_state_ = 0;
         wheel_out_.clear();
+        vehicle_step_valid_ = false;
         row_out_.clear();
         ++sel_frames_;
         if (prev.frame + 1 != cur.frame || !best_camera(prev, cam_prev_) || !best_camera(cur, cam_cur_)) {
@@ -4259,6 +4338,32 @@ private:
         cam_state_ = 2;
         if (resolve_on()) find_previous_props(prev);
         if (wheels_on()) pair_wheels(collect_wheels(prev, cam_prev_, false), collect_wheels(cur, cam_cur_, true));
+    }
+    // A material may carry the TV eye in other rows, with packed flags in w.
+    // Run after object sharing, including for an unpaired pass.
+    void material_eye22(const RegConstants& rc, std::vector<uint8_t>& out) {
+        static const bool enabled = [] {
+            const char* e = std::getenv("NFS_REPLAY60_GLASS");
+            return !e || e[0] != '0';
+        }();
+        if (!enabled || cam_state_ != 2 || !resolve_on() || rc.bytes[0] < 384 ||
+            !rc.data[1] || rc.bytes[1] < 64 || rc.bytes[1] > 4096) return;
+        ResolveCamera real{}, half{};
+        if (!decode_camera(rc.data[0], real) || !decode_camera(out.data(), half)) return;
+        for (uint32_t off = 64; off + 16 <= rc.bytes[0]; off += 16)
+            if (same_xyz(rc.data[0] + off, real.eye, .01f))
+                std::memcpy(out.data() + off, half.eye, 12);
+        auto& pixels = replay_reg_scratch_[1];
+        bool copied = false;
+        for (uint32_t off = 0; off + 16 <= rc.bytes[1]; off += 16) {
+            if (!same_xyz(rc.data[1] + off, real.eye, .01f)) continue;
+            if (!copied) {
+                pixels.assign(rc.data[1], rc.data[1] + rc.bytes[1]);
+                replay_ps_regs_ = pixels.data();
+                copied = true;
+            }
+            std::memcpy(pixels.data() + off, half.eye, 12);
+        }
     }
     void select_constants(uint64_t key, const RegConstants& rc) {
         const FrameRec& cur = recs_[rec_cur_];
@@ -4293,8 +4398,25 @@ private:
         if (cam_state_ == 2) ++sel_cam_;
         struct Share { // (every return below: this draw's object rows agree with the object's other passes)
             Renderer* r; const RegConstants& rc; std::vector<uint8_t>& out; bool on = true;
-            ~Share() { if (on && objects_on()) r->share_rows(rc.data[0], rc.bytes[0], out); }
+            ~Share() {
+                if (!on || !objects_on()) return;
+                r->share_rows(rc.data[0], rc.bytes[0], out);
+                if (task22_on()) r->material_eye22(rc, out);
+            }
         } share{this, rc, out};
+        if (task22_on() && objects_on() && cam_state_ == 2 &&
+            rc.shader[0] == 0x272b958fbc72ad80ull && rc.bytes[0] == 160) {
+            float basis[10][4];
+            std::memcpy(basis, rc.data[0], sizeof(basis));
+            float z = basis[2][3];
+            for (int i = 0; i < 3; ++i) z += basis[2][i] * basis[7][i];
+            if (z > 0 && z < 10 && basis[7][3] == 1.f) {
+                share.on = false;
+                std::memcpy(out.data(), rc.data[0], out.size());
+                outcome = "near HUD label";
+                return;
+            }
+        }
         if (cam_state_ == 2 && resolve_on() && fix_lighting(rc, out)) {
             share.on = false;
             ++sel_light_;
@@ -4304,6 +4426,7 @@ private:
         if (cam_state_ == 2 && found) {
             if (auto it = wheel_out_.find(j); it != wheel_out_.end()) {
                 if (rc.bytes[0] >= (it->second.slot + 1) * 16) {
+                    if (task22_on()) share.on = false;
                     if (it->second.trusted) {
                         std::memcpy(out.data() + it->second.slot * 16, it->second.xyz.data(), 12);
                         ++sel_wheel_;
@@ -4317,6 +4440,7 @@ private:
             }
         }
         const bool objects = objects_on();
+        if (task22_on() && rc.bytes[0] < 384) return;
         if (!objects || !found || !blend_frame_ || match_[j] < 0 || rc.bytes[0] <= 64) return;
         const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
         const RecDraw& b = cur.draws[j];
