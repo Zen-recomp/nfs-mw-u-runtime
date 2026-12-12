@@ -1171,6 +1171,13 @@ public:
                         if (frame_number_ >= position_report_frame_) report_position_coverage();
                         position_draws_ = position_moved_ = 0;
                     }
+                    if (position_only_ == 4) {
+                        std::fprintf(stderr, "nfs: replay60 selective: %llu frames, %llu cuts/still-camera skips, %.0f camera draws/frame, "
+                                             "%.1f objects blended/frame, %.1f held (not close)\n",
+                                     (unsigned long long)sel_frames_, (unsigned long long)sel_cut_, sel_cam_ / f, sel_obj_ / f,
+                                     sel_obj_far_ / f);
+                        sel_frames_ = sel_cut_ = sel_cam_ = sel_obj_ = sel_obj_far_ = 0;
+                    }
                     rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
                     rb_draws3d_ = rb_slots_ = rb_reg_slots_ = 0;
@@ -3512,6 +3519,11 @@ private:
             std::fprintf(stderr, "nfs: replay60: POSONLY=3: lighting and full-screen passes follow the in-between camera\n");
             return 3u;
         }
+        if (!std::strcmp(s, "4")) { // selective: the shared TV camera (+ NFS_REPLAY60_OBJ=1 paired objects) only
+            std::fprintf(stderr, "nfs: replay60: POSONLY=4: selective, the TV camera blended halfway%s\n",
+                         std::getenv("NFS_REPLAY60_OBJ") ? " + paired objects" : "");
+            return 4u;
+        }
         return !std::strcmp(s, "2") ? 2u : 0u;
     }();
     const uint64_t position_report_frame_ = [] {
@@ -3581,9 +3593,13 @@ private:
         std::vector<RecSlot> slots;
         std::vector<uint8_t> data;
         std::unordered_map<uint64_t, RecSnapshot> snapshots; // fnv(device address, size) -> copy in data
+        // POSONLY=4: VS c0-c3 of the 3D draws, counted: the most common is the frame's TV camera (Task 20: every
+        // world draw and every car part shares those 64 bytes; c0-c2 = view-projection rows, c3 = depth terms).
+        std::unordered_map<uint64_t, std::pair<uint32_t, std::array<uint8_t, 64>>> cams;
         uint64_t frame = 0;
         bool overflow = false;
         void clear() {
+            cams.clear();
             draws.clear();
             slots.clear();
             data.clear();
@@ -3688,6 +3704,10 @@ private:
             ++rb_slots_;
         }
         if (blend) record_regs(f, rd, rc);
+        if (blend && position_only_ == 4 && rc.data[0] && rc.bytes[0] >= 64) {
+            auto& c = f.cams[fnv(rc.data[0], 64)];
+            if (c.first++ == 0) std::memcpy(c.second.data(), rc.data[0], 64);
+        }
         f.draws.push_back(rd);
     }
     const replay::RegisterFilter register_filter_{replay_blend_ ? std::getenv("NFS_REPLAY60_REGS") : nullptr};
@@ -3816,7 +3836,96 @@ private:
             ++rb_blended_;
         }
     }
+    // ---- POSONLY=4 (selective replay, 2026-12-12): the replay keeps every constant as the real frame drew it,
+    // except the shared TV camera (VS c0-c2) of draws that use it, set halfway between the previous frame's camera
+    // and this frame's. NFS_REPLAY60_OBJ=1 also blends the object rows (c4 on: model transforms, car bone palettes)
+    // of such a draw paired with the previous frame's draw of the same mesh, when the pair was under the TV camera
+    // both frames and every changed row is close (the same object a frame later).
+    std::array<uint8_t, 64> cam_prev_{}, cam_cur_{};
+    bool cam_ok_ = false;
+    uint64_t sel_frames_ = 0, sel_cut_ = 0, sel_cam_ = 0, sel_obj_ = 0, sel_obj_far_ = 0;
+    static bool best_camera(const FrameRec& f, std::array<uint8_t, 64>& out) {
+        uint32_t best = 0;
+        for (const auto& [k, c] : f.cams) {
+            if (c.first > best) {
+                best = c.first;
+                out = c.second;
+            }
+        }
+        return best >= 20; // (a menu or loading frame has no real 3D camera)
+    }
+    void pick_cameras(const FrameRec& prev, const FrameRec& cur) {
+        cam_ok_ = false;
+        ++sel_frames_;
+        if (prev.frame + 1 != cur.frame || !best_camera(prev, cam_prev_) || !best_camera(cur, cam_cur_)) {
+            ++sel_cut_;
+            return;
+        }
+        if (cam_prev_ == cam_cur_) return; // (still camera: nothing to blend, everything replays as drawn)
+        for (int row = 0; row < 3; ++row) {
+            if (!replay::row_blendable(cam_prev_.data() + row * 16, cam_cur_.data() + row * 16, replay::row_cos_max())) {
+                ++sel_cut_; // (a camera cut or a jump: the replay shows this frame's camera)
+                return;
+            }
+        }
+        if (std::memcmp(cam_prev_.data() + 48, cam_cur_.data() + 48, 16) != 0) { // (depth terms: fov/near/far)
+            ++sel_cut_;
+            return;
+        }
+        cam_ok_ = true;
+    }
+    void select_constants(uint64_t key, const RegConstants& rc) {
+        const FrameRec& cur = recs_[rec_cur_];
+        const FrameRec& prev = recs_[rec_cur_ ^ 1];
+        uint32_t j = replay_draw_;
+        bool found = j < cur.draws.size() && cur.draws[j].key == key;
+        for (uint32_t k = j; !found && k < cur.draws.size() && k < j + 16; ++k) {
+            if (cur.draws[k].key == key) {
+                j = k;
+                found = true;
+            }
+        }
+        if (found) replay_draw_ = j + 1;
+        else ++rb_mismatch_;
+        if (!cam_ok_ || !rc.data[0] || rc.bytes[0] < 64 || rc.bytes[0] > 4096) return;
+        if (std::memcmp(rc.data[0], cam_cur_.data(), 64) != 0) return; // (not drawn with the TV camera)
+        std::vector<uint8_t>& out = replay_reg_scratch_[0];
+        out.assign(rc.data[0], rc.data[0] + rc.bytes[0]);
+        replay::blend(out.data(), cam_prev_.data(), cam_cur_.data(), 48, 0.5f, false);
+        replay_vs_regs_ = out.data();
+        ++sel_cam_;
+        static const bool objects = std::getenv("NFS_REPLAY60_OBJ") != nullptr;
+        if (!objects || !found || !blend_frame_ || match_[j] < 0 || rc.bytes[0] <= 64) return;
+        const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
+        const RecDraw& b = cur.draws[j];
+        const uint8_t *pa = nullptr, *pb = nullptr;
+        uint32_t size = 0;
+        for (uint32_t i = 0; i < b.slot_count && i < a.slot_count; ++i) {
+            const RecSlot& sa = prev.slots[a.first_slot + i];
+            const RecSlot& sb = cur.slots[b.first_slot + i];
+            if (sb.index != 64 || sa.index != 64 || sa.size != sb.size) continue;
+            pa = prev.data.data() + sa.offset;
+            pb = cur.data.data() + sb.offset;
+            size = sb.size;
+        }
+        if (!pa || size != rc.bytes[0] || std::memcmp(pb, rc.data[0], size) != 0) return;
+        if (std::memcmp(pa, cam_prev_.data(), 64) != 0) return; // (the pair was not under the TV camera last frame)
+        if (std::memcmp(pa + 64, pb + 64, size - 64) == 0) return; // (a still object)
+        if (!replay::rows_close(pa + 64, pb + 64, size - 64)) {
+            ++sel_obj_far_; // (two different objects sharing a mesh: this frame's rows)
+            return;
+        }
+        std::vector<uint8_t> rows(size - 64);
+        if (replay::blend_rows_guarded(rows.data(), pa + 64, pb + 64, size - 64)) {
+            std::memcpy(out.data() + 64, rows.data(), size - 64);
+            ++sel_obj_;
+        }
+    }
     void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
+        if (replaying_ && position_only_ == 4) {
+            select_constants(key, rc);
+            return;
+        }
         if (replaying_) {
             if (position_only_ && blend) ++position_draws_;
             blend_constants(dc, key, rc);
@@ -3875,6 +3984,7 @@ private:
         const FrameRec& prev = recs_[rec_cur_ ^ 1];
         match_.assign(cur.draws.size(), -1);
         blend_frame_ = false;
+        if (position_only_ == 4) pick_cameras(prev, cur);
         if (prev.draws.empty() || prev.frame + 1 != cur.frame) return;
         std::unordered_map<uint64_t, std::vector<uint32_t>> by_key;
         for (uint32_t i = 0; i < prev.draws.size(); ++i) {
