@@ -3891,7 +3891,13 @@ private:
         if (std::memcmp(rc.data[0], cam_cur_.data(), 64) != 0) return; // (not drawn with the TV camera)
         std::vector<uint8_t>& out = replay_reg_scratch_[0];
         out.assign(rc.data[0], rc.data[0] + rc.bytes[0]);
-        replay::blend(out.data(), cam_prev_.data(), cam_cur_.data(), 48, 0.5f, false);
+        for (int w = 0; w < 12; ++w) { // (plain halfway: replay::blend's grid rule would hold whole-number terms)
+            float x, y;
+            std::memcpy(&x, cam_prev_.data() + w * 4, 4);
+            std::memcpy(&y, cam_cur_.data() + w * 4, 4);
+            const float v = x + (y - x) * 0.5f;
+            std::memcpy(out.data() + w * 4, &v, 4);
+        }
         replay_vs_regs_ = out.data();
         ++sel_cam_;
         static const bool objects = std::getenv("NFS_REPLAY60_OBJ") != nullptr;
