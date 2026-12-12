@@ -1174,11 +1174,11 @@ public:
                     if (position_only_ == 4) {
                         std::fprintf(stderr, "nfs: replay60 selective: %llu frames, %llu cuts/still-camera skips, %.0f camera draws/frame, "
                                              "%.1f objects blended/frame, %.1f held (not close), %.1f still but for shared rows, "
-                                             "%.1f shared rows/frame, %.1f lighting draws/frame, %.1f static props/frame\n",
+                                             "%.1f shared rows/frame, %.1f lighting draws/frame, %.1f static props/frame, %.1f wheel draws/frame (%.1f held)\n",
                                      (unsigned long long)sel_frames_, (unsigned long long)sel_cut_, sel_cam_ / f, sel_obj_ / f,
-                                     sel_obj_far_ / f, sel_shared_ / f, sel_shared_rows_ / f, sel_light_ / f, sel_prop_ / f);
+                                     sel_obj_far_ / f, sel_shared_ / f, sel_shared_rows_ / f, sel_light_ / f, sel_prop_ / f, sel_wheel_ / f, sel_wheel_held_ / f);
                         sel_frames_ = sel_cut_ = sel_cam_ = sel_obj_ = sel_obj_far_ = sel_shared_ = sel_shared_rows_ = 0;
-                        sel_light_ = sel_prop_ = 0;
+                        sel_light_ = sel_prop_ = sel_wheel_ = sel_wheel_held_ = 0;
                     }
                     rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
@@ -3598,10 +3598,12 @@ private:
         // POSONLY=4: VS c0-c3 of the 3D draws, counted: the most common is the frame's TV camera (Task 20: every
         // world draw and every car part shares those 64 bytes; c0-c2 = view-projection rows, c3 = depth terms).
         std::unordered_map<uint64_t, std::pair<uint32_t, std::array<uint8_t, 64>>> cams;
+        std::vector<std::pair<uint32_t, uint32_t>> wheels; // (draw, VS row of the wheel center): Task 21 follow-up
         uint64_t frame = 0;
         bool overflow = false;
         void clear() {
             cams.clear();
+            wheels.clear();
             draws.clear();
             slots.clear();
             data.clear();
@@ -3709,6 +3711,14 @@ private:
         if (blend && position_only_ == 4 && rc.data[0] && rc.bytes[0] >= 64) {
             auto& c = f.cams[fnv(rc.data[0], 64)];
             if (c.first++ == 0) std::memcpy(c.second.data(), rc.data[0], 64);
+            uint32_t slot = 0; // (the car wheel shaders, PC-identified by GPT; Metal GLSL hashes are the same)
+            switch (rc.shader[0]) {
+            case 0x835582669fb0fee0ull: case 0x880f1b5c0e6d8d2aull:
+            case 0x8ba4d639311a6c48ull: case 0x0425d538d0cfa21cull: slot = 7; break;
+            case 0x625dc3202a94dd0eull: case 0xeb310362a62c53b4ull: slot = 14; break;
+            default: break;
+            }
+            if (slot) f.wheels.push_back({static_cast<uint32_t>(f.draws.size()), slot});
         }
         f.draws.push_back(rd);
     }
@@ -3969,6 +3979,102 @@ private:
         }
         std::sort(previous_props_.begin(), previous_props_.end());
     }
+    // Wheels (GPT, Task 21 follow-up, PC: 44 of 56 wheel corners split across their ~7 draws by up to 1.6 units,
+    // tester video: rear wheels leave the car every in-between frame). Each wheel's draws (materials, passes) share
+    // one center: find the player car's 4 centers per tick, match them across ticks by shape after removing the
+    // car's translation (never by spin or by the packed w), and give every draw of a corner one halfway center,
+    // keeping this tick's rotation/spin/w. Ambiguous: the whole wheel stays at this tick, never half of it.
+    // NFS_REPLAY60_WHEELS=0 turns it off.
+    using Center = std::array<float, 3>;
+    struct WheelSet {
+        std::array<Center, 4> points{};
+        size_t count = 0;
+        Center mean{};
+    };
+    struct WheelOut { uint32_t slot; Center xyz; bool trusted; };
+    std::unordered_map<uint32_t, WheelOut> wheel_out_;
+    uint64_t sel_wheel_ = 0, sel_wheel_held_ = 0;
+    static float dist2(const Center& a, const Center& b) {
+        float s = 0;
+        for (int k = 0; k < 3; ++k) s += (a[k] - b[k]) * (a[k] - b[k]);
+        return s;
+    }
+    static const uint8_t* vs_bank(const FrameRec& f, const RecDraw& d, uint32_t& bytes) {
+        for (uint32_t i = 0; i < d.slot_count; ++i) {
+            const RecSlot& sl = f.slots[d.first_slot + i];
+            if (sl.index != 64) continue;
+            bytes = sl.size;
+            return f.data.data() + sl.offset;
+        }
+        return nullptr;
+    }
+    WheelSet collect_wheels(const FrameRec& f, const std::array<uint8_t, 64>& camera, bool current) {
+        ResolveCamera view{};
+        if (!decode_camera(camera.data(), view)) return {};
+        const Center eye{view.eye[0], view.eye[1], view.eye[2]};
+        std::unordered_map<uint32_t, WheelSet> groups;
+        for (const auto& [draw, slot] : f.wheels) {
+            if (draw >= f.draws.size()) continue;
+            uint32_t bytes = 0;
+            const uint8_t* vs = vs_bank(f, f.draws[draw], bytes);
+            if (!vs || bytes < (slot + 1) * 16 || std::memcmp(vs, camera.data(), 64)) continue;
+            Center p;
+            std::memcpy(p.data(), vs + slot * 16, 12);
+            if (!(dist2(p, eye) < 100.f)) continue;
+            if (current) wheel_out_.emplace(draw, WheelOut{slot, p, false});
+            uint32_t bits; // (the player and nearby traffic differ in the packed w: partitions one tick only)
+            std::memcpy(&bits, vs + slot * 16 + 12, 4);
+            WheelSet& w = groups[bits];
+            if (w.count > 4 || std::find(w.points.begin(), w.points.begin() + w.count, p) != w.points.begin() + w.count) continue;
+            if (w.count == 4) {
+                ++w.count;
+                continue;
+            }
+            w.points[w.count++] = p;
+            for (int k = 0; k < 3; ++k) w.mean[k] += p[k] * 0.25f;
+        }
+        WheelSet chosen{};
+        for (const auto& [bits, c] : groups) {
+            if (c.count != 4) continue;
+            Center focus;
+            for (int k = 0; k < 3; ++k) focus[k] = eye[k] + 6.f * view.axis[2][k];
+            if (!(dist2(c.mean, focus) < 36.f)) continue;
+            if (chosen.count) return {};
+            chosen = c;
+        }
+        return chosen;
+    }
+    void pair_wheels(const WheelSet& a, const WheelSet& b) {
+        if (a.count != 4 || b.count != 4 || !(dist2(a.mean, b.mean) < 16.f)) return;
+        std::array<int, 4> order{0, 1, 2, 3}, best{};
+        float lowest = 1e30f, second = lowest;
+        do {
+            float worst = 0;
+            for (int j = 0; j < 4; ++j) {
+                Center t;
+                for (int k = 0; k < 3; ++k) t[k] = (a.points[order[j]][k] - a.mean[k]) + b.mean[k];
+                worst = std::max(worst, dist2(t, b.points[j]));
+            }
+            if (worst < lowest) {
+                second = lowest;
+                lowest = worst;
+                best = order;
+            } else second = std::min(second, worst);
+        } while (std::next_permutation(order.begin(), order.end()));
+        if (lowest > 0.25f * 0.25f || second < 1.f) return;
+        for (auto& [draw, out] : wheel_out_) {
+            for (int j = 0; j < 4; ++j) {
+                if (out.xyz != b.points[j]) continue;
+                for (int k = 0; k < 3; ++k) out.xyz[k] = a.points[best[j]][k] + (b.points[j][k] - a.points[best[j]][k]) * 0.5f;
+                out.trusted = true;
+                break;
+            }
+        }
+    }
+    static bool wheels_on() {
+        static const bool on = [] { const char* e = std::getenv("NFS_REPLAY60_WHEELS"); return !e || e[0] != '0'; }();
+        return on;
+    }
     static bool resolve_on() {
         static const bool on = [] { const char* e = std::getenv("NFS_REPLAY60_RESOLVE"); return !e || e[0] != '0'; }();
         return on;
@@ -4029,6 +4135,7 @@ private:
     }
     void pick_cameras(const FrameRec& prev, const FrameRec& cur) {
         cam_state_ = 0;
+        wheel_out_.clear();
         ++sel_frames_;
         if (prev.frame + 1 != cur.frame || !best_camera(prev, cam_prev_) || !best_camera(cur, cam_cur_)) {
             ++sel_cut_;
@@ -4051,6 +4158,7 @@ private:
         }
         cam_state_ = 2;
         if (resolve_on()) find_previous_props(prev);
+        if (wheels_on()) pair_wheels(collect_wheels(prev, cam_prev_, false), collect_wheels(cur, cam_cur_, true));
     }
     void select_constants(uint64_t key, const RegConstants& rc) {
         const FrameRec& cur = recs_[rec_cur_];
@@ -4087,6 +4195,21 @@ private:
             ++sel_light_;
             outcome = "camera + lighting";
             return; // (no generic object blend over it)
+        }
+        if (cam_state_ == 2 && found) {
+            if (auto it = wheel_out_.find(j); it != wheel_out_.end()) {
+                if (rc.bytes[0] >= (it->second.slot + 1) * 16) {
+                    if (it->second.trusted) {
+                        std::memcpy(out.data() + it->second.slot * 16, it->second.xyz.data(), 12);
+                        ++sel_wheel_;
+                        outcome = "camera + wheel";
+                    } else {
+                        ++sel_wheel_held_;
+                        outcome = "camera, wheel held";
+                    }
+                    return; // (one center for every draw of the corner, this tick's spin)
+                }
+            }
         }
         static const bool objects = std::getenv("NFS_REPLAY60_OBJ") != nullptr;
         if (!objects || !found || !blend_frame_ || match_[j] < 0 || rc.bytes[0] <= 64) return;
