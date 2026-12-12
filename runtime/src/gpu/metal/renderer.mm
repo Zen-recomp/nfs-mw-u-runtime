@@ -3925,14 +3925,33 @@ private:
         if (!pa || size != rc.bytes[0] || std::memcmp(pb, rc.data[0], size) != 0) return;
         if (std::memcmp(pa, cam_prev_.data(), 64) != 0) return; // (the pair was not under the TV camera last frame)
         if (std::memcmp(pa + 64, pb + 64, size - 64) == 0) return; // (a still object)
-        if (!replay::rows_close(pa + 64, pb + 64, size - 64)) {
+        // The same object a frame later: most changed rows close (a few may jump: timers, wheel spin, which stay
+        // current; PC test 2026-12-12: all-rows-close held up to 780 draws/frame, the player car among them).
+        uint32_t changed = 0, near = 0;
+        for (uint32_t off = 64; off < size; off += 16) {
+            if (!std::memcmp(pa + off, pb + off, 16)) continue;
+            ++changed;
+            near += replay::row_close(pa + off, pb + off);
+        }
+        if (near * 4 < changed * 3) {
             ++sel_obj_far_; // (two different objects sharing a mesh: this frame's rows)
             outcome = "camera, object held (not close)";
             return;
         }
-        std::vector<uint8_t> rows(size - 64);
-        if (replay::blend_rows_guarded(rows.data(), pa + 64, pb + 64, size - 64)) {
-            std::memcpy(out.data() + 64, rows.data(), size - 64);
+        bool moved = false;
+        for (uint32_t off = 64; off < size; off += 16) {
+            if (!std::memcmp(pa + off, pb + off, 16) || !replay::row_close(pa + off, pb + off) ||
+                !replay::row_blendable(pa + off, pb + off, replay::row_cos_max())) continue;
+            for (int w = 0; w < 4; ++w) {
+                float x, y;
+                std::memcpy(&x, pa + off + w * 4, 4);
+                std::memcpy(&y, pb + off + w * 4, 4);
+                const float v = x + (y - x) * 0.5f;
+                std::memcpy(out.data() + off + w * 4, &v, 4);
+            }
+            moved = true;
+        }
+        if (moved) {
             ++sel_obj_;
             outcome = "camera + object";
         }
