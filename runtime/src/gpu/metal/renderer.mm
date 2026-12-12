@@ -3842,7 +3842,7 @@ private:
     // of such a draw paired with the previous frame's draw of the same mesh, when the pair was under the TV camera
     // both frames and every changed row is close (the same object a frame later).
     std::array<uint8_t, 64> cam_prev_{}, cam_cur_{};
-    bool cam_ok_ = false;
+    int cam_state_ = 0; // 0 none or a cut (everything replays as drawn), 1 still camera (objects only), 2 moving
     uint64_t sel_frames_ = 0, sel_cut_ = 0, sel_cam_ = 0, sel_obj_ = 0, sel_obj_far_ = 0;
     static bool best_camera(const FrameRec& f, std::array<uint8_t, 64>& out) {
         uint32_t best = 0;
@@ -3855,13 +3855,16 @@ private:
         return best >= 20; // (a menu or loading frame has no real 3D camera)
     }
     void pick_cameras(const FrameRec& prev, const FrameRec& cur) {
-        cam_ok_ = false;
+        cam_state_ = 0;
         ++sel_frames_;
         if (prev.frame + 1 != cur.frame || !best_camera(prev, cam_prev_) || !best_camera(cur, cam_cur_)) {
             ++sel_cut_;
             return;
         }
-        if (cam_prev_ == cam_cur_) return; // (still camera: nothing to blend, everything replays as drawn)
+        if (cam_prev_ == cam_cur_) { // (still camera: only moving objects blend)
+            cam_state_ = 1;
+            return;
+        }
         for (int row = 0; row < 3; ++row) {
             if (!replay::row_blendable(cam_prev_.data() + row * 16, cam_cur_.data() + row * 16, replay::row_cos_max())) {
                 ++sel_cut_; // (a camera cut or a jump: the replay shows this frame's camera)
@@ -3872,7 +3875,7 @@ private:
             ++sel_cut_;
             return;
         }
-        cam_ok_ = true;
+        cam_state_ = 2;
     }
     void select_constants(uint64_t key, const RegConstants& rc) {
         const FrameRec& cur = recs_[rec_cur_];
@@ -3887,11 +3890,16 @@ private:
         }
         if (found) replay_draw_ = j + 1;
         else ++rb_mismatch_;
-        if (!cam_ok_ || !rc.data[0] || rc.bytes[0] < 64 || rc.bytes[0] > 4096) return;
+        if (!cam_state_ || !rc.data[0] || rc.bytes[0] < 64 || rc.bytes[0] > 4096) return;
         if (std::memcmp(rc.data[0], cam_cur_.data(), 64) != 0) return; // (not drawn with the TV camera)
         std::vector<uint8_t>& out = replay_reg_scratch_[0];
         out.assign(rc.data[0], rc.data[0] + rc.bytes[0]);
-        for (int w = 0; w < 12; ++w) { // (plain halfway: replay::blend's grid rule would hold whole-number terms)
+        const char* outcome = "camera";
+        struct Trace { // NFS_REPLAY60_TRACE_FRAME: one line per TV-camera draw (car parts must all blend or all hold)
+            const Renderer* r; uint32_t j; uint64_t vs; const char*& what;
+            ~Trace() { if (r->trace_replay_frame()) std::fprintf(stderr, "r60sel draw=%u vs=%016llx %s\n", j, (unsigned long long)vs, what); }
+        } trace{this, j, rc.shader[0], outcome};
+        for (int w = 0; cam_state_ == 2 && w < 12; ++w) { // (plain halfway: replay::blend's grid rule would hold whole-number terms)
             float x, y;
             std::memcpy(&x, cam_prev_.data() + w * 4, 4);
             std::memcpy(&y, cam_cur_.data() + w * 4, 4);
@@ -3899,7 +3907,7 @@ private:
             std::memcpy(out.data() + w * 4, &v, 4);
         }
         replay_vs_regs_ = out.data();
-        ++sel_cam_;
+        if (cam_state_ == 2) ++sel_cam_;
         static const bool objects = std::getenv("NFS_REPLAY60_OBJ") != nullptr;
         if (!objects || !found || !blend_frame_ || match_[j] < 0 || rc.bytes[0] <= 64) return;
         const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
@@ -3919,12 +3927,14 @@ private:
         if (std::memcmp(pa + 64, pb + 64, size - 64) == 0) return; // (a still object)
         if (!replay::rows_close(pa + 64, pb + 64, size - 64)) {
             ++sel_obj_far_; // (two different objects sharing a mesh: this frame's rows)
+            outcome = "camera, object held (not close)";
             return;
         }
         std::vector<uint8_t> rows(size - 64);
         if (replay::blend_rows_guarded(rows.data(), pa + 64, pb + 64, size - 64)) {
             std::memcpy(out.data() + 64, rows.data(), size - 64);
             ++sel_obj_;
+            outcome = "camera + object";
         }
     }
     void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
