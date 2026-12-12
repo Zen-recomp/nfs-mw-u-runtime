@@ -1173,10 +1173,11 @@ public:
                     }
                     if (position_only_ == 4) {
                         std::fprintf(stderr, "nfs: replay60 selective: %llu frames, %llu cuts/still-camera skips, %.0f camera draws/frame, "
-                                             "%.1f objects blended/frame, %.1f held (not close)\n",
+                                             "%.1f objects blended/frame, %.1f held (not close), %.1f still but for shared rows, "
+                                             "%.1f shared rows/frame\n",
                                      (unsigned long long)sel_frames_, (unsigned long long)sel_cut_, sel_cam_ / f, sel_obj_ / f,
-                                     sel_obj_far_ / f);
-                        sel_frames_ = sel_cut_ = sel_cam_ = sel_obj_ = sel_obj_far_ = 0;
+                                     sel_obj_far_ / f, sel_shared_ / f, sel_shared_rows_ / f);
+                        sel_frames_ = sel_cut_ = sel_cam_ = sel_obj_ = sel_obj_far_ = sel_shared_ = sel_shared_rows_ = 0;
                     }
                     rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
@@ -3843,7 +3844,16 @@ private:
     // both frames and every changed row is close (the same object a frame later).
     std::array<uint8_t, 64> cam_prev_{}, cam_cur_{};
     int cam_state_ = 0; // 0 none or a cut (everything replays as drawn), 1 still camera (objects only), 2 moving
-    uint64_t sel_frames_ = 0, sel_cut_ = 0, sel_cam_ = 0, sel_obj_ = 0, sel_obj_far_ = 0;
+    uint64_t sel_frames_ = 0, sel_cut_ = 0, sel_cam_ = 0, sel_obj_ = 0, sel_obj_far_ = 0, sel_shared_ = 0, sel_shared_rows_ = 0;
+    // Rows (offset + 16 bytes) of VS c4+ that most TV-camera draws share this frame: scene settings (shadow cascade /
+    // light matrices, eye position, fog), not object transforms. They stay this frame's: a halfway shadow matrix
+    // samples this frame's shadow map in the wrong place (tester 2026-12-12: sunlit/shaded walls flicker at 30 Hz).
+    std::unordered_set<uint64_t> shared_rows_;
+    static uint64_t row_key(uint32_t off, const uint8_t* row) {
+        uint64_t h = 1469598103934665603ull ^ off;
+        for (int i = 0; i < 16; ++i) h = (h ^ row[i]) * 1099511628211ull;
+        return h;
+    }
     static bool best_camera(const FrameRec& f, std::array<uint8_t, 64>& out) {
         uint32_t best = 0;
         for (const auto& [k, c] : f.cams) {
@@ -3854,6 +3864,27 @@ private:
         }
         return best >= 20; // (a menu or loading frame has no real 3D camera)
     }
+    void find_shared_rows(const FrameRec& cur) {
+        shared_rows_.clear();
+        std::unordered_map<uint64_t, uint32_t> count;
+        uint32_t draws = 0;
+        for (const RecDraw& d : cur.draws) {
+            for (uint32_t i = 0; i < d.slot_count; ++i) {
+                const RecSlot& sl = cur.slots[d.first_slot + i];
+                if (sl.index != 64 || sl.size <= 64 || sl.size > 4096) continue;
+                const uint8_t* p = cur.data.data() + sl.offset;
+                if (std::memcmp(p, cam_cur_.data(), 64) != 0) break;
+                ++draws;
+                for (uint32_t off = 64; off + 16 <= sl.size; off += 16) ++count[row_key(off, p + off)];
+                break;
+            }
+        }
+        // A car's parts share its bone rows (~10-20 draws); scene settings are in nearly every draw.
+        const uint32_t min = std::max<uint32_t>(50, draws / 4);
+        for (const auto& [k, n] : count)
+            if (n >= min) shared_rows_.insert(k);
+        sel_shared_rows_ += shared_rows_.size();
+    }
     void pick_cameras(const FrameRec& prev, const FrameRec& cur) {
         cam_state_ = 0;
         ++sel_frames_;
@@ -3861,6 +3892,7 @@ private:
             ++sel_cut_;
             return;
         }
+        find_shared_rows(cur);
         if (cam_prev_ == cam_cur_) { // (still camera: only moving objects blend)
             cam_state_ = 1;
             return;
@@ -3929,9 +3961,13 @@ private:
         // current; PC test 2026-12-12: all-rows-close held up to 780 draws/frame, the player car among them).
         uint32_t changed = 0, near = 0;
         for (uint32_t off = 64; off < size; off += 16) {
-            if (!std::memcmp(pa + off, pb + off, 16)) continue;
+            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off))) continue;
             ++changed;
             near += replay::row_close(pa + off, pb + off);
+        }
+        if (!changed) {
+            ++sel_shared_; // (only scene-setting rows changed: a still object)
+            return;
         }
         if (near * 4 < changed * 3) {
             ++sel_obj_far_; // (two different objects sharing a mesh: this frame's rows)
@@ -3940,7 +3976,8 @@ private:
         }
         bool moved = false;
         for (uint32_t off = 64; off < size; off += 16) {
-            if (!std::memcmp(pa + off, pb + off, 16) || !replay::row_close(pa + off, pb + off) ||
+            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off)) ||
+                !replay::row_close(pa + off, pb + off) ||
                 !replay::row_blendable(pa + off, pb + off, replay::row_cos_max())) continue;
             for (int w = 0; w < 4; ++w) {
                 float x, y;
