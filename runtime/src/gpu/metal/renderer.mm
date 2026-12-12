@@ -3965,15 +3965,20 @@ private:
         std::memcpy(t.data(), data + bytes - 64, 64);
         return true;
     }
+    std::unordered_set<uint64_t> previous_objects_; // (bank size, rows c4+) of last tick's TV draws, any layout
     void find_previous_props(const FrameRec& prev) {
         previous_props_.clear();
+        previous_objects_.clear();
         for (const RecDraw& d : prev.draws) {
             for (uint32_t i = 0; i < d.slot_count; ++i) {
                 const RecSlot& sl = prev.slots[d.first_slot + i];
                 if (sl.index != 64) continue;
                 const uint8_t* p = prev.data.data() + sl.offset;
                 std::array<uint8_t, 64> t;
-                if (sl.size >= 64 && !std::memcmp(p, cam_prev_.data(), 64) && prop_transform(p, sl.size, t)) previous_props_.push_back(t);
+                if (sl.size >= 64 && !std::memcmp(p, cam_prev_.data(), 64)) {
+                    if (prop_transform(p, sl.size, t)) previous_props_.push_back(t);
+                    if (sl.size > 64) previous_objects_.insert(fnv(p + 64, sl.size - 64) ^ sl.size);
+                }
                 break;
             }
         }
@@ -4205,7 +4210,8 @@ private:
                         outcome = "camera + wheel";
                     } else {
                         ++sel_wheel_held_;
-                        outcome = "camera, wheel held";
+                        std::memcpy(out.data(), rc.data[0], 64); // (as a held object: this tick's camera)
+                        outcome = "wheel held, this tick's camera";
                     }
                     return; // (one center for every draw of the corner, this tick's spin)
                 }
@@ -4230,7 +4236,8 @@ private:
         if (std::memcmp(pa + 64, pb + 64, size - 64) == 0) return; // (a still object)
         if (cam_state_ == 2 && resolve_on()) {
             std::array<uint8_t, 64> t;
-            if (prop_transform(pb, size, t) && std::binary_search(previous_props_.begin(), previous_props_.end(), t)) {
+            if ((prop_transform(pb, size, t) && std::binary_search(previous_props_.begin(), previous_props_.end(), t)) ||
+                previous_objects_.count(fnv(pb + 64, size - 64) ^ size)) {
                 ++sel_prop_;
                 outcome = "camera, static prop";
                 return;
@@ -4248,9 +4255,14 @@ private:
             ++sel_shared_; // (only scene-setting rows changed: a still object)
             return;
         }
-        if (near * 4 < changed * 3) {
-            ++sel_obj_far_; // (two different objects sharing a mesh: this frame's rows)
-            outcome = "camera, object held (not close)";
+        // Skinned banks (car bodies: 24+ rows of bones, wheels spinning among them) blend row by row: the
+        // majority rule held whole cars, drawn ahead of a halfway camera (tester: the car smaller and higher).
+        if (size < 24 * 16 && near * 4 < changed * 3) {
+            ++sel_obj_far_; // (two different objects sharing a mesh)
+            // A moving thing that cannot blend is drawn exactly as this tick (its camera too): with a chase camera
+            // that keeps it where the real frame has it, instead of half a step off (parts leaving the car).
+            std::memcpy(out.data(), rc.data[0], 64);
+            outcome = "object held, this tick's camera";
             return;
         }
         bool moved = false;
