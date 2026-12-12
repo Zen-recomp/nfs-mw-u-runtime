@@ -1174,10 +1174,11 @@ public:
                     if (position_only_ == 4) {
                         std::fprintf(stderr, "nfs: replay60 selective: %llu frames, %llu cuts/still-camera skips, %.0f camera draws/frame, "
                                              "%.1f objects blended/frame, %.1f held (not close), %.1f still but for shared rows, "
-                                             "%.1f shared rows/frame\n",
+                                             "%.1f shared rows/frame, %.1f lighting draws/frame, %.1f static props/frame\n",
                                      (unsigned long long)sel_frames_, (unsigned long long)sel_cut_, sel_cam_ / f, sel_obj_ / f,
-                                     sel_obj_far_ / f, sel_shared_ / f, sel_shared_rows_ / f);
+                                     sel_obj_far_ / f, sel_shared_ / f, sel_shared_rows_ / f, sel_light_ / f, sel_prop_ / f);
                         sel_frames_ = sel_cut_ = sel_cam_ = sel_obj_ = sel_obj_far_ = sel_shared_ = sel_shared_rows_ = 0;
+                        sel_light_ = sel_prop_ = 0;
                     }
                     rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
@@ -3849,6 +3850,129 @@ private:
     // light matrices, eye position, fog), not object transforms. They stay this frame's: a halfway shadow matrix
     // samples this frame's shadow map in the wrong place (tester 2026-12-12: sunlit/shaded walls flicker at 30 Hz).
     std::unordered_set<uint64_t> shared_rows_;
+    // Task 21 (GPT, PC-measured 2026-12-12): NFS lights the scene in deferred passes that rebuild each pixel's
+    // world position from depth with their OWN copies of the camera (the inverse of c0-c2's 3x3 part and the eye).
+    // Left at tick N under a halfway camera, lamps flare and lit walls (the garage doors) flip every frame.
+    // NFS_REPLAY60_RESOLVE=0 turns this off.
+    struct ResolveCamera {
+        float axis[3][3]; // columns of the inverse, by screen axis
+        float eye[3];
+    };
+    static bool decode_camera(const uint8_t* bytes, ResolveCamera& out) {
+        float m[3][4];
+        std::memcpy(m, bytes, sizeof(m));
+        double inv[3][3];
+        for (int i = 0; i < 3; ++i) {
+            const float* b = m[(i + 1) % 3];
+            const float* c = m[(i + 2) % 3];
+            for (int j = 0; j < 3; ++j) {
+                const int u = (j + 1) % 3, v = (j + 2) % 3;
+                inv[i][j] = double(b[u]) * c[v] - double(b[v]) * c[u];
+            }
+        }
+        double det = 0;
+        for (int j = 0; j < 3; ++j) det += m[0][j] * inv[0][j];
+        if (!std::isfinite(det) || std::fabs(det) < 1e-6) return false;
+        for (int j = 0; j < 3; ++j) {
+            double pos = 0;
+            for (int i = 0; i < 3; ++i) {
+                const double k = inv[i][j] / det;
+                if (!std::isfinite(k)) return false;
+                out.axis[i][j] = float(k);
+                pos -= k * m[i][3];
+            }
+            if (!std::isfinite(pos)) return false;
+            out.eye[j] = float(pos);
+        }
+        return true;
+    }
+    static bool same_xyz(const uint8_t* data, const float* ref, float tolerance) {
+        float xyz[3];
+        std::memcpy(xyz, data, sizeof(xyz));
+        for (int j = 0; j < 3; ++j)
+            if (!(std::fabs(xyz[j] - ref[j]) <= tolerance)) return false;
+        return true;
+    }
+    uint64_t sel_light_ = 0, sel_prop_ = 0;
+    // The three lighting layouts (exact register layouts, never by shader hash: the mirror shares the main VS).
+    // vs = this tick's VS bank, out = its copy with the halfway camera already in c0-c2. True when one matched.
+    bool fix_lighting(const RegConstants& rc, std::vector<uint8_t>& out) {
+        const uint8_t* vs = rc.data[0];
+        const uint32_t vs_bytes = rc.bytes[0];
+        ResolveCamera real{}, half{};
+        if (vs_bytes < 8 * 16 || !decode_camera(vs, real) || !decode_camera(out.data(), half)) return false;
+        const uint8_t* ps = (rc.data[1] && rc.bytes[1] >= 4 * 16 && rc.bytes[1] <= 4096) ? rc.data[1] : nullptr;
+        if (!ps && vs_bytes == 10 * 16 && same_xyz(vs + 6 * 16, real.axis[0], 1e-4f) && same_xyz(vs + 7 * 16, real.axis[1], 1e-4f) &&
+            same_xyz(vs + 9 * 16, real.axis[2], 1e-4f)) { // inside a point light: a fullscreen quad, no PS bank
+            float rel[3];
+            std::memcpy(rel, vs + 4 * 16, 12);
+            for (int j = 0; j < 3; ++j) rel[j] += real.eye[j] - half.eye[j];
+            std::memcpy(out.data() + 4 * 16, rel, 12);
+            std::memcpy(out.data() + 6 * 16, half.axis[0], 12);
+            std::memcpy(out.data() + 7 * 16, half.axis[1], 12);
+            std::memcpy(out.data() + 9 * 16, half.axis[2], 12);
+            return true;
+        }
+        if (!ps) return false;
+        std::vector<uint8_t>& pout = replay_reg_scratch_[1];
+        if ((vs_bytes == 10 * 16 || vs_bytes == 11 * 16) && same_xyz(ps, real.axis[0], 1e-4f) &&
+            same_xyz(ps + 16, real.axis[1], 1e-4f) && same_xyz(ps + 3 * 16, real.axis[2], 1e-4f)) { // local light volumes
+            float world[3], rel[3];
+            std::memcpy(world, vs + vs_bytes - 16, 12);
+            for (int i = 0; i < 3; ++i) rel[i] = world[i] - real.eye[i];
+            if (!same_xyz(vs + 4 * 16, rel, 0.01f)) return false;
+            for (int i = 0; i < 3; ++i) rel[i] = world[i] - half.eye[i];
+            std::memcpy(out.data() + 4 * 16, rel, 12);
+            pout.assign(ps, ps + rc.bytes[1]);
+            std::memcpy(pout.data(), half.axis[0], 12);
+            std::memcpy(pout.data() + 16, half.axis[1], 12);
+            std::memcpy(pout.data() + 3 * 16, half.axis[2], 12);
+            replay_ps_regs_ = pout.data();
+            return true;
+        }
+        if (vs_bytes == 8 * 16 && rc.bytes[1] >= 20 * 16 && same_xyz(vs + 4 * 16, real.axis[0], 1e-4f) &&
+            same_xyz(vs + 5 * 16, real.axis[1], 1e-4f) && same_xyz(vs + 7 * 16, real.axis[2], 1e-4f) &&
+            same_xyz(ps + 16 * 16, real.eye, 0.01f)) { // the main deferred resolve (shadow atlas stays tick N's, paired)
+            std::memcpy(out.data() + 4 * 16, half.axis[0], 12);
+            std::memcpy(out.data() + 5 * 16, half.axis[1], 12);
+            std::memcpy(out.data() + 7 * 16, half.axis[2], 12);
+            pout.assign(ps, ps + rc.bytes[1]);
+            std::memcpy(pout.data() + 16 * 16, half.eye, 12);
+            if (same_xyz(ps + 19 * 16, real.axis[2], 1e-4f)) std::memcpy(pout.data() + 19 * 16, half.axis[2], 12);
+            replay_ps_regs_ = pout.data();
+            return true;
+        }
+        return false;
+    }
+    // Static props can swap draw order while the camera moves and pair with a neighbour: a draw whose exact
+    // transform (last 4 rows of an 8/9-row bank, w=1) a TV draw had last tick stays still (Task 21: signs merged).
+    std::vector<std::array<uint8_t, 64>> previous_props_;
+    static bool prop_transform(const uint8_t* data, uint32_t bytes, std::array<uint8_t, 64>& t) {
+        if (bytes != 8 * 16 && bytes != 9 * 16) return false;
+        float w;
+        std::memcpy(&w, data + bytes - 4, 4);
+        if (w != 1.f) return false;
+        std::memcpy(t.data(), data + bytes - 64, 64);
+        return true;
+    }
+    void find_previous_props(const FrameRec& prev) {
+        previous_props_.clear();
+        for (const RecDraw& d : prev.draws) {
+            for (uint32_t i = 0; i < d.slot_count; ++i) {
+                const RecSlot& sl = prev.slots[d.first_slot + i];
+                if (sl.index != 64) continue;
+                const uint8_t* p = prev.data.data() + sl.offset;
+                std::array<uint8_t, 64> t;
+                if (sl.size >= 64 && !std::memcmp(p, cam_prev_.data(), 64) && prop_transform(p, sl.size, t)) previous_props_.push_back(t);
+                break;
+            }
+        }
+        std::sort(previous_props_.begin(), previous_props_.end());
+    }
+    static bool resolve_on() {
+        static const bool on = [] { const char* e = std::getenv("NFS_REPLAY60_RESOLVE"); return !e || e[0] != '0'; }();
+        return on;
+    }
     static uint64_t row_key(uint32_t off, const uint8_t* row) {
         uint64_t h = 1469598103934665603ull ^ off;
         for (int i = 0; i < 16; ++i) h = (h ^ row[i]) * 1099511628211ull;
@@ -3883,6 +4007,24 @@ private:
         const uint32_t min = std::max<uint32_t>(50, draws / 4);
         for (const auto& [k, n] : count)
             if (n >= min) shared_rows_.insert(k);
+        if (trace_replay_frame()) { // (what the shared rows hold)
+            for (const RecDraw& d : cur.draws) {
+                for (uint32_t i = 0; i < d.slot_count; ++i) {
+                    const RecSlot& sl = cur.slots[d.first_slot + i];
+                    if (sl.index != 64 || sl.size <= 64 || sl.size > 4096) continue;
+                    const uint8_t* p = cur.data.data() + sl.offset;
+                    if (std::memcmp(p, cam_cur_.data(), 64) != 0) break;
+                    for (uint32_t off = 64; off + 16 <= sl.size; off += 16) {
+                        if (!shared_rows_.count(row_key(off, p + off))) continue;
+                        float v[4];
+                        std::memcpy(v, p + off, 16);
+                        std::fprintf(stderr, "r60sel shared row c%u = %g %g %g %g (%u draws)\n", off / 16, v[0], v[1], v[2], v[3],
+                                     count[row_key(off, p + off)]);
+                    }
+                    return;
+                }
+            }
+        }
         sel_shared_rows_ += shared_rows_.size();
     }
     void pick_cameras(const FrameRec& prev, const FrameRec& cur) {
@@ -3908,6 +4050,7 @@ private:
             return;
         }
         cam_state_ = 2;
+        if (resolve_on()) find_previous_props(prev);
     }
     void select_constants(uint64_t key, const RegConstants& rc) {
         const FrameRec& cur = recs_[rec_cur_];
@@ -3940,6 +4083,11 @@ private:
         }
         replay_vs_regs_ = out.data();
         if (cam_state_ == 2) ++sel_cam_;
+        if (cam_state_ == 2 && resolve_on() && fix_lighting(rc, out)) {
+            ++sel_light_;
+            outcome = "camera + lighting";
+            return; // (no generic object blend over it)
+        }
         static const bool objects = std::getenv("NFS_REPLAY60_OBJ") != nullptr;
         if (!objects || !found || !blend_frame_ || match_[j] < 0 || rc.bytes[0] <= 64) return;
         const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
@@ -3957,6 +4105,14 @@ private:
         if (!pa || size != rc.bytes[0] || std::memcmp(pb, rc.data[0], size) != 0) return;
         if (std::memcmp(pa, cam_prev_.data(), 64) != 0) return; // (the pair was not under the TV camera last frame)
         if (std::memcmp(pa + 64, pb + 64, size - 64) == 0) return; // (a still object)
+        if (cam_state_ == 2 && resolve_on()) {
+            std::array<uint8_t, 64> t;
+            if (prop_transform(pb, size, t) && std::binary_search(previous_props_.begin(), previous_props_.end(), t)) {
+                ++sel_prop_;
+                outcome = "camera, static prop";
+                return;
+            }
+        }
         // The same object a frame later: most changed rows close (a few may jump: timers, wheel spin, which stay
         // current; PC test 2026-12-12: all-rows-close held up to 780 draws/frame, the player car among them).
         uint32_t changed = 0, near = 0;
