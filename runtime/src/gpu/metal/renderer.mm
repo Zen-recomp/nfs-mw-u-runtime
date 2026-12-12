@@ -1174,11 +1174,11 @@ public:
                     if (position_only_ == 4) {
                         std::fprintf(stderr, "nfs: replay60 selective: %llu frames, %llu cuts/still-camera skips, %.0f camera draws/frame, "
                                              "%.1f objects blended/frame, %.1f held (not close), %.1f still but for shared rows, "
-                                             "%.1f shared rows/frame, %.1f lighting draws/frame, %.1f static props/frame, %.1f wheel draws/frame (%.1f held)\n",
+                                             "%.1f shared rows/frame, %.1f lighting draws/frame, %.1f static props/frame, %.1f wheel draws/frame (%.1f held), %.1f rows made to agree/frame\n",
                                      (unsigned long long)sel_frames_, (unsigned long long)sel_cut_, sel_cam_ / f, sel_obj_ / f,
-                                     sel_obj_far_ / f, sel_shared_ / f, sel_shared_rows_ / f, sel_light_ / f, sel_prop_ / f, sel_wheel_ / f, sel_wheel_held_ / f);
+                                     sel_obj_far_ / f, sel_shared_ / f, sel_shared_rows_ / f, sel_light_ / f, sel_prop_ / f, sel_wheel_ / f, sel_wheel_held_ / f, sel_row_shared_ / f);
                         sel_frames_ = sel_cut_ = sel_cam_ = sel_obj_ = sel_obj_far_ = sel_shared_ = sel_shared_rows_ = 0;
-                        sel_light_ = sel_prop_ = sel_wheel_ = sel_wheel_held_ = 0;
+                        sel_light_ = sel_prop_ = sel_wheel_ = sel_wheel_held_ = sel_row_shared_ = 0;
                     }
                     rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
@@ -4076,6 +4076,10 @@ private:
             }
         }
     }
+    static bool objects_on() {
+        static const bool on = std::getenv("NFS_REPLAY60_OBJ") != nullptr;
+        return on;
+    }
     static bool wheels_on() {
         static const bool on = [] { const char* e = std::getenv("NFS_REPLAY60_WHEELS"); return !e || e[0] != '0'; }();
         return on;
@@ -4138,9 +4142,32 @@ private:
         }
         sel_shared_rows_ += shared_rows_.size();
     }
+    // One decision per object across ALL its passes (tester 4K video 2026-12-13: the road black for a frame).
+    // NFS draws an object in a depth pre-pass and again in a depth-EQUAL colour pass; deciding per draw put one
+    // halfway and the other at this tick, the colour pass then drew nothing. The first draw to output a row
+    // value fixes it: every later draw holding the same current row gets the same output row.
+    struct RowHash {
+        size_t operator()(const std::array<uint8_t, 16>& r) const { return fnv(r.data(), 16); }
+    };
+    std::unordered_map<std::array<uint8_t, 16>, std::array<uint8_t, 16>, RowHash> row_out_;
+    uint64_t sel_row_shared_ = 0;
+    void share_rows(const uint8_t* cur, uint32_t size, std::vector<uint8_t>& out) {
+        for (uint32_t off = 64; off + 16 <= size; off += 16) {
+            if (shared_rows_.count(row_key(off, cur + off))) continue; // (scene settings: always this tick's)
+            std::array<uint8_t, 16> k, v;
+            std::memcpy(k.data(), cur + off, 16);
+            std::memcpy(v.data(), out.data() + off, 16);
+            auto [it, fresh] = row_out_.try_emplace(k, v);
+            if (!fresh && it->second != v) {
+                std::memcpy(out.data() + off, it->second.data(), 16);
+                ++sel_row_shared_;
+            }
+        }
+    }
     void pick_cameras(const FrameRec& prev, const FrameRec& cur) {
         cam_state_ = 0;
         wheel_out_.clear();
+        row_out_.clear();
         ++sel_frames_;
         if (prev.frame + 1 != cur.frame || !best_camera(prev, cam_prev_) || !best_camera(cur, cam_cur_)) {
             ++sel_cut_;
@@ -4196,7 +4223,12 @@ private:
         }
         replay_vs_regs_ = out.data();
         if (cam_state_ == 2) ++sel_cam_;
+        struct Share { // (every return below: this draw's object rows agree with the object's other passes)
+            Renderer* r; const RegConstants& rc; std::vector<uint8_t>& out; bool on = true;
+            ~Share() { if (on && objects_on()) r->share_rows(rc.data[0], rc.bytes[0], out); }
+        } share{this, rc, out};
         if (cam_state_ == 2 && resolve_on() && fix_lighting(rc, out)) {
+            share.on = false;
             ++sel_light_;
             outcome = "camera + lighting";
             return; // (no generic object blend over it)
@@ -4210,14 +4242,13 @@ private:
                         outcome = "camera + wheel";
                     } else {
                         ++sel_wheel_held_;
-                        std::memcpy(out.data(), rc.data[0], 64); // (as a held object: this tick's camera)
-                        outcome = "wheel held, this tick's camera";
+                        outcome = "camera, wheel held";
                     }
                     return; // (one center for every draw of the corner, this tick's spin)
                 }
             }
         }
-        static const bool objects = std::getenv("NFS_REPLAY60_OBJ") != nullptr;
+        const bool objects = objects_on();
         if (!objects || !found || !blend_frame_ || match_[j] < 0 || rc.bytes[0] <= 64) return;
         const RecDraw& a = prev.draws[static_cast<uint32_t>(match_[j])];
         const RecDraw& b = cur.draws[j];
@@ -4259,10 +4290,7 @@ private:
         // majority rule held whole cars, drawn ahead of a halfway camera (tester: the car smaller and higher).
         if (size < 24 * 16 && near * 4 < changed * 3) {
             ++sel_obj_far_; // (two different objects sharing a mesh)
-            // A moving thing that cannot blend is drawn exactly as this tick (its camera too): with a chase camera
-            // that keeps it where the real frame has it, instead of half a step off (parts leaving the car).
-            std::memcpy(out.data(), rc.data[0], 64);
-            outcome = "object held, this tick's camera";
+            outcome = "camera, object held (not close)";
             return;
         }
         bool moved = false;
