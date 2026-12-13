@@ -3682,8 +3682,11 @@ private:
     struct Admission23 {
         bool running = false;
         unsigned cool = 0;
-        double cpuRatio = 9.3 / 12.5, gpuRatio = 1.0;
+        double cpuRatio = 9.3 / 12.5, gpuRatio = 0.6; // (M1 1x: in-between GPU ~10 ms vs real ~16; measured once replays run)
         double predictedCpu = 0, predictedGpu = 0;
+        unsigned why[6] = {};
+        double emaInterval = 0;
+        double sumCpu = 0, sumGpu = 0, sumInt = 0; unsigned n = 0;
         void stop() { running = false; cool = 0; }
         bool allow(double real, double priorCpu, double realGpu, double extraGpu,
                    double copyGpu, bool hadExtra, double interval, bool pressure, bool async = false) {
@@ -3694,14 +3697,22 @@ private:
             if (hadExtra) gpuRatio = std::clamp(extraGpu / realGpu, 0.5, 1.5);
             predictedCpu = std::max(priorCpu, real * (1 + (async ? 0.25 : cpuRatio)));
             predictedGpu = realGpu + copyGpu + (hadExtra ? extraGpu : realGpu * gpuRatio);
-            if ((!async && real >= 14.5) || predictedCpu >= 31 || predictedGpu >= 31 ||
-                (running && interval > 34.5)) {
+            sumCpu += predictedCpu; sumGpu += predictedGpu; sumInt += interval; ++n;
+            // (2026-12-13 M1: the GPU timers include queue waits, so real+extra summed past 31 ms while the same
+            // route ran 30 real + 30 in-between unbudgeted. Guard the outcome instead: the real tick interval.
+            // Estimates stay only as extreme-case limits.)
+            if (interval > 0) emaInterval = emaInterval > 0 ? emaInterval * 0.75 + interval * 0.25 : interval;
+            const bool r0 = !async && real >= 22, r1 = predictedCpu >= 36, r2 = predictedGpu >= 42,
+                       r3 = interval > 40 || emaInterval > 34.5;
+            why[0] += r0; why[1] += r1; why[2] += r2; why[3] += r3;
+            if (r0 || r1 || r2 || r3) {
                 stop();
                 return false;
             }
             if (!running) {
-                if ((!async && real > 13.5) || predictedGpu > 29 || predictedCpu > 29) cool = 0;
+                if ((!async && real > 20) || emaInterval > 33.9) { cool = 0; ++why[4]; }
                 else if (++cool >= 3) running = true;
+                else ++why[5];
             }
             return running;
         }
@@ -3764,8 +3775,18 @@ private:
             s.gpu/g, s.extra/std::max(1u,s.pairs), s.copy/g, s.samples, s.pairs, s.missing,
             budget23_, int(fast23_), int(thread23_));
         lastDropped23_ = drops;
+        std::fprintf(stderr, "nfs: t23 pressure why: no-sample %u old-sample %u (avg age %.1f) no-scan %u slots-busy %u ready-queued %u\n",
+            why23_[0], why23_[1], why23_[1] ? double(whyAge23_) / why23_[1] : 0., why23_[2], why23_[3], why23_[4]);
+        for (auto& w : why23_) w = 0;
+        { auto& g = gate23_; const double k = 1.0 / std::max(1u, g.n);
+          std::fprintf(stderr, "nfs: t23 gate why: real-cpu %u pred-cpu %u pred-gpu %u interval %u warm-reset %u warming %u | avg pred cpu %.1f gpu %.1f interval %.1f\n",
+            g.why[0], g.why[1], g.why[2], g.why[3], g.why[4], g.why[5], g.sumCpu*k, g.sumGpu*k, g.sumInt*k);
+          for (auto& w : g.why) w = 0; g.sumCpu = g.sumGpu = g.sumInt = 0; g.n = 0; }
+        whyAge23_ = 0;
         s = {};
     }
+    unsigned why23_[5] = {};
+    uint64_t whyAge23_ = 0;
     bool admit23() {
         // A replay may have no TV output or the PM4 log may be incomplete.
         // Retire only completed samples, and refuse stale predictions.
@@ -3793,11 +3814,18 @@ private:
         }
         if (!budget23_) return true;
         bool pressure = !prev || prev->frame + 1 != frame_number_ || !new_tv_scan_;
+        why23_[0] += !prev;
+        why23_[1] += prev && prev->frame + 1 != frame_number_;
+        if (prev && prev->frame + 1 != frame_number_) whyAge23_ += frame_number_ - prev->frame;
+        why23_[2] += !new_tv_scan_;
         {
             std::lock_guard lock(present_mutex_);
             unsigned busy = 0;
             for (auto& slot : slots_) busy += slot.busy;
-            pressure |= busy >= 2 || !ready_slots_.empty();
+            // (3 slots: one on screen + one queued is the normal steady state on the M1; only all 3 = backlog)
+            why23_[3] += busy >= 3;
+            why23_[4] += !ready_slots_.empty();
+            pressure |= busy >= 3 || !ready_slots_.empty();
         }
         if (pressure) ++report23_.pressure;
         if (budget23_ != 1 || position_only_ != 4 || pressure || recs_[rec_cur_].overflow ||
