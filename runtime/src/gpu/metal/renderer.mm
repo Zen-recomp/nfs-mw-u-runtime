@@ -63,6 +63,7 @@ NfsCameraSnapshot nfs_camera_latest();
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
+#include <dispatch/dispatch.h>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -922,9 +923,24 @@ public:
                              "surface copies, shadows or write-backs yet)\n",
                      device_.name.UTF8String, scaled(1280, scale_x_), scaled(720, scale_y_));
         window_start_ = now_seconds();
+        replay60_frame_start_ = thread_cpu_seconds();
     }
 
-    ~Renderer() override { report_position_coverage(); }
+    ~Renderer() override {
+        if (present_thread_.joinable()) {
+            {
+                std::lock_guard lock(present_mutex_);
+                present_stop_ = true;
+            }
+            present_cv_.notify_all();
+            present_thread_.join();
+            // Shutdown only. Slot callbacks still use the renderer.
+            id<MTLCommandBuffer> drain = [queue_ commandBuffer];
+            [drain commit];
+            [drain waitUntilCompleted];
+        }
+        report_position_coverage();
+    }
     const char* name() const override { return "Metal (native)"; }
 
     // ------------------------------------------------------------------ draws
@@ -1102,7 +1118,16 @@ public:
 
     void swap() override {
         if (replay60_) {
-            replay60_real_cpu_ += thread_cpu_seconds() - replay60_frame_start_;
+            real23_ = (thread_cpu_seconds() - replay60_frame_start_) * 1000;
+            replay60_real_cpu_ += real23_ * .001;
+            if (measure23_) {
+                replay_scan_valid_ = false;
+                const double t23 = now_seconds();
+                period23_ = (t23 - swap23_) * 1000;
+                swap23_ = t23;
+                prepared23_ = false;
+                planned23_ = 0;
+            }
             present_pending_ = true; // (frame_shown: the replay's image first, then this one)
         } else {
             present();
@@ -1149,6 +1174,7 @@ public:
             }
             for (double& w : present_wait_) w = 0;
             if (replay60_) {
+                if (measure23_) log23(t - window_start_);
                 const double f = std::max<uint64_t>(frames_, 1);
                 std::fprintf(stderr, "nfs: replay60: command processor per title frame: real %.2f ms CPU, replay %.2f ms CPU "
                                      "(%.2f ms wall); %llu replays, %llu shown with a replay image in %.1f s\n",
@@ -1395,8 +1421,12 @@ public:
         early_blit_ = nil;
         std::atomic<double>* busy = &gpu_busy_seconds_;
         UnionBusy* ub = union_.get();
+        auto sample23 = gpu23_;
+        const unsigned stage23 = stage23_;
+        if (sample23) ++sample23->pending;
         [early_ addCompletedHandler:^(id<MTLCommandBuffer> done) {
             const double s = done.GPUEndTime - done.GPUStartTime;
+            if (sample23) sample23->finish(stage23, s, done.status == MTLCommandBufferStatusCompleted);
             if (s > 0 && s < 1) {
                 double old = busy->load();
                 while (!busy->compare_exchange_weak(old, old + s)) {}
@@ -1427,8 +1457,12 @@ public:
             std::atomic<double>* busy = &gpu_busy_seconds_;
             UnionBusy* ub = union_.get();
             std::atomic<uint64_t>* completed = &completed_;
+            auto sample23 = gpu23_;
+            const unsigned stage23 = stage23_;
+            if (sample23) ++sample23->pending;
             [c addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 const double s = done.GPUEndTime - done.GPUStartTime;
+                if (sample23) sample23->finish(stage23, s, done.status == MTLCommandBufferStatusCompleted);
                 if (s > 0 && s < 1) {
                     double old = busy->load();
                     while (!busy->compare_exchange_weak(old, old + s)) {}
@@ -3614,7 +3648,204 @@ private:
     static constexpr uint32_t kRecordSlotMax = 256u << 10;
     static constexpr size_t kRecordBytesMax = 48u << 20;
     static constexpr size_t kBlendRingBytes = 16u << 20;
-    FrameRec recs_[2];
+    // M1 at 1x: 25.7 / 31.9 ms GPU, 12.5 / 14.7+ real CPU. No long average.
+    struct Admission23 {
+        bool running = false;
+        unsigned cool = 0;
+        double cpuRatio = 9.3 / 12.5, gpuRatio = 1.0;
+        double predictedCpu = 0, predictedGpu = 0;
+        void stop() { running = false; cool = 0; }
+        bool allow(double real, double priorCpu, double realGpu, double extraGpu,
+                   double copyGpu, bool hadExtra, double interval, bool pressure) {
+            if (pressure || !(real > 0 && realGpu > 0) || (hadExtra && !(extraGpu > 0))) {
+                stop();
+                return false;
+            }
+            if (hadExtra) gpuRatio = std::clamp(extraGpu / realGpu, 0.5, 1.5);
+            predictedCpu = std::max(priorCpu, real * (1 + cpuRatio));
+            predictedGpu = realGpu + copyGpu + (hadExtra ? extraGpu : realGpu * gpuRatio);
+            if (real >= 14.5 || predictedCpu >= 31 || predictedGpu >= 31 ||
+                (running && interval > 34.5)) {
+                stop();
+                return false;
+            }
+            if (!running) {
+                if (real > 13.5 || predictedGpu > 29 || predictedCpu > 29) cool = 0;
+                else if (++cool >= 3) running = true;
+            }
+            return running;
+        }
+    } gate23_;
+    static int option23(const char* key) {
+        const char* s = std::getenv(key);
+        return s ? std::atoi(s) : 0;
+    }
+    const int budget23_ = replay60_ ? option23("NFS_REPLAY60_BUDGET") : 0;
+    const bool stats23_ = replay60_ && option23("NFS_REPLAY60_STATS");
+    const bool measure23_ = stats23_ || budget23_;
+    const bool fast23_ = position_only_ == 4 && option23("NFS_REPLAY60_FAST");
+    const bool thread23_ = position_only_ == 4 && option23("NFS_REPLAY60_THREAD");
+    struct Sample23 {
+        std::atomic<unsigned> pending{0};
+        std::atomic<uint64_t> ns[3]{};
+        std::atomic<bool> bad{false};
+        bool replay = false;
+        uint64_t frame = 0;
+        void finish(unsigned stage, double seconds, bool ok) {
+            if (!ok || !(seconds > 0 && seconds < 1)) bad.store(true);
+            else ns[stage].fetch_add(uint64_t(seconds * 1e9));
+            --pending;
+        }
+        double ms(unsigned stage) const { return ns[stage].load() * 1e-6; }
+    };
+    // Capture a separate lifetime token per tick. No waiting for timestamp queries.
+    std::shared_ptr<Sample23> gpu23_ = measure23_ ? std::make_shared<Sample23>() : nullptr;
+    std::deque<std::shared_ptr<Sample23>> history23_;
+    unsigned stage23_ = 0;
+    struct Report23 {
+        unsigned ticks = 0, replays = 0, skipped = 0, pressure = 0, samples = 0, pairs = 0, missing = 0;
+        unsigned attempts = 0, veto = 0, indexed = 0;
+        double real = 0, select = 0, translate = 0, record = 0, present = 0, apply = 0;
+        double shared = 0, previous = 0, wheels = 0, cache = 0, pair = 0, worker = 0;
+        double gpu = 0, extra = 0, copy = 0;
+    } report23_;
+    double start23_ = 0, real23_ = 0, selection23_ = 0, lastCpu23_ = 0;
+    double encodeRatio23_ = 9.3 / 12.5, priorPresent23_ = 0, planned23_ = 0;
+    bool prepared23_ = false;
+    double swap23_ = 0, period23_ = 0;
+    std::atomic<unsigned> late23_{0};
+    uint64_t lastDropped23_ = 0;
+    void log23(double elapsed) {
+        auto& s = report23_;
+        const double t = std::max(1u, s.ticks), r = std::max(1u, s.replays);
+        const double g = std::max(1u, s.samples), a = std::max(1u, s.attempts);
+        const uint64_t drops = present_dropped_.load();
+        std::fprintf(stderr, "nfs: t23 real %.2f/s replay %.2f/s skip %u pressure %u drop %llu late-extra %u "
+            "attempts %u veto %u indexed %u CPU-ms/tick real %.2f (record %.2f) present %.2f "
+            "CPU-ms/attempt select %.2f CPU-ms/replay encode %.2f (apply %.2f) "
+            "select-ms pair %.2f shared %.2f previous %.2f wheels %.2f rows %.2f worker-ms/tick %.2f "
+            "GPU-ms real %.2f replay %.2f copy %.2f samples %u paired %u missing %u budget %d fast %d thread %d\n",
+            s.ticks / elapsed, s.replays / elapsed, s.skipped, s.pressure, (unsigned long long)(drops-lastDropped23_),
+            late23_.exchange(0), s.attempts, s.veto, s.indexed,
+            s.real/t, s.record/t, s.present/t, s.select/a, s.translate/r, s.apply/r,
+            s.pair/a, s.shared/a, s.previous/a, s.wheels/a, s.cache/a, s.worker/t,
+            s.gpu/g, s.extra/std::max(1u,s.pairs), s.copy/g, s.samples, s.pairs, s.missing,
+            budget23_, int(fast23_), int(thread23_));
+        lastDropped23_ = drops;
+        s = {};
+    }
+    bool admit23() {
+        // A replay may have no TV output or the PM4 log may be incomplete.
+        // Retire only completed samples, and refuse stale predictions.
+        std::shared_ptr<Sample23> prev;
+        while (!history23_.empty()) {
+            auto p = history23_.front();
+            if (p->pending.load() && history23_.size() < 8) break;
+            history23_.pop_front();
+            if (p->pending.load() || p->bad.load() || p->ms(0) <= 0) {
+                ++report23_.missing;
+                continue;
+            }
+            prev = p;
+            ++report23_.samples;
+            report23_.gpu += p->ms(0);
+            report23_.copy += p->ms(2);
+            if (p->replay) {
+                ++report23_.pairs;
+                report23_.extra += p->ms(1);
+            }
+        }
+        if (!budget23_) return true;
+        bool pressure = !prev || prev->frame + 1 != frame_number_ || !new_tv_scan_;
+        {
+            std::lock_guard lock(present_mutex_);
+            unsigned busy = 0;
+            for (auto& slot : slots_) busy += slot.busy;
+            pressure |= busy >= 2 || !ready_slots_.empty();
+        }
+        if (pressure) ++report23_.pressure;
+        if (budget23_ != 1 || position_only_ != 4 || pressure || recs_[rec_cur_].overflow ||
+            recs_[rec_cur_ ^ 1].overflow) {
+            gate23_.stop();
+            return false;
+        }
+        return gate23_.allow(real23_, lastCpu23_, prev->ms(0), prev->ms(1), prev->ms(2),
+                             prev->replay, period23_, false);
+    }
+    void finish23() {
+        auto& s = report23_;
+        ++s.ticks;
+        const double present = (thread_cpu_seconds() - start23_) * 1000;
+        s.present += present;
+        s.real += real23_;
+        priorPresent23_ = present;
+        lastCpu23_ = real23_ + present + planned23_;
+        gpu23_->frame = frame_number_;
+        if (gpu23_->replay) {
+            ++s.replays;
+            lastCpu23_ += selection23_ + encode23_;
+            encodeRatio23_ = std::clamp(encode23_ / std::max(1., real23_), .5, 1.5);
+            gate23_.cpuRatio = std::clamp((selection23_ + encode23_ + present) / std::max(1., real23_), .6, 1.5);
+        } else ++s.skipped;
+        if (history23_.size() >= 8) { history23_.pop_front(); ++s.missing; }
+        history23_.push_back(std::move(gpu23_));
+        gpu23_ = std::make_shared<Sample23>();
+        stage23_ = 0;
+    }
+    double encode23_ = 0;
+    // The only payload shared with the worker is a sealed CPU record. Never
+    // capture Renderer, guest memory, PM4 log, Metal objects or the presenter.
+    struct Records23 {
+        std::shared_ptr<FrameRec> data[2]{std::make_shared<FrameRec>(), std::make_shared<FrameRec>()};
+        FrameRec& operator[](int i) { return *data[i]; }
+        const FrameRec& operator[](int i) const { return *data[i]; }
+    } recs_;
+    using Groups23 = std::unordered_map<uint64_t, std::vector<uint32_t>>;
+    struct Index23 {
+        std::atomic<bool> ready{false};
+        uint64_t frame = 0;
+        Groups23 groups;
+        std::array<uint8_t,64> camera{};
+        std::unordered_set<uint64_t> tails;
+        bool hasCamera = false;
+        double cpu = 0;
+    };
+    std::shared_ptr<Index23> index23_;
+    static void indexFrame23(const FrameRec& f, Index23& dst) {
+        const double start = thread_cpu_seconds();
+        dst.hasCamera = best_camera(f, dst.camera);
+        for (uint32_t i = 0; i < f.draws.size(); ++i) {
+            const auto& d = f.draws[i];
+            if (d.blend) dst.groups[d.key].push_back(i);
+            if (!dst.hasCamera) continue;
+            uint32_t n = 0;
+            const auto* p = vs_bank(f, d, n);
+            if (p && n > 64 && !std::memcmp(p, dst.camera.data(), 64))
+                dst.tails.insert(fnv(p + 64, n - 64) ^ n);
+        }
+        dst.cpu = (thread_cpu_seconds() - start) * 1000;
+        dst.ready.store(true);
+    }
+    bool indexed23(const FrameRec& prev) const {
+        return index23_ && index23_->frame == prev.frame && index23_->ready.load();
+    }
+    void queueIndex23() {
+        if (!thread23_ || budget23_ >= 2) return;
+        // One job at most. No join on the CP. If late, use the serial path.
+        if (index23_) {
+            if (!index23_->ready.load()) return;
+            report23_.worker += index23_->cpu;
+            index23_.reset();
+        }
+        const std::shared_ptr<const FrameRec> f = recs_.data[rec_cur_];
+        if (f->draws.empty() || f->overflow) return;
+        auto job = std::make_shared<Index23>();
+        job->frame = f->frame;
+        index23_ = job;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            indexFrame23(*f, *job);
+        });
+    }
     int rec_cur_ = 0;
     uint64_t rec_frame_ = 0;
     id<MTLBuffer> blend_ring_[3] = {nil, nil, nil};
@@ -3970,6 +4201,10 @@ private:
     std::unordered_set<uint64_t> previous_objects_; // (bank size, rows c4+) of last tick's TV draws, any layout
     void find_previous_props(const FrameRec& prev) {
         previous_props_.clear();
+        if (indexed23(prev) && index23_->hasCamera && index23_->camera == cam_prev_) {
+            previous_objects_.swap(index23_->tails);
+            return;
+        }
         previous_objects_.clear();
         for (const RecDraw& d : prev.draws) {
             for (uint32_t i = 0; i < d.slot_count; ++i) {
@@ -3978,8 +4213,8 @@ private:
                 const uint8_t* p = prev.data.data() + sl.offset;
                 std::array<uint8_t, 64> t;
                 if (sl.size >= 64 && !std::memcmp(p, cam_prev_.data(), 64)) {
-                    if (prop_transform(p, sl.size, t)) previous_props_.push_back(t);
-                    if (sl.size > 64) previous_objects_.insert(fnv(p + 64, sl.size - 64) ^ sl.size);
+                    if (!fast23_ && prop_transform(p, sl.size, t)) previous_props_.push_back(t);
+                    if (sl.size > 64 && (!fast23_ || !task22_on() || sl.size >= 384)) previous_objects_.insert(fnv(p + 64, sl.size - 64) ^ sl.size);
                 }
                 break;
             }
@@ -4259,12 +4494,15 @@ private:
             return false;
         }
         uint32_t changed = 0, near = 0;
-        for (uint32_t off = 64; off < size; off += 16) {
+        // Large banks have no aggregate near-ratio test. Count changes
+        // during the actual blend, preserving the original diagnostics.
+        const bool once = fast23_ && size >= 384;
+        if (!once) for (uint32_t off = 64; off < size; off += 16) {
             if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off))) continue;
             ++changed;
             near += replay::row_close(pa + off, pb + off);
         }
-        if (!changed) {
+        if (!once && !changed) {
             if (count) ++sel_shared_;
             return false;
         }
@@ -4274,8 +4512,9 @@ private:
         }
         bool moved = false;
         for (uint32_t off = 64; off < size; off += 16) {
-            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off)) ||
-                !replay::row_close(pa + off, pb + off) || !replay::row_blendable(pa + off, pb + off, replay::row_cos_max())) continue;
+            if (!std::memcmp(pa + off, pb + off, 16) || shared_rows_.count(row_key(off, pb + off))) continue;
+            if (once) ++changed;
+            if (!replay::row_close(pa + off, pb + off) || !replay::row_blendable(pa + off, pb + off, replay::row_cos_max())) continue;
             for (int w = 0; w < 4; ++w) {
                 float x, y;
                 std::memcpy(&x, pa + off + w * 4, 4);
@@ -4285,6 +4524,7 @@ private:
             }
             moved = true;
         }
+        if (once && !changed && count) ++sel_shared_;
         if (moved && count) ++sel_obj_;
         return moved;
     }
@@ -4320,7 +4560,9 @@ private:
             ++sel_cut_;
             return;
         }
+        const double sharedStart = stats23_ ? thread_cpu_seconds() : 0;
         find_shared_rows(cur);
+        if (stats23_) report23_.shared += (thread_cpu_seconds() - sharedStart) * 1000;
         if (cam_prev_ == cam_cur_) { // (still camera: only moving objects blend)
             cam_state_ = 1;
             return;
@@ -4336,8 +4578,12 @@ private:
             return;
         }
         cam_state_ = 2;
+        const double previousStart = stats23_ ? thread_cpu_seconds() : 0;
         if (resolve_on()) find_previous_props(prev);
+        if (stats23_) report23_.previous += (thread_cpu_seconds() - previousStart) * 1000;
+        const double wheelsStart = stats23_ ? thread_cpu_seconds() : 0;
         if (wheels_on()) pair_wheels(collect_wheels(prev, cam_prev_, false), collect_wheels(cur, cam_cur_, true));
+        if (stats23_) report23_.wheels += (thread_cpu_seconds() - wheelsStart) * 1000;
     }
     // A material may carry the TV eye in other rows, with packed flags in w.
     // Run after object sharing, including for an unpaired pass.
@@ -4459,13 +4705,19 @@ private:
     }
     void replay_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
         if (replaying_ && position_only_ == 4) {
+            const double applyStart = stats23_ ? thread_cpu_seconds() : 0;
             select_constants(key, rc);
+            if (stats23_) report23_.apply += (thread_cpu_seconds() - applyStart) * 1000;
             return;
         }
         if (replaying_) {
             if (position_only_ && blend) ++position_draws_;
             blend_constants(dc, key, rc);
-        } else record_constants(dc, key, blend, rc);
+        } else if (budget23_ < 2) {
+            const double t = stats23_ ? thread_cpu_seconds() : 0;
+            record_constants(dc, key, blend, rc);
+            if (stats23_) report23_.record += (thread_cpu_seconds() - t) * 1000;
+        }
     }
     // How far apart two draws' constants are: the floats' total change relative to their size (over the first
     // 1 KB of each slot), plus 1 per changed word that is not a float. The same object a frame later: small.
@@ -4509,23 +4761,29 @@ private:
         replay_draw_ = 0;
         blended_.clear();
         blend_used_ = 0;
-        if (blend_ring_[0] == nil) {
+        const bool needRing = !(fast23_ || (budget23_ && position_only_ == 4));
+        if (needRing && blend_ring_[0] == nil) {
             for (auto& ring : blend_ring_) {
                 ring = [device_ newBufferWithLength:kBlendRingBytes
                                             options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
             }
         }
-        wait_for(blend_ring_value_[blend_ring_k_]); // (the GPU done with what it held three frames ago)
+        if (needRing) wait_for(blend_ring_value_[blend_ring_k_]); // (the GPU done with what it held three frames ago)
         const FrameRec& cur = recs_[rec_cur_];
         const FrameRec& prev = recs_[rec_cur_ ^ 1];
         match_.assign(cur.draws.size(), -1);
         blend_frame_ = false;
         if (position_only_ == 4) pick_cameras(prev, cur);
         if (prev.draws.empty() || prev.frame + 1 != cur.frame) return;
-        std::unordered_map<uint64_t, std::vector<uint32_t>> by_key;
-        for (uint32_t i = 0; i < prev.draws.size(); ++i) {
-            if (prev.draws[i].blend) by_key[prev.draws[i].key].push_back(i);
+        const double pairStart = stats23_ ? thread_cpu_seconds() : 0;
+        Groups23 local;
+        const bool ready = indexed23(prev);
+        if (ready) ++report23_.indexed;
+        if (!ready) {
+            for (uint32_t i = 0; i < prev.draws.size(); ++i)
+                if (prev.draws[i].blend) local[prev.draws[i].key].push_back(i);
         }
+        const auto& by_key = ready ? index23_->groups : local;
         // Each 3D draw pairs with the NEAREST unused previous draw of its key (around its place in order), and
         // only when its constants are close: objects the game adds or drops between frames shift the order, and
         // pairing two different objects puts one halfway to the other (a stray block on the road, 2026-12-10).
@@ -4566,7 +4824,12 @@ private:
         rb_matched_ += matched;
         blend_frame_ = scene > 0 && matched * 2 >= scene;
         if (!blend_frame_) ++rb_cut_;
-        if (position_only_ == 4) build_row_cache(prev, cur);
+        if (stats23_) report23_.pair += (thread_cpu_seconds() - pairStart) * 1000;
+        if (position_only_ == 4) {
+            const double t = stats23_ ? thread_cpu_seconds() : 0;
+            build_row_cache(prev, cur);
+            if (stats23_) report23_.cache += (thread_cpu_seconds() - t) * 1000;
+        }
     }
     bool replaying_ = false;
     bool present_pending_ = false;
@@ -4583,22 +4846,60 @@ private:
 
 public:
     uint32_t frames_per_frame() const override { return replay60_ ? 2 : 1; }
-    bool want_replays() override { return replay60_; }
+    bool want_replays() override {
+        if (!measure23_) return replay60_;
+        flush(); // split real and optional GPU timestamps and submit the real work first
+        real23_ = (thread_cpu_seconds() - replay60_frame_start_) * 1000;
+        bool go = admit23();
+        // Last safe veto point. Once replay_frame starts, the CP will
+        // execute the complete log, including clears, copies and writes.
+        if (go && budget23_ == 1) {
+            const double w = now_seconds(), cpu = thread_cpu_seconds();
+            start_blend_replay();
+            prepared23_ = true;
+            planned23_ = (thread_cpu_seconds() - cpu) * 1000;
+            ++report23_.attempts;
+            report23_.select += planned23_;
+            const double spent = std::max(planned23_, (now_seconds() - w) * 1000);
+            if (real23_ + spent + real23_ * encodeRatio23_ + priorPresent23_ >= 31.) {
+                go = false;
+                gate23_.stop();
+                ++report23_.veto;
+            }
+        }
+        stage23_ = go ? 1 : 2;
+        return go;
+    }
     void begin_replay(uint32_t n) override {
         if (!replay60_ || n == 0) return;
+        if (measure23_) {
+            start23_ = thread_cpu_seconds();
+            gpu23_->replay = true;
+        }
         copy_write_backs(); // (the real frame's results reach guest memory before the replay draws over them)
         end_encoders();
-        if (replay_blend_) start_blend_replay();
+        if (replay_blend_ && !prepared23_) start_blend_replay();
         // swap() already counted the frame: the replay draws as the frame it repeats (cube throttle, traces).
         --frame_number_;
         --total_frames_;
         replaying_ = true;
         replay_scan_valid_ = false;
         replay60_t0_ = thread_cpu_seconds();
+        if (measure23_) {
+            if (!prepared23_) ++report23_.attempts;
+            selection23_ = (replay60_t0_ - start23_) * 1000;
+            report23_.select += selection23_;
+        }
         replay60_w0_ = now_seconds();
     }
     void end_replay() override {
         if (!replaying_) return;
+        if (measure23_) {
+            flush();
+            encode23_ = (thread_cpu_seconds() - replay60_t0_) * 1000;
+            report23_.translate += encode23_;
+            stage23_ = 2;
+        }
         replaying_ = false;
         ++frame_number_;
         ++total_frames_;
@@ -4613,6 +4914,11 @@ public:
         ++replay60_count_;
     }
     void frame_shown() override {
+        if (measure23_) {
+            if (!stage23_) flush(); // incomplete PM4 log
+            stage23_ = 2;
+            start23_ = thread_cpu_seconds();
+        }
         if (present_pending_) {
             present_pending_ = false;
             present();
@@ -4621,10 +4927,16 @@ public:
             flush();
             blend_ring_value_[blend_ring_k_] = submitted_; // (everything that reads it is submitted by now)
             blend_ring_k_ = (blend_ring_k_ + 1) % 3;
+            queueIndex23();
             rec_cur_ ^= 1;
+            // A late reader may pin the old allocation. Rotate in a fresh
+            // record only then. No guest data or GPU resource is recycled.
+            if (recs_.data[rec_cur_].use_count() != 1)
+                recs_.data[rec_cur_] = std::make_shared<FrameRec>();
             recs_[rec_cur_].clear();
             recs_[rec_cur_].frame = ++rec_frame_;
         }
+        if (measure23_) { flush(); finish23(); }
         replay60_frame_start_ = thread_cpu_seconds();
     }
 private:
@@ -4730,7 +5042,7 @@ private:
     // waiting for drawables no longer holds up the title.
     struct PresentSlot {
         id<MTLTexture> real = nil, extra = nil;
-        bool busy = false;
+        bool busy = false, hasExtra = false;
     };
     std::array<PresentSlot, 3> slots_{};
     std::deque<int> ready_slots_;
@@ -4774,6 +5086,17 @@ private:
             auto counts = shown_;
             const auto show = [&](id<MTLTexture> image, bool generated, bool last) {
                 id<CAMetalDrawable> d = [layer_ nextDrawable];
+                // If nextDrawable blocked and another tick arrived, spend
+                // this drawable on the real image and retire this slot.
+                if (budget23_ && generated && d) {
+                    std::lock_guard lock(present_mutex_);
+                    if (!ready_slots_.empty()) {
+                        image = slot.real;
+                        generated = false;
+                        last = true;
+                        ++late23_;
+                    }
+                }
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 if (d) {
                     show_on_drawable(cb, d, image);
@@ -4795,8 +5118,14 @@ private:
                     }];
                 }
                 [cb commit];
+                return last;
             };
-            if (slot.extra) show(slot.extra, true, false);
+            bool showExtra = slot.hasExtra;
+            if (budget23_ && showExtra) {
+                std::lock_guard lock(present_mutex_);
+                if (!ready_slots_.empty()) { showExtra = false; ++late23_; }
+            }
+            if (showExtra && show(slot.extra, true, false)) continue;
             show(slot.real, false, true);
         }
     }
@@ -4819,19 +5148,26 @@ private:
 
     bool present_threaded(double dt, uint64_t after) {
         static const bool on = std::getenv("NFS_METAL_PRESENT_THREAD") != nullptr;
-        if (!on || !(interp_requested_ || replay60_)) return false; // (NFS_REPLAY60: its image as the extra one)
+        if ((!on && !budget23_) || !(interp_requested_ || replay60_)) return false; // (NFS_REPLAY60: its image as the extra one)
         if (!present_thread_.joinable()) present_thread_ = std::thread([this] { present_loop(); });
         // A free slot: wait a little for the presenter, else drop this frame (the title must not stall).
         int i = -1;
         {
             std::unique_lock lock(present_mutex_);
-            present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
+            if (!budget23_) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                 for (auto& s : slots_) if (!s.busy) return true;
                 return false;
             });
             for (int k = 0; k < 3 && i < 0; ++k) {
                 const int c = (present_slot_next_ + k) % 3;
                 if (!slots_[c].busy) i = c;
+            }
+            // Only discard slots still in the deque. A dequeued slot
+            // belongs to the presenter until its last GPU read completes.
+            if (budget23_ && i < 0 && !ready_slots_.empty()) {
+                i = ready_slots_.front();
+                ready_slots_.pop_front();
+                ++present_dropped_;
             }
             if (i >= 0) slots_[i].busy = true;
         }
@@ -4856,14 +5192,16 @@ private:
 #endif
         }
         PresentSlot& slot = slots_[i];
-        slot.extra = extra ? slot_copy(upscale(extra, w, h), slot.extra) : nil;
+        if (extra) slot.extra = slot_copy(upscale(extra, w, h), slot.extra);
+        else if (!budget23_) slot.extra = nil;
+        slot.hasExtra = extra != nil && slot.extra != nil;
         __strong id<MTLTexture>& real_keep = slot.real;
         slot.real = slot_copy(upscale(display_values(scan_[0], tv_values_), w, h), real_keep);
         if (extra) ++extra_presents_;
         ++real_presents_;
         if (pre_hud_scan_valid_) dump_frame(pre_hud_scan_, "prehud");
         dump_frame(slot.real, "real");
-        if (slot.extra) dump_frame(slot.extra, "gen");
+        if (slot.hasExtra) dump_frame(slot.extra, "gen");
         last_present_submit_ = flush();
         {
             std::lock_guard lock(present_mutex_);
@@ -4893,6 +5231,7 @@ private:
         if (!w || !h) return;
         if (resized) layer_.drawableSize = CGSizeMake(w, h);
         end_encoders();
+        if (budget23_ && !fresh_scan) return;
         if (fresh_scan && present_threaded(dt, after)) return;
         double tp0 = now_seconds();
         id<CAMetalDrawable> first = [layer_ nextDrawable];
