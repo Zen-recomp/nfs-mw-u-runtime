@@ -66,6 +66,7 @@ NfsCameraSnapshot nfs_camera_latest();
 #include <dispatch/dispatch.h>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -923,10 +924,17 @@ public:
                              "surface copies, shadows or write-backs yet)\n",
                      device_.name.UTF8String, scaled(1280, scale_x_), scaled(720, scale_y_));
         window_start_ = now_seconds();
+        if (async24_) reset24();
+        if (async24_) streamEvent24_ = [device_ newEvent];
+        if (option23("NFS_REPLAY60_ASYNC") == 1) {
+            std::fprintf(stderr, "nfs: t24 async %d budget %d POSONLY %u spatial %d (requires POSONLY=4 and NFS_METALFX=0)\n",
+                         int(async24_), budget23_, position_only_, int(spatial_requested_));
+        }
         replay60_frame_start_ = thread_cpu_seconds();
     }
 
     ~Renderer() override {
+        if (async24_) worker24_.stop();
         if (present_thread_.joinable()) {
             {
                 std::lock_guard lock(present_mutex_);
@@ -1104,7 +1112,15 @@ public:
                 pre_hud_scan_valid_ = pre_hud_scan_ != nil;
             }
         }
-        if (index == 0 && fxaa_copy(t->texture, scan, width, height)) return;
+        const bool aa = index == 0 && fxaa_copy(t->texture, scan, width, height);
+        if (index == 0 && tape24_) {
+            tape24_->copy(Op24::Scan, t->texture, nil, width, height);
+            if (aa) {
+                tape24_->aa = fxaa_pipeline_;
+                tape24_->aaSampler = fxaa_sampler_;
+            }
+        }
+        if (aa) return;
         [blit copyFromTexture:t->texture
                   sourceSlice:0
                   sourceLevel:0
@@ -1174,6 +1190,7 @@ public:
             }
             for (double& w : present_wait_) w = 0;
             if (replay60_) {
+                if (async24_) log24(t - window_start_);
                 if (measure23_) log23(t - window_start_);
                 const double f = std::max<uint64_t>(frames_, 1);
                 std::fprintf(stderr, "nfs: replay60: command processor per title frame: real %.2f ms CPU, replay %.2f ms CPU "
@@ -1478,6 +1495,10 @@ public:
                     }
                 }
             }];
+            if (streamDirty24_ && streamEvent24_) {
+                [c encodeSignalEvent:streamEvent24_ value:++streamVersion24_];
+                streamDirty24_ = false;
+            }
             [c commit];
             std::lock_guard lock(in_flight_mutex_);
             in_flight_.push_back({value, c});
@@ -1633,7 +1654,8 @@ private:
             current_chunk_ = -1;
             const uint64_t done = completed_.load();
             for (size_t i = 0; i < chunks_.size(); ++i) {
-                if (chunks_[i].last_use <= done && chunks_[i].size >= bytes + align) {
+                if (chunks_[i].last_use <= done && chunks_[i].size >= bytes + align &&
+                    (!async24_ || chunks_[i].lease.use_count() <= 1)) {
                     current_chunk_ = static_cast<int>(i);
                     chunks_[i].used = 0;
                     break;
@@ -1659,6 +1681,7 @@ private:
         id<MTLBuffer> buffer;
         size_t size, used;
         uint64_t last_use;
+        std::shared_ptr<int> lease{};
     };
     std::vector<Chunk> chunks_;
     int current_chunk_ = -1;
@@ -1882,6 +1905,7 @@ private:
         d.storageMode = MTLStorageModePrivate;
         id<MTLTexture> fresh = [device_ newTextureWithDescriptor:d];
         if (fresh == nil) return;
+        if (tape24_) tape24_->copy(Op24::All, t.texture, fresh);
         if (id<MTLBlitCommandEncoder> blit = blit_encoder("pfv upgrade")) [blit copyFromTexture:t.texture toTexture:fresh];
         t.texture = fresh;
         t.views.clear();
@@ -1913,6 +1937,7 @@ private:
 
     void copy_rectangle(id<MTLTexture> src, NSUInteger sy, id<MTLTexture> dst, NSUInteger dy,
                         NSUInteger w, NSUInteger h, const char* why) {
+        if (tape24_) tape24_->copy(Op24::Rect, src, dst, w, h, sy, dy);
         [blit_encoder(why) copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, sy, 0)
                                 sourceSize:MTLSizeMake(w, h, 1) toTexture:dst destinationSlice:0 destinationLevel:0
                          destinationOrigin:MTLOriginMake(0, dy, 0)];
@@ -2014,6 +2039,7 @@ private:
         end_encoders("pending clear");
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         apply_clear(rp, t);
+        if (tape24_) tape24_->pass(rp);
         [[cmd() renderCommandEncoderWithDescriptor:rp] endEncoding];
     }
     // Sets `t` (with its pending clear, if any) as an attachment of `rp`; color index `i`.
@@ -2321,6 +2347,7 @@ private:
                 blit = blit_encoder("texture from target");
                 ++copytex_counts_[t.level_address[0]];
             }
+            if (tape24_) tape24_->copy(Op24::Rect, from, t.texture, width, height, 0, 0, c.layer, c.level);
             [blit copyFromTexture:from
                       sourceSlice:0
                       sourceLevel:0
@@ -2337,6 +2364,7 @@ private:
             for (uint32_t level = 1; level < levels && !missing; ++level) {
                 missing = std::none_of(copies.begin(), copies.end(), [&](const Copy& c) { return c.level == level; });
             }
+            if (missing && tape24_) tape24_->copy(Op24::Mips, t.texture, nil);
             if (missing) [blit generateMipmapsForTexture:t.texture];
         }
         if (static const bool trace = std::getenv("NFS_METAL_TRACE_CUBE") != nullptr; trace && layered) {
@@ -2496,6 +2524,7 @@ private:
                     const uint32_t y = k * slice_h;
                     if (y >= t.texture.height) break;
                     const uint32_t h = std::min<uint32_t>(slice_h, static_cast<uint32_t>(t.texture.height) - y);
+                    if (tape24_) tape24_->copy(Op24::Depth, stacked[k]->texture, t.texture, w, h, 0, y, 0, 0, w*bpp);
                     [blit copyFromTexture:stacked[k]->texture
                                      sourceSlice:0
                                      sourceLevel:0
@@ -2559,6 +2588,7 @@ private:
                     stencil_staging_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
                 }
                 id<MTLBlitCommandEncoder> blit = blit_encoder("stencil texture");
+                if (tape24_) tape24_->copy(Op24::Stencil, src->texture, t.stack.parentTexture, w, h, 0, 0, 0, 0, w);
                 [blit copyFromTexture:src->texture
                                  sourceSlice:0
                                  sourceLevel:0
@@ -3656,21 +3686,21 @@ private:
         double predictedCpu = 0, predictedGpu = 0;
         void stop() { running = false; cool = 0; }
         bool allow(double real, double priorCpu, double realGpu, double extraGpu,
-                   double copyGpu, bool hadExtra, double interval, bool pressure) {
+                   double copyGpu, bool hadExtra, double interval, bool pressure, bool async = false) {
             if (pressure || !(real > 0 && realGpu > 0) || (hadExtra && !(extraGpu > 0))) {
                 stop();
                 return false;
             }
             if (hadExtra) gpuRatio = std::clamp(extraGpu / realGpu, 0.5, 1.5);
-            predictedCpu = std::max(priorCpu, real * (1 + cpuRatio));
+            predictedCpu = std::max(priorCpu, real * (1 + (async ? 0.25 : cpuRatio)));
             predictedGpu = realGpu + copyGpu + (hadExtra ? extraGpu : realGpu * gpuRatio);
-            if (real >= 14.5 || predictedCpu >= 31 || predictedGpu >= 31 ||
+            if ((!async && real >= 14.5) || predictedCpu >= 31 || predictedGpu >= 31 ||
                 (running && interval > 34.5)) {
                 stop();
                 return false;
             }
             if (!running) {
-                if (real > 13.5 || predictedGpu > 29 || predictedCpu > 29) cool = 0;
+                if ((!async && real > 13.5) || predictedGpu > 29 || predictedCpu > 29) cool = 0;
                 else if (++cool >= 3) running = true;
             }
             return running;
@@ -3680,14 +3710,16 @@ private:
         const char* s = std::getenv(key);
         return s ? std::atoi(s) : 0;
     }
-    const int budget23_ = replay60_ ? option23("NFS_REPLAY60_BUDGET") : 0;
+    const bool async24_ = position_only_ == 4 && !spatial_requested_ && option23("NFS_REPLAY60_ASYNC") == 1;
+    const int budget23_ = async24_ && !std::getenv("NFS_REPLAY60_BUDGET") ? 1 :
+        (replay60_ ? option23("NFS_REPLAY60_BUDGET") : 0);
     const bool stats23_ = replay60_ && option23("NFS_REPLAY60_STATS");
-    const bool measure23_ = stats23_ || budget23_;
+    const bool measure23_ = stats23_ || budget23_ || async24_;
     const bool fast23_ = position_only_ == 4 && option23("NFS_REPLAY60_FAST");
     const bool thread23_ = position_only_ == 4 && option23("NFS_REPLAY60_THREAD");
     struct Sample23 {
         std::atomic<unsigned> pending{0};
-        std::atomic<uint64_t> ns[3]{};
+        std::atomic<uint64_t> ns[4]{};
         std::atomic<bool> bad{false};
         bool replay = false;
         uint64_t frame = 0;
@@ -3707,7 +3739,7 @@ private:
         unsigned attempts = 0, veto = 0, indexed = 0;
         double real = 0, select = 0, translate = 0, record = 0, present = 0, apply = 0;
         double shared = 0, previous = 0, wheels = 0, cache = 0, pair = 0, worker = 0;
-        double gpu = 0, extra = 0, copy = 0;
+        double gpu = 0, extra = 0, copy = 0, snapshot = 0;
     } report23_;
     double start23_ = 0, real23_ = 0, selection23_ = 0, lastCpu23_ = 0;
     double encodeRatio23_ = 9.3 / 12.5, priorPresent23_ = 0, planned23_ = 0;
@@ -3753,6 +3785,10 @@ private:
             if (p->replay) {
                 ++report23_.pairs;
                 report23_.extra += p->ms(1);
+                if (async24_) {
+                    snapshot24_ = p->ms(3);
+                    report23_.snapshot += snapshot24_;
+                }
             }
         }
         if (!budget23_) return true;
@@ -3769,8 +3805,9 @@ private:
             gate23_.stop();
             return false;
         }
-        return gate23_.allow(real23_, lastCpu23_, prev->ms(0), prev->ms(1), prev->ms(2),
-                             prev->replay, period23_, false);
+        return gate23_.allow(real23_, lastCpu23_, prev->ms(0), prev->ms(1),
+                             prev->ms(2) + (async24_ ? snapshot24_ : 0.),
+                             prev->replay, period23_, false, async24_);
     }
     void finish23() {
         auto& s = report23_;
@@ -4757,11 +4794,344 @@ private:
         return static_cast<float>(change / size) + static_cast<float>(odd);
     }
     // At the replay's start: the ring it blends into, and this frame's 3D draws paired with the previous frame's.
+    // Capture after guest translation. Never put a Target*, Shader*, register
+    // pointer, CP encoder or an unrelocated guest address in the sealed tape.
+    struct Use24 {
+        abi::Buffer b;
+        unsigned slot;
+    };
+    struct Texture24 {
+        id<MTLTexture> texture;
+        id<MTLSamplerState> sampler;
+        unsigned binding;
+    };
+    struct Draw24 {
+        id<MTLRenderPipelineState> pipe;
+        id<MTLDepthStencilState> depth;
+        id<MTLBuffer> indices;
+        NSUInteger offset;
+        MTLPrimitiveType topology;
+        EncoderState state;
+        uint32_t instances, count, record;
+        bool discard;
+        unsigned first, last, tex, endTex, off[2]{}, len[2]{};
+        uint64_t shader[2]{};
+        uint8_t tail[sizeof(abi::DrawConstants) - offsetof(abi::DrawConstants, base_vertex)];
+    };
+    struct Span24 {
+        uint64_t lo, hi, at;
+        unsigned region;
+    };
+    enum class Op24 { Pass, Draw, Rect, All, Depth, Stencil, Mips, Scan };
+    struct Copy24 {
+        id<MTLTexture> from, to;
+        NSUInteger w, h, sy, dy, slice, level, pitch;
+    };
+    struct Tape24 {
+        std::vector<std::pair<Op24, unsigned>> ops;
+        std::vector<MTLRenderPassDescriptor*> passes;
+        std::vector<Copy24> copies;
+        std::vector<Draw24> draws;
+        std::vector<Use24> uses;
+        std::vector<Texture24> textures;
+        std::vector<uint8_t> regs;
+        std::vector<std::shared_ptr<int>> leases;
+        id<MTLBuffer> heap = nil, scratch = nil;
+        id<MTLTexture> scan = nil;
+        id<MTLComputePipelineState> aa = nil;
+        id<MTLSamplerState> aaSampler = nil;
+        unsigned scans = 0;
+        bool failed = false;
+        NSUInteger staging = 0;
+        void pass(MTLRenderPassDescriptor* rp) {
+            ops.emplace_back(Op24::Pass, unsigned(passes.size()));
+            // Descriptor created for this pass only. Copy also freezes its attachments.
+            passes.push_back([rp copy]);
+        }
+        void copy(Op24 op, id<MTLTexture> src, id<MTLTexture> dst, NSUInteger w = 0, NSUInteger h = 0,
+                  NSUInteger sy = 0, NSUInteger dy = 0, NSUInteger slice = 0, NSUInteger level = 0,
+                  NSUInteger pitch = 0) {
+            ops.emplace_back(op, unsigned(copies.size()));
+            copies.push_back({src, dst, w, h, sy, dy, slice, level, pitch});
+            staging = std::max(staging, pitch * h);
+            if (op == Op24::Scan) ++scans;
+        }
+    };
+    std::shared_ptr<Tape24> tape24_;
+    std::vector<Span24> spans24_; // CP only, contains guest offsets
+    NSUInteger bytes24_ = 0;
+    bool send24_ = false;
+    void reset24() {
+        send24_ = false;
+        tape24_.reset();
+        if (!async24_ || budget23_ == 2) return;
+        tape24_ = std::make_shared<Tape24>();
+        auto& p = *tape24_;
+        p.draws.reserve(5500);
+        p.uses.reserve(12000);
+        p.textures.reserve(24000);
+        p.regs.reserve(2u << 20);
+        p.ops.reserve(6200);
+    }
+    static abi::Buffer& at24(abi::DrawConstants& dc, unsigned slot) {
+        return slot < 64 ? *dc_slot(dc, slot) : dc.vb[slot - 64];
+    }
+    // Merge only within one contiguous committed Metal mapping. Preserve the
+    // two low address bits used by the translated shaders for unaligned loads.
+    bool layout24(Tape24& p) {
+        spans24_.clear();
+        for (auto& u : p.uses) {
+            const uint64_t a = uint64_t{u.b.address_hi} << 32 | u.b.address_lo;
+            const auto hi = (a + u.b.size + 3) & ~uint64_t{3};
+            unsigned g = 0;
+            for (; g < guest_.size(); ++g) {
+                const uint64_t base = guest_[g].buffer.gpuAddress;
+                if (a >= base && hi <= base + guest_[g].size) break;
+            }
+            if (g == guest_.size() || hi <= a) return false;
+            spans24_.push_back({a & ~uint64_t{3}, hi, 0, g});
+        }
+        std::sort(spans24_.begin(), spans24_.end(), [](auto a, auto b) { return a.lo < b.lo; });
+        size_t n = 0;
+        for (auto s : spans24_) {
+            if (n && s.region == spans24_[n-1].region && s.lo <= spans24_[n-1].hi + 256)
+                spans24_[n-1].hi = std::max(spans24_[n-1].hi, s.hi);
+            else spans24_[n++] = s;
+        }
+        spans24_.resize(n);
+        bytes24_ = 0;
+        for (auto& s : spans24_) {
+            s.at = bytes24_;
+            bytes24_ += s.hi - s.lo;
+            if (bytes24_ > (32u << 20)) return false;
+        }
+        for (auto& u : p.uses) {
+            const uint64_t a = uint64_t{u.b.address_hi} << 32 | u.b.address_lo;
+            auto it = std::upper_bound(spans24_.begin(), spans24_.end(), a,
+                [](uint64_t key, const Span24& s) { return key < s.lo; });
+            if (it == spans24_.begin() || a + u.b.size > (--it)->hi) return false;
+            u.b.address_lo = uint32_t(it->at + (a - it->lo));
+            u.b.address_hi = 0;
+        }
+        return true;
+    }
+    bool select24(Tape24& p) {
+        auto& cur = recs_[rec_cur_];
+        for (const auto& d : p.draws) {
+            if (d.record >= cur.draws.size()) return false;
+            RegConstants rc;
+            for (int i = 0; i < 2; ++i) {
+                if (d.len[i]) rc.data[i] = p.regs.data() + d.off[i];
+                rc.bytes[i] = d.len[i];
+                rc.shader[i] = d.shader[i];
+            }
+            // A scissor/cull return may have recorded a bank without drawing.
+            replay_draw_ = d.record;
+            replay_vs_regs_ = replay_ps_regs_ = nullptr;
+            select_constants(cur.draws[d.record].key, rc);
+            if (replay_vs_regs_ && d.len[0]) std::memcpy(p.regs.data()+d.off[0], replay_vs_regs_, d.len[0]);
+            if (replay_ps_regs_ && d.len[1]) std::memcpy(p.regs.data()+d.off[1], replay_ps_regs_, d.len[1]);
+        }
+        replay_vs_regs_ = replay_ps_regs_ = nullptr;
+        return true;
+    }
+    // No Renderer instance on the encoder thread. Commands here are fully
+    // resolved and resources stay retained through the completion handler.
+    struct Result24 {
+        std::atomic<int> encoded{0}; // 0 queued, 1 committed, -1 unusable
+    };
+    struct Totals24 {
+        std::atomic<uint64_t> cpu{0}, wall{0}, gpu{0}, completed{0}, errors{0};
+        std::atomic<bool> busy{false}, disabled{false};
+    };
+    struct Report24 {
+        uint64_t sent = 0, invalid = 0, pressure = 0, late = 0, bytes = 0, spans = 0;
+        double capture = 0, layout = 0, copy = 0;
+    } report24_;
+    std::shared_ptr<Totals24> totals24_ = async24_ ? std::make_shared<Totals24>() : nullptr;
+    static bool emit24(const Tape24& p, id<MTLCommandBuffer> cb) {
+        id<MTLRenderCommandEncoder> e = nil;
+        id<MTLBlitCommandEncoder> blit = nil;
+        id<MTLRenderPipelineState> lastPipe = nil;
+        id<MTLDepthStencilState> lastDepth = nil;
+        const uint64_t base = p.heap.gpuAddress;
+        for (const auto& [op, i] : p.ops) {
+            if (op != Op24::Draw && e) {
+                [e endEncoding];
+                e = nil;
+            }
+            if ((op == Op24::Pass || op == Op24::Scan) && blit) {
+                [blit endEncoding];
+                blit = nil;
+            }
+            if (op == Op24::Pass) {
+                e = [cb renderCommandEncoderWithDescriptor:p.passes[i]];
+                if (!e) return false;
+                lastPipe = nil;
+                lastDepth = nil;
+                if (p.heap) [e useResource:p.heap usage:MTLResourceUsageRead
+                                      stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                continue;
+            }
+            if (op == Op24::Draw) {
+                if (!e) return false;
+                const auto& d = p.draws[i];
+                if (lastPipe != d.pipe) {
+                    [e setRenderPipelineState:d.pipe];
+                    lastPipe = d.pipe;
+                }
+                if (lastDepth != d.depth) {
+                    [e setDepthStencilState:d.depth];
+                    lastDepth = d.depth;
+                }
+                abi::DrawConstants dc{};
+                std::memcpy(&dc.base_vertex, d.tail, sizeof d.tail);
+                for (unsigned j = d.first; j < d.last; ++j) {
+                    auto b = p.uses[j].b;
+                    const uint64_t a = base + b.address_lo;
+                    b.address_lo = uint32_t(a);
+                    b.address_hi = uint32_t(a >> 32);
+                    at24(dc,p.uses[j].slot) = b;
+                }
+                [e setVertexBytes:&dc length:sizeof dc atIndex:0];
+                if (!d.discard) [e setFragmentBytes:&dc length:sizeof dc atIndex:0];
+                if (d.len[0]) [e setVertexBytes:p.regs.data()+d.off[0] length:d.len[0] atIndex:1];
+                if (d.len[1]) [e setFragmentBytes:p.regs.data()+d.off[1] length:d.len[1] atIndex:1];
+                for (unsigned j = d.tex; j < d.endTex; ++j) {
+                    const auto& t = p.textures[j];
+                    if (t.binding < 32) {
+                        [e setVertexTexture:t.texture atIndex:t.binding];
+                        [e setVertexSamplerState:t.sampler atIndex:t.binding];
+                    } else {
+                        [e setFragmentTexture:t.texture atIndex:t.binding-32];
+                        [e setFragmentSamplerState:t.sampler atIndex:t.binding-32];
+                    }
+                }
+                const auto& s = d.state;
+                [e setViewport:s.viewport];
+                [e setScissorRect:s.scissor];
+                [e setCullMode:static_cast<MTLCullMode>(s.cull)];
+                [e setFrontFacingWinding:static_cast<MTLWinding>(s.winding)];
+                [e setTriangleFillMode:static_cast<MTLTriangleFillMode>(s.fill)];
+                [e setDepthClipMode:static_cast<MTLDepthClipMode>(s.clip)];
+                [e setDepthBias:s.bias[0] slopeScale:s.bias[1] clamp:s.bias[2]];
+                [e setBlendColorRed:s.blend[0] green:s.blend[1] blue:s.blend[2] alpha:s.blend[3]];
+                if (s.stencil_ref >= 0)
+                    [e setStencilFrontReferenceValue:uint32_t(s.stencil_ref >> 8)
+                                  backReferenceValue:uint32_t(s.stencil_ref & 255)];
+                if (d.indices) {
+                    [e drawIndexedPrimitives:d.topology indexCount:d.count indexType:MTLIndexTypeUInt32
+                                 indexBuffer:d.indices indexBufferOffset:d.offset instanceCount:d.instances];
+                } else {
+                    [e drawPrimitives:d.topology vertexStart:0 vertexCount:d.count instanceCount:d.instances];
+                }
+                continue;
+            }
+            const auto& c = p.copies[i];
+            if (op == Op24::Scan && p.aa) {
+                id<MTLComputeCommandEncoder> aa = [cb computeCommandEncoder];
+                if (!aa) return false;
+                [aa setComputePipelineState:p.aa];
+                [aa setTexture:c.from atIndex:0];
+                [aa setTexture:p.scan atIndex:1];
+                [aa setSamplerState:p.aaSampler atIndex:0];
+                uint32_t sz[4] = {uint32_t(c.w),uint32_t(c.h),uint32_t(c.from.width),uint32_t(c.from.height)};
+                [aa setBytes:sz length:sizeof sz atIndex:0];
+                [aa dispatchThreads:MTLSizeMake(c.w,c.h,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+                [aa endEncoding];
+                continue;
+            }
+            if (!blit) blit = [cb blitCommandEncoder];
+            if (!blit) return false;
+            if (op == Op24::All) {
+                [blit copyFromTexture:c.from toTexture:c.to];
+            } else if (op == Op24::Mips) {
+                [blit generateMipmapsForTexture:c.from];
+            } else if (op == Op24::Depth || op == Op24::Stencil) {
+                const MTLBlitOption opt = op == Op24::Depth ? MTLBlitOptionDepthFromDepthStencil :
+                                                              MTLBlitOptionStencilFromDepthStencil;
+                [blit copyFromTexture:c.from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                           sourceSize:MTLSizeMake(c.w,c.h,1) toBuffer:p.scratch destinationOffset:0
+               destinationBytesPerRow:c.pitch destinationBytesPerImage:c.pitch*c.h options:opt];
+                [blit copyFromBuffer:p.scratch sourceOffset:0 sourceBytesPerRow:c.pitch
+                 sourceBytesPerImage:c.pitch*c.h sourceSize:MTLSizeMake(c.w,c.h,1)
+                           toTexture:c.to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,c.dy,0)];
+            } else {
+                id<MTLTexture> dst = op == Op24::Scan ? p.scan : c.to;
+                [blit copyFromTexture:c.from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,c.sy,0)
+                           sourceSize:MTLSizeMake(c.w,c.h,1) toTexture:dst destinationSlice:c.slice
+                     destinationLevel:c.level destinationOrigin:MTLOriginMake(0,c.dy,0)];
+            }
+        }
+        if (e) [e endEncoding];
+        if (blit) [blit endEncoding];
+        return true;
+    }
+
+    struct Job24 {
+        std::shared_ptr<const Tape24> tape;
+        std::shared_ptr<Result24> result;
+        std::shared_ptr<Totals24> totals;
+        id<MTLCommandBuffer> cb = nil;
+    };
+    struct Worker24 {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::thread thread;
+        Job24 next;
+        bool stopping = false;
+        void run() {
+            for (;;) {
+                @autoreleasepool {
+                    Job24 j;
+                    {
+                        std::unique_lock lock(mutex);
+                        cv.wait(lock, [&]{ return stopping || next.tape; });
+                        if (!next.tape) return;
+                        j = std::move(next);
+                    }
+                    const double wall = now_seconds(), cpu = thread_cpu_seconds();
+                    const bool ok = emit24(*j.tape, j.cb);
+                    // An enqueued command buffer must always be committed,
+                    // even when the image has been superseded or rejected.
+                    [j.cb commit];
+                    j.totals->cpu += uint64_t((thread_cpu_seconds()-cpu)*1e9);
+                    j.totals->wall += uint64_t((now_seconds()-wall)*1e9);
+                    if (!ok) {
+                        ++j.totals->errors;
+                        j.totals->disabled.store(true);
+                    }
+                    j.result->encoded.store(ok ? 1 : -1);
+                    j.result->encoded.notify_all();
+                }
+            }
+        }
+        void start() {
+            if (!thread.joinable()) thread = std::thread([this]{ run(); });
+        }
+        void submit(Job24 j) {
+            {
+                std::lock_guard lock(mutex);
+                next = std::move(j);
+            }
+            cv.notify_one();
+        }
+        void stop() {
+            if (!thread.joinable()) return;
+            {
+                std::lock_guard lock(mutex);
+                stopping = true;
+            }
+            cv.notify_one();
+            thread.join();
+        }
+        ~Worker24() { stop(); }
+    } worker24_;
     void start_blend_replay() {
         replay_draw_ = 0;
         blended_.clear();
         blend_used_ = 0;
-        const bool needRing = !(fast23_ || (budget23_ && position_only_ == 4));
+        const bool needRing = !(async24_ || fast23_ || (budget23_ && position_only_ == 4));
         if (needRing && blend_ring_[0] == nil) {
             for (auto& ring : blend_ring_) {
                 ring = [device_ newBufferWithLength:kBlendRingBytes
@@ -4851,6 +5221,10 @@ public:
         flush(); // split real and optional GPU timestamps and submit the real work first
         real23_ = (thread_cpu_seconds() - replay60_frame_start_) * 1000;
         bool go = admit23();
+        if (async24_) {
+            prepare24(go);
+            return false; // frame_shown still presents B and rotates both records
+        }
         // Last safe veto point. Once replay_frame starts, the CP will
         // execute the complete log, including clears, copies and writes.
         if (go && budget23_ == 1) {
@@ -4936,6 +5310,10 @@ public:
             recs_[rec_cur_].clear();
             recs_[rec_cur_].frame = ++rec_frame_;
         }
+        if (async24_) {
+            if (send24_ && !gpu23_->replay) ++report24_.late;
+            reset24();
+        }
         if (measure23_) { flush(); finish23(); }
         replay60_frame_start_ = thread_cpu_seconds();
     }
@@ -4960,7 +5338,7 @@ private:
         const bool sync = interp_requested_ || !vsync || *vsync != '0';
         layer_.displaySyncEnabled = sync && !std::getenv("NFS_METAL_NO_VSYNC");
         std::fprintf(stderr, "ttt2: gpu: Metal display sync %s\n", layer_.displaySyncEnabled ? "on" : "off");
-        if (interp_requested_ && present_option("NFS_METALFX_INTERP_TRACE")) shown_ = std::make_shared<Shown>();
+        if (async24_ || (interp_requested_ && present_option("NFS_METALFX_INTERP_TRACE"))) shown_ = std::make_shared<Shown>();
         NSError* error = nil;
         id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:kPresentSource]
                                                    options:nil
@@ -5043,7 +5421,165 @@ private:
     struct PresentSlot {
         id<MTLTexture> real = nil, extra = nil;
         bool busy = false, hasExtra = false;
+        id<MTLTexture> scan24 = nil, view24 = nil;
+        id<MTLBuffer> heap24 = nil, scratch24 = nil;
+        std::shared_ptr<Result24> ticket24;
     };
+    id<MTLEvent> streamEvent24_ = nil;
+    bool streamDirty24_ = false;
+    uint64_t streamVersion24_ = 0;
+    double snapshot24_ = 1.3; // initial 13 MB at 10 GB/s effective copy rate
+    void prepare24(bool admitted) {
+        stage23_ = 2;
+        send24_ = false;
+        if (!admitted) return;
+        if (totals24_->disabled.load() || totals24_->busy.load()) {
+            ++report24_.pressure;
+            gate23_.stop();
+            return;
+        }
+        if (!tape24_ || streamDirty24_ || tape24_->failed || tape24_->scans != 1 || tape24_->draws.empty() ||
+            !new_tv_scan_ || !scan_[0] || recs_[rec_cur_].overflow || recs_[rec_cur_^1].overflow) {
+            ++report24_.invalid;
+            return;
+        }
+        auto& p = *tape24_;
+        bool inPass = false;
+        for (auto* pass : p.passes) if (!pass) { ++report24_.invalid; return; }
+        for (const auto& cp : p.copies) if (!cp.from) { ++report24_.invalid; return; }
+        for (auto [op,i] : p.ops) {
+            if (op == Op24::Draw) {
+                if (!inPass) { ++report24_.invalid; return; }
+            } else inPass = op == Op24::Pass;
+        }
+        const double wall = now_seconds(), cpu = thread_cpu_seconds();
+        const bool valid = layout24(p);
+        report24_.layout += (now_seconds()-wall)*1000;
+        if (!valid) { ++report24_.invalid; return; }
+        start_blend_replay();
+        const double apply = thread_cpu_seconds();
+        const bool selected = select24(p);
+        report23_.apply += (thread_cpu_seconds()-apply)*1000;
+        planned23_ = (thread_cpu_seconds()-cpu)*1000;
+        report23_.select += planned23_;
+        ++report23_.attempts;
+        if (!selected) { ++report24_.invalid; return; }
+        const double spent = std::max(planned23_, (now_seconds()-wall)*1000);
+        if (budget23_ && (real23_+spent+priorPresent23_ >= 31 ||
+            gate23_.predictedGpu + std::max(0., double(bytes24_)/1.e7-snapshot24_) >= 31)) {
+            ++report23_.veto;
+            gate23_.stop();
+            return;
+        }
+        send24_ = true;
+    }
+    // Called after the slot's B has been submitted. Only this thread ever
+    // changes slots or accesses guest mappings. The final real fence includes
+    // the private snapshot, never the optional command buffer.
+    bool submit24(PresentSlot& slot) {
+        const double start = now_seconds();
+        auto p = std::move(tape24_);
+        if (!p) return false;
+        if (!slot.scan24 || slot.scan24.width != scan_[0].width || slot.scan24.height != scan_[0].height ||
+            slot.scan24.pixelFormat != scan_[0].pixelFormat || slot.scan24.usage != scan_[0].usage) {
+            MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:scan_[0].pixelFormat
+                width:scan_[0].width height:scan_[0].height mipmapped:NO];
+            desc.usage = scan_[0].usage;
+            desc.storageMode = MTLStorageModePrivate;
+            slot.scan24 = [device_ newTextureWithDescriptor:desc];
+            slot.view24 = nil;
+        }
+        if (!slot.scan24) return false;
+        p->scan = slot.scan24;
+        if (bytes24_ && (!slot.heap24 || slot.heap24.length < bytes24_)) {
+            const NSUInteger len = (bytes24_ + 0xfffff) & ~NSUInteger(0xfffff);
+            slot.heap24 = [device_ newBufferWithLength:len options:MTLResourceStorageModePrivate];
+        }
+        if (p->staging && (!slot.scratch24 || slot.scratch24.length < p->staging))
+            slot.scratch24 = [device_ newBufferWithLength:p->staging options:MTLResourceStorageModePrivate];
+        if ((bytes24_ && !slot.heap24) || (p->staging && !slot.scratch24)) return false;
+        p->heap = slot.heap24;
+        p->scratch = slot.scratch24;
+        if (bytes24_) {
+            if (!p->heap.gpuAddress || (p->heap.gpuAddress & 3)) return false;
+            stage23_ = 3;
+            // Guest mappings are untracked. Order any earlier GPU stream-out
+            // producer explicitly, even when it belonged to an earlier flush.
+            if (streamVersion24_) [cmd() encodeWaitForEvent:streamEvent24_ value:streamVersion24_];
+            auto blit = blit_encoder("async guest snapshot");
+            if (!blit) { stage23_ = 2; return false; }
+            for (const auto& s : spans24_) {
+                id<MTLBuffer> from = guest_[s.region].buffer;
+                [blit copyFromBuffer:from sourceOffset:s.lo-from.gpuAddress toBuffer:p->heap
+                   destinationOffset:s.at size:s.hi-s.lo];
+            }
+            flush();
+            stage23_ = 2;
+        }
+        worker24_.start();
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        if (!cb) return false;
+        auto result = std::make_shared<Result24>();
+        auto totals = totals24_;
+        auto sample = gpu23_;
+        auto ub = union_;
+        totals->busy.store(true);
+        ++sample->pending;
+        sample->replay = true;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            // Holding the packet pins index allocation leases through GPU use.
+            (void)p->leases.size();
+            const double s = done.GPUEndTime - done.GPUStartTime;
+            const bool ok = done.status == MTLCommandBufferStatusCompleted;
+            if (ok && s > 0 && s < 1) {
+                totals->gpu += uint64_t(s*1e9);
+                std::lock_guard lock(ub->m);
+                const double a = std::max(done.GPUStartTime, ub->last_end);
+                if (done.GPUEndTime > a) ub->total += done.GPUEndTime-a;
+                ub->last_end = std::max(ub->last_end,done.GPUEndTime);
+            } else {
+                ++totals->errors;
+                if (!ok) totals->disabled.store(true);
+            }
+            ++totals->completed;
+            sample->finish(1,s,ok);
+            totals->busy.store(false);
+        }];
+        slot.ticket24 = result;
+        slot.extra = display_values(slot.scan24,slot.view24);
+        // enqueue reserves this position even if another thread commits
+        // the next tick first. The CP's submitted_/completed_ stay unchanged.
+        [cb enqueue];
+        worker24_.submit({std::move(p), result, totals, cb});
+        ++report24_.sent;
+        ++replay60_count_;
+        ++extra_presents_;
+        report24_.bytes += bytes24_;
+        report24_.spans += spans24_.size();
+        report24_.copy += (now_seconds()-start)*1000;
+        return true;
+    }
+    void log24(double elapsed) {
+        const auto& r = report24_;
+        const auto& s = report23_;
+        const double n = std::max(1u, s.ticks), a = std::max(1u, s.attempts);
+        const auto done = totals24_->completed.exchange(0);
+        const double k = 1.e-6/std::max<uint64_t>(1,done);
+        const double sent = std::max<uint64_t>(1,r.sent);
+        const uint64_t gpuNs = totals24_->gpu.exchange(0);
+        double old = gpu_busy_seconds_.load();
+        while (!gpu_busy_seconds_.compare_exchange_weak(old,old+gpuNs*1.e-9)) {}
+        std::fprintf(stderr,"nfs: t24 real %.2f/s queued %.2f/s completed %.2f/s skipped %u invalid %llu occupied %llu "
+            "no-slot %llu CP-ms/tick %.2f capture %.3f layout/attempt %.3f snapshot-encode/job %.3f "
+            "worker CPU %.2f wall %.2f GPU %.2f snapshot-GPU %.2f ms %.2f MB %.0f spans errors %llu\n",
+            s.ticks/elapsed, r.sent/elapsed, done/elapsed, s.skipped, (unsigned long long)r.invalid,
+            (unsigned long long)r.pressure, (unsigned long long)r.late,
+            (s.real+s.select+s.present)/n, r.capture/n, r.layout/a, r.copy/sent,
+            totals24_->cpu.exchange(0)*k, totals24_->wall.exchange(0)*k, gpuNs*k,
+            s.snapshot/std::max(1u,s.pairs), r.bytes/sent/1.e6, r.spans/sent,
+            (unsigned long long)totals24_->errors.exchange(0));
+        report24_ = {};
+    }
     std::array<PresentSlot, 3> slots_{};
     std::deque<int> ready_slots_;
     std::mutex present_mutex_;
@@ -5088,7 +5624,7 @@ private:
                 id<CAMetalDrawable> d = [layer_ nextDrawable];
                 // If nextDrawable blocked and another tick arrived, spend
                 // this drawable on the real image and retire this slot.
-                if (budget23_ && generated && d) {
+                if ((budget23_ || async24_) && generated && d) {
                     std::lock_guard lock(present_mutex_);
                     if (!ready_slots_.empty()) {
                         image = slot.real;
@@ -5121,7 +5657,12 @@ private:
                 return last;
             };
             bool showExtra = slot.hasExtra;
-            if (budget23_ && showExtra) {
+            if (showExtra && slot.ticket24) {
+                // Presenter only. Never hold the slot mutex waiting for encoding.
+                slot.ticket24->encoded.wait(0);
+                showExtra = slot.ticket24->encoded.load() > 0;
+            }
+            if ((budget23_ || async24_) && showExtra) {
                 std::lock_guard lock(present_mutex_);
                 if (!ready_slots_.empty()) { showExtra = false; ++late23_; }
             }
@@ -5148,13 +5689,13 @@ private:
 
     bool present_threaded(double dt, uint64_t after) {
         static const bool on = std::getenv("NFS_METAL_PRESENT_THREAD") != nullptr;
-        if ((!on && !budget23_) || !(interp_requested_ || replay60_)) return false; // (NFS_REPLAY60: its image as the extra one)
+        if ((!on && !budget23_ && !async24_) || !(interp_requested_ || replay60_)) return false; // (NFS_REPLAY60: its image as the extra one)
         if (!present_thread_.joinable()) present_thread_ = std::thread([this] { present_loop(); });
         // A free slot: wait a little for the presenter, else drop this frame (the title must not stall).
         int i = -1;
         {
             std::unique_lock lock(present_mutex_);
-            if (!budget23_) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
+            if (!budget23_ && !async24_) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                 for (auto& s : slots_) if (!s.busy) return true;
                 return false;
             });
@@ -5203,11 +5744,14 @@ private:
         dump_frame(slot.real, "real");
         if (slot.hasExtra) dump_frame(slot.extra, "gen");
         last_present_submit_ = flush();
+        if (async24_) {
+            slot.ticket24.reset();
+            if (send24_) slot.hasExtra = submit24(slot);
+        }
         {
             std::lock_guard lock(present_mutex_);
             ready_slots_.push_back(i);
-        }
-        present_cv_.notify_all();
+        }        present_cv_.notify_all();
         return true;
     }
 
@@ -5231,7 +5775,7 @@ private:
         if (!w || !h) return;
         if (resized) layer_.drawableSize = CGSizeMake(w, h);
         end_encoders();
-        if (budget23_ && !fresh_scan) return;
+        if ((budget23_ || async24_) && !fresh_scan) return;
         if (fresh_scan && present_threaded(dt, after)) return;
         double tp0 = now_seconds();
         id<CAMetalDrawable> first = [layer_ nextDrawable];
@@ -6224,6 +6768,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 report_pass_times();
             }
         }
+        if (tape24_) {
+            if (timing_pass_) tape24_->failed = true;
+            else tape24_->pass(rp);
+        }
         pass_ = [cmd() renderCommandEncoderWithDescriptor:rp];
         atlas_pass_ = use_band;
         if (use_band) ++band_passes_;
@@ -6403,6 +6951,61 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         }
     }
 
+    if (tape24_ && !stream_out && !tape24_->failed) {
+        auto& p = *tape24_;
+        const double start = stats23_ ? now_seconds() : 0;
+        p.ops.emplace_back(Op24::Draw, unsigned(p.draws.size()));
+        auto& b = p.draws.emplace_back();
+        b.pipe = pipe;
+        b.depth = dss;
+        b.indices = index_buffer;
+        b.offset = index_offset;
+        b.topology = topology;
+        b.state = state_;
+        b.instances = instances;
+        b.count = indexed ? index_count : d.count;
+        b.record = unsigned(recs_[rec_cur_].draws.size()) - 1;
+        b.discard = rasterizer_discard;
+        std::memcpy(b.tail, &dc.base_vertex, sizeof b.tail);
+        if (indexed) {
+            auto& chunk = chunks_[current_chunk_];
+            if (chunk.buffer != index_buffer) p.failed = true;
+            if (!chunk.lease) chunk.lease = std::make_shared<int>(0);
+            if (p.leases.empty() || p.leases.back() != chunk.lease) p.leases.push_back(chunk.lease);
+        }
+        b.first = unsigned(p.uses.size());
+        auto use = [&](const abi::Buffer& v, unsigned slot) {
+            if (v.size) p.uses.push_back({v,slot});
+        };
+        for (unsigned k = 0; k < 16; ++k) {
+            if (vs->info.vb_extent[k]) use(dc.vb[k],64+k);
+            if (vs->info.constant_bank_mask & (1u<<k)) use(dc.vs_cb[k],k);
+            if (ps->info.constant_bank_mask & (1u<<k)) use(dc.ps_cb[k],16+k);
+            if (vs->info.buffer_mask & (1u<<k)) use(dc.vs_buf[k],32+k);
+            if (ps->info.buffer_mask & (1u<<k)) use(dc.ps_buf[k],48+k);
+        }
+        b.last = unsigned(p.uses.size());
+        b.tex = unsigned(p.textures.size());
+        for (unsigned k = 0; k < abi::kTextureSlots; ++k) {
+            if (vs->info.texture_mask & (1u<<k))
+                p.textures.push_back({vs_textures[k].texture, vs_textures[k].sampler, k});
+            if (!rasterizer_discard && (ps->info.texture_mask & (1u<<k)))
+                p.textures.push_back({ps_textures[k].texture, ps_textures[k].sampler, 32+k});
+        }
+        b.endTex = unsigned(p.textures.size());
+        for (int k = 0; k < 2; ++k) {
+            const auto* s = k ? ps : vs;
+            b.shader[k] = s->glsl_hash;
+            if (!s->info.uses_registers || (k && rasterizer_discard)) continue;
+            const auto* data = reinterpret_cast<const uint8_t*>(&regs.value[
+                (k ? reg::SQ_ALU_CONSTANT0_0 : reg::SQ_ALU_CONSTANT0_256) >> 2]);
+            b.off[k] = unsigned(p.regs.size());
+            b.len[k] = 16 * (s->info.register_count ? s->info.register_count : 256u);
+            p.regs.insert(p.regs.end(), data, data + b.len[k]);
+        }
+        if (p.draws.size() > 16000 || p.regs.size() > (16u<<20)) p.failed = true;
+        if (stats23_) report24_.capture += (now_seconds()-start)*1000;
+    }
     if (indexed) {
         [e drawIndexedPrimitives:topology
                       indexCount:index_count
@@ -6414,6 +7017,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         [e drawPrimitives:topology vertexStart:0 vertexCount:d.count instanceCount:instances];
     }
     if (stream_out) stream_out_pending_ = true;
+    if (stream_out && async24_) streamDirty24_ = true;
 
     const uint64_t now = ++events_;
     if (trace_replay_frame()) {
