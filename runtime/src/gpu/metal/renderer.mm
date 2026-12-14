@@ -1256,6 +1256,7 @@ public:
                             std::fprintf(stderr, "nfs: player shadow casters moved: %.1f/frame\n", player_shadow_draws_ / f);
                             player_shadow_draws_ = 0;
                         }
+                        if (glow_cam_) { std::fprintf(stderr, "nfs: light glow draws on half camera: %.1f/frame\n", sel_glow_ / f); sel_glow_ = 0; }
                     }
                     rb_far_ = 0;
                     rb_scene_ = rb_matched_ = rb_blended_ = rb_mismatch_ = rb_cut_ = rb_overflow_ = 0;
@@ -4414,6 +4415,9 @@ private:
     // Astra (council, 2026-12-14): in the in-between frame the near shadow band redraws the player's casters at
     // tick N while the visible car sits halfway back, so its shadow leads the car. Move only the known player
     // body/wheel caster rows by the matched car's half step; keep their own offset, w, spin and the light matrix.
+    const bool car_label_ = replay60_ && position_only_ == 4 && option23("NFS_REPLAY60_CAR_LABEL") == 1;
+    const bool glow_cam_ = replay60_ && position_only_ == 4 && option23("NFS_REPLAY60_GLOW_CAM") == 1;
+    uint64_t sel_glow_ = 0;
     const bool player_shadow_ = replay60_ && position_only_ == 4 && option23("NFS_REPLAY60_PLAYER_SHADOW") == 1;
     std::vector<uint8_t> player_shadow_regs_;
     unsigned player_shadow_draws_ = 0;
@@ -5047,6 +5051,23 @@ private:
         if (found) replay_draw_ = j + 1;
         else ++rb_mismatch_;
         if (!cam_state_ || !rc.data[0] || rc.bytes[0] < 64 || rc.bytes[0] > 4096) return;
+        if (glow_cam_ && cam_state_ == 2) { // Neon (2026-12-14): light glow/flare + visibility probe keep the TV camera 1-2 rows lower
+            const uint32_t at = rc.shader[0] == 0xadc16858b6e7e352ull ? 32u : rc.shader[0] == 0x84d3e5289b35d073ull ? 16u : 0u;
+            if (at && rc.bytes[0] >= at + 64 && std::memcmp(rc.data[0] + at, cam_cur_.data(), 64) == 0) {
+                std::vector<uint8_t>& o = replay_reg_scratch_[0];
+                o.assign(rc.data[0], rc.data[0] + rc.bytes[0]);
+                for (int w = 0; w < 12; ++w) {
+                    float x, y;
+                    std::memcpy(&x, cam_prev_.data() + w * 4, 4);
+                    std::memcpy(&y, cam_cur_.data() + w * 4, 4);
+                    const float v = x + (y - x) * 0.5f;
+                    std::memcpy(o.data() + at + w * 4, &v, 4);
+                }
+                replay_vs_regs_ = o.data();
+                ++sel_glow_;
+                return;
+            }
+        }
         if (std::memcmp(rc.data[0], cam_cur_.data(), 64) != 0) return; // (not drawn with the TV camera)
         std::vector<uint8_t>& out = replay_reg_scratch_[0];
         out.assign(rc.data[0], rc.data[0] + rc.bytes[0]);
@@ -5073,13 +5094,19 @@ private:
                 if (task22_on()) r->material_eye22(rc, out);
             }
         } share{this, rc, out, found ? j : ~0u};
+        // Astra (2026-12-14): the floating car name + underline use another billboard pair, drawn without depth;
+        // the same pair also draws distant signs, which keep the half camera (scale check below).
+        const bool name_tag = car_label_ && rc.depth == 0 && rc.shader[0] == 0xead686d342ec04baull &&
+                              rc.shader[1] == 0x543ae8869197cadbull;
         if (task22_on() && objects_on() && cam_state_ == 2 &&
-            rc.shader[0] == 0x272b958fbc72ad80ull && rc.bytes[0] == 160) {
+            (rc.shader[0] == 0x272b958fbc72ad80ull || name_tag) && rc.bytes[0] == 160) {
             float basis[10][4];
             std::memcpy(basis, rc.data[0], sizeof(basis));
             float z = basis[2][3];
             for (int i = 0; i < 3; ++i) z += basis[2][i] * basis[7][i];
-            if (z > 0 && z < 10 && basis[7][3] == 1.f) {
+            float scale2 = 0;
+            if (name_tag) for (int i = 0; i < 3; ++i) scale2 += basis[6][i] * basis[6][i];
+            if (z > 0 && z < 10 && basis[7][3] == 1.f && (!name_tag || std::abs(scale2 - 0.0001f) < 0.000005f)) {
                 share.on = false;
                 std::memcpy(out.data(), rc.data[0], out.size());
                 outcome = "near HUD label";
@@ -5201,6 +5228,7 @@ private:
         EncoderState state;
         uint32_t instances, count, record;
         bool discard, shadowNear = false;
+        uint32_t depthAddr = 0;
         unsigned first, last, tex, endTex, off[2]{}, len[2]{};
         uint64_t shader[2]{};
         uint8_t tail[sizeof(abi::DrawConstants) - offsetof(abi::DrawConstants, base_vertex)];
@@ -5410,6 +5438,7 @@ private:
                 rc.bytes[i] = d.len[i];
                 rc.shader[i] = d.shader[i];
             }
+            rc.depth = d.depthAddr;
             // A scissor/cull return may have recorded a bank without drawing.
             replay_draw_ = d.record;
             replay_vs_regs_ = replay_ps_regs_ = nullptr;
@@ -7564,6 +7593,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         b.count = indexed ? index_count : d.count;
         b.record = unsigned(recs_[rec_cur_].draws.size()) - 1;
         b.discard = rasterizer_discard;
+        b.depthAddr = depth ? depth->address : 0;
         b.shadowNear = !colors[0] && depth && depth->address == 0xf4520000 && depth->pitch == 1024 && depth->height == 1024;
         std::memcpy(b.tail, &dc.base_vertex, sizeof b.tail);
         if (indexed) {
