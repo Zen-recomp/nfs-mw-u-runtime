@@ -737,6 +737,7 @@ std::chrono::steady_clock::duration g_idle{};
 
 void command_processor_main() {
     cafe_set_thread_name("gpu");
+    cafe_set_thread_qos("gpu", CafeThreadQos::kUserInteractive);
     track_thread_cpu("gpu");
     static const bool coalesce = [] {
         const char* e = std::getenv("NFS_COALESCE_SUBMIT");

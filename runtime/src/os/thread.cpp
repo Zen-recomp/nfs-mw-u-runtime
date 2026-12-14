@@ -169,11 +169,16 @@ void* host_main(void* argument) {
         glock::t_lock = apart;
         std::fprintf(stderr, "ttt2: thread 0x%08X starts with its own guest lock%c", t->guest, 10);
     }
+    bool keep_default_qos = false;
     if (const uint32_t name_addr = field<uint32_t>(t->guest, kName); name_addr != 0) {
         const std::string_view n = guest_string(name_addr);
         if (n.find("Audio") != std::string_view::npos || n.find("Sound") != std::string_view::npos ||
             n.find("Snd") != std::string_view::npos || n.find("AX") != std::string_view::npos) {
             glock::set_realtime(true);
+            keep_default_qos = true;
+        } else if (n.find("Input") != std::string_view::npos || n.find("Pad") != std::string_view::npos ||
+                   n.find("VPAD") != std::string_view::npos || n.find("KPAD") != std::string_view::npos) {
+            keep_default_qos = true;
         }
     }
     glock::set_priority(field<int32_t>(t->guest, kBasePriority));
@@ -182,6 +187,7 @@ void* host_main(void* argument) {
     char name[16];
     std::snprintf(name, sizeof(name), "%08X/%d", t->guest, t->core);
     cafe_set_thread_name(name);
+    if (!keep_default_qos) cafe_set_thread_qos(name, CafeThreadQos::kUserInteractive);
     track_thread_cpu(name, t->guest);
     t_current = t;
     set_current_context(&t->ctx);

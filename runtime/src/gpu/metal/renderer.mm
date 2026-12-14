@@ -406,10 +406,67 @@ std::vector<uint32_t> load_cached_spirv(uint64_t key) {
     return in && code[0] == 0x07230203u ? code : std::vector<uint32_t>{};
 }
 
+// Background utility-QoS shader disk cache writer (used only when NFS_THREAD_QOS=1).
+struct ShaderDiskWriter {
+    struct Entry {
+        std::filesystem::path path;
+        std::string data;
+    };
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<Entry> queue;
+    bool started = false;
+
+    void enqueue(std::filesystem::path path, std::string data) {
+        std::lock_guard lock(mutex);
+        if (!started) {
+            started = true;
+            std::thread([this] { run(); }).detach();
+        }
+        if (queue.size() >= 256) return;
+        queue.push_back({std::move(path), std::move(data)});
+        cv.notify_one();
+    }
+
+    void run() {
+        cafe_set_thread_name("shader cache");
+        cafe_set_thread_qos("shader cache", CafeThreadQos::kUtility);
+        for (;;) {
+            Entry e;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [this] { return !queue.empty(); });
+                e = std::move(queue.front());
+                queue.pop_front();
+            }
+            std::error_code ec;
+            auto tmp = e.path;
+            tmp += ".tmp";
+            {
+                std::ofstream out(tmp, std::ios::binary);
+                if (!out.write(e.data.data(), static_cast<std::streamsize>(e.data.size()))) continue;
+            }
+            std::filesystem::rename(tmp, e.path, ec);
+            if (ec) std::filesystem::remove(tmp, ec);
+        }
+    }
+};
+
+ShaderDiskWriter& shader_disk_writer() {
+    static ShaderDiskWriter* w = new ShaderDiskWriter{};
+    return *w;
+}
+
 void store_cached_spirv(uint64_t key, const std::vector<uint32_t>& code) {
     char name[32];
     std::snprintf(name, sizeof(name), "%016llx.spv", static_cast<unsigned long long>(key));
-    std::ofstream(cache_directory() / "spirv" / name, std::ios::binary)
+    const auto path = cache_directory() / "spirv" / name;
+    if (cafe_thread_qos_enabled()) {
+        std::string bytes(reinterpret_cast<const char*>(code.data()), code.size() * 4);
+        shader_disk_writer().enqueue(path, std::move(bytes));
+        return;
+    }
+    std::ofstream(path, std::ios::binary)
         .write(reinterpret_cast<const char*>(code.data()), static_cast<std::streamsize>(code.size() * 4));
 }
 
@@ -3170,7 +3227,11 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         std::fprintf(stderr, "ttt2: gpu: warming %zu native Metal shaders with %zu workers (%s)\n",
                      warm->files.size(), workers, async ? "background" : "startup");
         // Workers own the device and cache state. They never access the renderer or guest memory.
-        const auto work = [warm, device = device_]() {
+        const auto work = [warm, device = device_](size_t worker_idx) {
+            char wname[24];
+            std::snprintf(wname, sizeof(wname), "shader warm %zu", worker_idx);
+            cafe_set_thread_name(wname);
+            cafe_set_thread_qos(wname, CafeThreadQos::kUtility);
             for (;;) {
                 std::filesystem::path path;
                 {
@@ -3199,7 +3260,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         threads.reserve(workers);
         for (size_t i = 0; i < workers; ++i) {
             try {
-                std::thread thread(work);
+                std::thread thread(work, i);
                 if (async) thread.detach();
                 else threads.push_back(std::move(thread));
             } catch (const std::system_error&) {
@@ -3235,7 +3296,10 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         }
         if (msl.empty()) {
             msl = spirv_to_msl(s->spirv, vertex, points, entry);
-            if (!msl.empty()) std::ofstream(path) << msl;
+            if (!msl.empty()) {
+                if (cafe_thread_qos_enabled()) shader_disk_writer().enqueue(path, msl);
+                else std::ofstream(path) << msl;
+            }
         }
         if (msl.empty()) {
             s->failed[k] = true;
@@ -4504,11 +4568,15 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         auto job = std::make_shared<Index23>();
         job->frame = f->frame;
         index23_ = job;
-        static const bool utility = option23("NFS_REPLAY60_INDEX_UTILITY") == 1;
+        static const bool utility = option23("NFS_REPLAY60_INDEX_UTILITY") == 1 || cafe_thread_qos_enabled();
         if (utility) {
             // Optional precomputation only. If the result is late, the CP builds locally.
             auto work = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,
-                QOS_CLASS_UTILITY, 0, ^{ indexFrame23(*f, *job); });
+                QOS_CLASS_UTILITY, 0, ^{
+                    static std::once_flag qos_logged;
+                    std::call_once(qos_logged, [] { cafe_set_thread_qos("t23 index", CafeThreadQos::kUtility); });
+                    indexFrame23(*f, *job);
+                });
             if (work) {
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), work);
                 return;
@@ -6424,6 +6492,7 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
         bool stopping = false;
         void run() {
             CpuScope cpuScope("nfs replay");
+            cafe_set_thread_qos("nfs replay", CafeThreadQos::kUserInteractive);
 #if __has_include(<MetalFX/MetalFX.h>)
             Spatial28 spatial;
 #endif
@@ -7329,6 +7398,7 @@ private:
 
     void present_loop() {
         CpuScope cpuScope("nfs present");
+        cafe_set_thread_qos("nfs present", CafeThreadQos::kUserInteractive);
         for (;;) {
             int i;
             {
