@@ -1671,6 +1671,7 @@ public:
                 const uint64_t vsync_ns = gt.vsync_wait_ns.exchange(0, std::memory_order_relaxed);
                 const uint64_t c12_ns = lt.hold_ns[0].exchange(0, std::memory_order_relaxed);
                 const uint64_t c0_ns = lt.hold_ns[1].exchange(0, std::memory_order_relaxed);
+                const uint64_t c2_ns = lt.hold_ns[2].exchange(0, std::memory_order_relaxed);
                 const uint64_t gwait_ns = lt.wait_ns.exchange(0, std::memory_order_relaxed);
                 const uint64_t draw_ns = n60_draw_ns_;
                 const uint64_t pres_ns = n60_present_ns_;
@@ -1685,12 +1686,14 @@ public:
                 const double fps_w = frames_ / (t - window_start_);
                 const double pm4_ms = exec_ns > draw_ns + pres_ns ? (exec_ns - draw_ns - pres_ns) * to_ms : 0.0;
                 const double cp_ms = (exec_ns + flush_ns) * to_ms;
+                char c2_buf[24]{};
+                if (c2_ns > 0) std::snprintf(c2_buf, sizeof(c2_buf), " c2=%.2f", c2_ns * to_ms);
                 std::fprintf(stderr,
-                             "nfs: n60_times: wall=%.2f ms (%.1f fps) | logic c12=%.2f c0=%.2f | "
+                             "nfs: n60_times: wall=%.2f ms (%.1f fps) | logic c12=%.2f c0=%.2f%s | "
                              "cp=%.2f (pm4=%.2f encode=%.2f flush=%.2f present=%.2f idle=%.2f submits=%.1f) | "
                              "wait flip=%.2f gpu_ts=%.2f vsync=%.2f glock=%.2f | "
                              "gpu_hw=%.2f ms (render=%.2f blit=%.2f, n=%llu)\n",
-                             wall_ms, fps_w, c12_ns * to_ms, c0_ns * to_ms, cp_ms, pm4_ms, draw_ns * to_ms,
+                             wall_ms, fps_w, c12_ns * to_ms, c0_ns * to_ms, c2_buf, cp_ms, pm4_ms, draw_ns * to_ms,
                              flush_ns * to_ms, pres_ns * to_ms, idle_ns * to_ms, submits / n,
                              flip_ns * to_ms, ts_ns * to_ms, vsync_ns * to_ms, gwait_ns * to_ms,
                              gpu_total_ms, gpu_render_ms, gpu_blit_ms, static_cast<unsigned long long>(gpu_n));

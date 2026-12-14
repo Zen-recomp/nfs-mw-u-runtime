@@ -124,7 +124,7 @@ int32_t read_common(GuestAddress client, uint8_t* destination, uint32_t size, ui
     const auto status = vfs::read_file(handle, destination, uint64_t{size} * count, position, transferred);
     if (reloc_lock.owns_lock()) reloc_lock.unlock();
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    if (glock_depth > 0) glock::acquire_n(glock_depth);
+    if (glock_depth > 0) glock::acquire_n(glock_depth, glock::Site::kIoUnlock);
     if (transferred > 0) {
         ppc::resv::invalidate_range(static_cast<uint32_t>(destination - guest_pointer(0)),
                                     static_cast<uint32_t>(transferred));

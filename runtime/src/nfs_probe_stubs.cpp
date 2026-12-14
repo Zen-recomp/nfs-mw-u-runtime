@@ -18,6 +18,27 @@ bool try_spin(uint32_t lock) { const uint32_t me = __builtin_bswap32(self()); ui
 bool release_spin(uint32_t lock) { const uint32_t me = __builtin_bswap32(self());
   if (owner(lock).load(std::memory_order_relaxed) != me) return false;
   const uint32_t d = __builtin_bswap32(depth(lock)); if (d) depth(lock) = __builtin_bswap32(d - 1); else owner(lock).store(0, std::memory_order_release); return true; }
+inline void cpu_relax() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#endif
+}
+bool try_spin_fast(uint32_t lock) {
+    if (try_spin(lock)) return true;
+    if (os::glock::fast_sync_enabled()) {
+        for (int i = 0; i < 16; ++i) {
+            cpu_relax();
+            if (try_spin(lock)) {
+                os::glock::record_spin_saved();
+                return true;
+            }
+        }
+    }
+    os::glock::yield(os::glock::Site::kSpinLock);
+    return false;
+}
 void stub_log(const char* m, const char* n) { std::fprintf(stderr, "nfs-probe: stub %s:%s", m, n); std::fputc(10, stderr); }
 }
 CAFE_EXPORT_RAW(coreinit, ENVGetEnvironmentVariable) { static bool once = false; if (!once) { once = true; stub_log("coreinit", "ENVGetEnvironmentVariable"); } ctx.r[3] = 0; }
@@ -47,7 +68,7 @@ CAFE_EXPORT_RAW(coreinit, OSInitSpinLock) { std::memset(guest_pointer(ctx.r[3]),
 CAFE_EXPORT_RAW(coreinit, OSIsDebuggerPresent) { static bool once = false; if (!once) { once = true; stub_log("coreinit", "OSIsDebuggerPresent"); } ctx.r[3] = 0; }
 CAFE_EXPORT_RAW(coreinit, OSPanic) { static bool once = false; if (!once) { once = true; stub_log("coreinit", "OSPanic"); } ctx.r[3] = 0; }
 CAFE_EXPORT_RAW(coreinit, OSReleaseSpinLock) { ctx.r[3] = release_spin(ctx.r[3]) ? 1 : 0; }
-CAFE_EXPORT_RAW(coreinit, OSTryAcquireSpinLock) { ctx.r[3] = try_spin(ctx.r[3]) ? 1 : (os::glock::yield(), 0); }
+CAFE_EXPORT_RAW(coreinit, OSTryAcquireSpinLock) { ctx.r[3] = try_spin_fast(ctx.r[3]) ? 1 : 0; }
 CAFE_EXPORT_RAW(coreinit, __gh_get_errno) { static bool once = false; if (!once) { once = true; stub_log("coreinit", "__gh_get_errno"); } ctx.r[3] = 0; }
 CAFE_EXPORT_RAW(dmae, DMAESemaphore) { static bool once = false; if (!once) { once = true; stub_log("dmae", "DMAESemaphore"); } ctx.r[3] = 0; }
 CAFE_EXPORT_RAW(gx2, GX2AllocateTilingApertureEx) { static bool once = false; if (!once) { once = true; stub_log("gx2", "GX2AllocateTilingApertureEx"); } ctx.r[3] = 0; }

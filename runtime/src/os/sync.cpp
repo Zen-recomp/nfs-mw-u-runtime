@@ -7,6 +7,7 @@
 
 #include "cafe/export.h"
 
+#include <atomic>
 #include <cstring>
 #include <unordered_map>
 
@@ -31,11 +32,36 @@ std::unordered_map<uint32_t, uint64_t> g_generations;
 // OSMutex: +0x1C owner, +0x20 lock count. OSThreadQueue at +0x0C.
 uint32_t mutex_owner(uint32_t m) { return field<uint32_t>(m, 0x1C); }
 
+inline std::atomic_ref<uint32_t> atomic_mutex_owner(uint32_t m) {
+    return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(guest_pointer(m + 0x1C)));
+}
+
+void lock_mutex_atomic(KernelLock& lock, uint32_t mutex, uint32_t self) {
+    const uint32_t me_be = __builtin_bswap32(self);
+    ChannelWaiterGuard wg(mutex);
+    for (;;) {
+        uint32_t expected = 0;
+        if (atomic_mutex_owner(mutex).compare_exchange_strong(expected, me_be, std::memory_order_seq_cst,
+                                                              std::memory_order_relaxed)) {
+            field<int32_t>(mutex, 0x20) = 1;
+            return;
+        }
+        if (expected == me_be) {
+            field<int32_t>(mutex, 0x20) += 1;
+            return;
+        }
+        wait_until(lock, mutex, [&] {
+            const uint32_t o = atomic_mutex_owner(mutex).load(std::memory_order_acquire);
+            return o == 0 || o == me_be;
+        }, glock::Site::kWaitMutex);
+    }
+}
+
 void lock_mutex(KernelLock& lock, uint32_t mutex, uint32_t self) {
     wait_until(lock, mutex, [&] {
         const uint32_t owner = mutex_owner(mutex);
         return owner == 0 || owner == self;
-    });
+    }, glock::Site::kWaitMutex);
     field<uint32_t>(mutex, 0x1C) = self;
     field<int32_t>(mutex, 0x20) += 1;
 }
@@ -58,12 +84,13 @@ void acquire_interrupt_lock(KernelLock& lock, Thread* self) {
     const auto free = [&] { return g_interrupt_owner == nullptr || g_interrupt_owner == self; };
     // Guest lock: never block on the interrupt lock while holding it (its owner may need the guest lock back).
     if (!free()) {
+        ChannelWaiterGuard wg(kWaitInterrupts);
         int depth = glock::release_all();
         for (;;) {
             wait_channel(kWaitInterrupts).wait(lock, free);
             if (depth == 0) break;
             lock.unlock();
-            glock::acquire_n(depth);
+            glock::acquire_n(depth, glock::Site::kIrqLock);
             lock.lock();
             if (free()) break;
             depth = glock::release_all();
@@ -91,7 +118,7 @@ void reacquire_interrupt_lock_after_wait(KernelLock& lock, Thread* self, bool wa
 namespace {
 
 uint32_t OSDisableInterrupts() {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     Thread* self = current_thread();
     if (self->interrupts_disabled) return 0;
     acquire_interrupt_lock(lock, self);
@@ -99,7 +126,7 @@ uint32_t OSDisableInterrupts() {
 }
 
 uint32_t OSRestoreInterrupts(uint32_t enable) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     Thread* self = current_thread();
     const uint32_t previous = self->interrupts_disabled ? 0 : 1;
     if (enable && self->interrupts_disabled) {
@@ -113,19 +140,54 @@ uint32_t OSRestoreInterrupts(uint32_t enable) {
 
 // ------------------------------------------------------------------ mutex
 void OSInitMutex(GuestAddress mutex) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     std::memset(mutex.as<uint8_t>(), 0, 0x2C);
     field<uint32_t>(mutex.value, 0) = kMutexMagic;
 }
 
 void OSLockMutex(GuestAddress mutex) {
-    KernelLock lock(kernel_mutex());
-    lock_mutex(lock, mutex.value, current_thread()->guest);
+    const uint32_t self = current_thread()->guest;
+    if (glock::fast_sync_enabled() && (mutex.value & 3u) == 0) {
+        const uint32_t me_be = __builtin_bswap32(self);
+        auto owner = atomic_mutex_owner(mutex.value);
+        uint32_t cur = owner.load(std::memory_order_relaxed);
+        if (cur == me_be) {
+            field<int32_t>(mutex.value, 0x20) += 1;
+            glock::record_fast_mutex();
+            return;
+        }
+        if (cur == 0 && owner.compare_exchange_strong(cur, me_be, std::memory_order_acquire, std::memory_order_relaxed)) {
+            field<int32_t>(mutex.value, 0x20) = 1;
+            glock::record_fast_mutex();
+            return;
+        }
+        KernelLock lock = lock_kernel();
+        lock_mutex_atomic(lock, mutex.value, self);
+        return;
+    }
+    KernelLock lock = lock_kernel();
+    lock_mutex(lock, mutex.value, self);
 }
 
 bool OSTryLockMutex(GuestAddress mutex) {
-    KernelLock lock(kernel_mutex());
     const uint32_t self = current_thread()->guest;
+    if (glock::fast_sync_enabled() && (mutex.value & 3u) == 0) {
+        const uint32_t me_be = __builtin_bswap32(self);
+        auto owner = atomic_mutex_owner(mutex.value);
+        uint32_t cur = owner.load(std::memory_order_relaxed);
+        if (cur == me_be) {
+            field<int32_t>(mutex.value, 0x20) += 1;
+            glock::record_fast_mutex();
+            return true;
+        }
+        if (cur == 0 && owner.compare_exchange_strong(cur, me_be, std::memory_order_acquire, std::memory_order_relaxed)) {
+            field<int32_t>(mutex.value, 0x20) = 1;
+            glock::record_fast_mutex();
+            return true;
+        }
+        return false;
+    }
+    KernelLock lock = lock_kernel();
     const uint32_t owner = mutex_owner(mutex.value);
     if (owner != 0 && owner != self) return false;
     field<uint32_t>(mutex.value, 0x1C) = self;
@@ -134,13 +196,35 @@ bool OSTryLockMutex(GuestAddress mutex) {
 }
 
 void OSUnlockMutex(GuestAddress mutex) {
-    KernelLock lock(kernel_mutex());
-    unlock_mutex(mutex.value, current_thread()->guest);
+    const uint32_t self = current_thread()->guest;
+    if (glock::fast_sync_enabled() && (mutex.value & 3u) == 0) {
+        const uint32_t me_be = __builtin_bswap32(self);
+        auto owner = atomic_mutex_owner(mutex.value);
+        if (owner.load(std::memory_order_relaxed) != me_be) {
+            fatal("OSUnlockMutex on 0x%08X by a thread that does not own it", mutex.value);
+        }
+        be<int32_t>& count = field<int32_t>(mutex.value, 0x20);
+        const int32_t next_c = static_cast<int32_t>(count) - 1;
+        count = next_c;
+        if (next_c == 0) {
+            owner.exchange(0u, std::memory_order_seq_cst);
+            if (has_channel_waiters(mutex.value)) {
+                KernelLock lock = lock_kernel();
+                wake(mutex.value);
+            } else {
+                glock::record_wake_skipped();
+            }
+        }
+        glock::record_fast_mutex();
+        return;
+    }
+    KernelLock lock = lock_kernel();
+    unlock_mutex(mutex.value, self);
 }
 
 // -------------------------------------------------------------- condition
 void OSInitCond(GuestAddress cond) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     std::memset(cond.as<uint8_t>(), 0, 0x1C);
     field<uint32_t>(cond.value, 0) = kCondMagic;
 }
@@ -148,25 +232,44 @@ void OSInitCond(GuestAddress cond) {
 // Releases the mutex completely, waits for a signal, then restores the
 // mutex with its previous recursion count.
 void OSWaitCond(GuestAddress cond, GuestAddress mutex) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     const uint32_t self = current_thread()->guest;
-    if (mutex_owner(mutex.value) != self) {
+    const bool fast_m = glock::fast_sync_enabled() && (mutex.value & 3u) == 0;
+    const uint32_t me_be = __builtin_bswap32(self);
+    if (fast_m ? (atomic_mutex_owner(mutex.value).load(std::memory_order_acquire) != me_be)
+               : (mutex_owner(mutex.value) != self)) {
         fatal("OSWaitCond with mutex 0x%08X not held by the caller", mutex.value);
     }
     const int32_t depth = field<int32_t>(mutex.value, 0x20);
     field<int32_t>(mutex.value, 0x20) = 0;
-    field<uint32_t>(mutex.value, 0x1C) = 0;
+    if (fast_m) atomic_mutex_owner(mutex.value).exchange(0u, std::memory_order_seq_cst);
+    else field<uint32_t>(mutex.value, 0x1C) = 0;
     wake(mutex.value);
     const uint64_t generation = g_generations[cond.value];
-    wait_until(lock, cond.value, [&] { return g_generations[cond.value] != generation; });
-    wait_until(lock, mutex.value, [&] { return mutex_owner(mutex.value) == 0; });
-    field<uint32_t>(mutex.value, 0x1C) = self;
-    field<int32_t>(mutex.value, 0x20) = depth;
+    wait_until(lock, cond.value, [&] { return g_generations[cond.value] != generation; }, glock::Site::kWaitMutex);
+    if (fast_m) {
+        ChannelWaiterGuard wg(mutex.value);
+        for (;;) {
+            uint32_t expected = 0;
+            if (atomic_mutex_owner(mutex.value).compare_exchange_strong(expected, me_be, std::memory_order_seq_cst,
+                                                                        std::memory_order_relaxed)) {
+                break;
+            }
+            wait_until(lock, mutex.value, [&] {
+                return atomic_mutex_owner(mutex.value).load(std::memory_order_acquire) == 0;
+            }, glock::Site::kWaitMutex);
+        }
+        field<int32_t>(mutex.value, 0x20) = depth;
+    } else {
+        wait_until(lock, mutex.value, [&] { return mutex_owner(mutex.value) == 0; }, glock::Site::kWaitMutex);
+        field<uint32_t>(mutex.value, 0x1C) = self;
+        field<int32_t>(mutex.value, 0x20) = depth;
+    }
 }
 
 // Wakes every thread waiting on the condition.
 void OSSignalCond(GuestAddress cond) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     ++g_generations[cond.value];
     wake(cond.value);
 }
@@ -174,23 +277,23 @@ void OSSignalCond(GuestAddress cond) {
 // -------------------------------------------------------------- semaphore
 // OSSemaphore: +0x0C count.
 void OSInitSemaphore(GuestAddress semaphore, int32_t count) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     std::memset(semaphore.as<uint8_t>(), 0, 0x20);
     field<uint32_t>(semaphore.value, 0) = kSemaphoreMagic;
     field<int32_t>(semaphore.value, 0x0C) = count;
 }
 
 int32_t OSWaitSemaphore(GuestAddress semaphore) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     be<int32_t>& count = field<int32_t>(semaphore.value, 0x0C);
-    wait_until(lock, semaphore.value, [&] { return count > 0; });
+    wait_until(lock, semaphore.value, [&] { return count > 0; }, glock::Site::kWaitSem);
     const int32_t previous = count;
     count = previous - 1;
     return previous;
 }
 
 int32_t OSTryWaitSemaphore(GuestAddress semaphore) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     be<int32_t>& count = field<int32_t>(semaphore.value, 0x0C);
     const int32_t previous = count;
     if (previous > 0) count = previous - 1;
@@ -198,7 +301,7 @@ int32_t OSTryWaitSemaphore(GuestAddress semaphore) {
 }
 
 int32_t OSSignalSemaphore(GuestAddress semaphore) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     be<int32_t>& count = field<int32_t>(semaphore.value, 0x0C);
     const int32_t previous = count;
     count = previous + 1;
@@ -247,9 +350,9 @@ bool wait_event(KernelLock& lock, uint32_t e, const uint64_t* timeout_ns) {
     };
     bool obtained = true;
     if (timeout_ns != nullptr) {
-        obtained = wait_until_for(lock, e, *timeout_ns, ready);
+        obtained = wait_until_for(lock, e, *timeout_ns, ready, glock::Site::kWaitEvent);
     } else {
-        wait_until(lock, e, ready);
+        wait_until(lock, e, ready, glock::Site::kWaitEvent);
     }
     EventWaiters& w = g_events[e];
     if (w.waiting > 0) --w.waiting;
@@ -264,12 +367,12 @@ bool wait_event(KernelLock& lock, uint32_t e, const uint64_t* timeout_ns) {
 }
 
 void OSWaitEvent(GuestAddress event) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     wait_event(lock, event.value, nullptr);
 }
 
 bool OSWaitEventWithTimeout(GuestAddress event, uint64_t timeout_ns) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     return wait_event(lock, event.value, &timeout_ns);
 }
 
@@ -294,17 +397,17 @@ void signal_event(uint32_t e, bool everyone) {
 }
 
 void OSSignalEvent(GuestAddress event) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     signal_event(event.value, false);
 }
 
 void OSSignalEventAll(GuestAddress event) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     signal_event(event.value, true);
 }
 
 void OSResetEvent(GuestAddress event) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     field<uint32_t>(event.value, 0x0C) = 0u;
     if (auto it = g_events.find(event.value); it != g_events.end()) it->second.handoffs = 0;
 }
@@ -316,7 +419,7 @@ constexpr uint32_t kMessageBlocking = 1;
 constexpr uint32_t kMessageHighPriority = 2;
 
 void OSInitMessageQueue(GuestAddress queue, uint32_t messages, int32_t count) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     std::memset(queue.as<uint8_t>(), 0, 0x3C);
     field<uint32_t>(queue.value, 0) = kQueueMagic;
     field<uint32_t>(queue.value, 0x2C) = messages;
@@ -324,14 +427,14 @@ void OSInitMessageQueue(GuestAddress queue, uint32_t messages, int32_t count) {
 }
 
 bool OSSendMessage(GuestAddress queue, GuestAddress message, uint32_t flags) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     const uint32_t q = queue.value;
     const uint32_t capacity = field<uint32_t>(q, 0x30);
     be<uint32_t>& used = field<uint32_t>(q, 0x38);
     be<uint32_t>& first = field<uint32_t>(q, 0x34);
     if (used == capacity) {
         if (!(flags & kMessageBlocking)) return false;
-        wait_until(lock, q, [&] { return used < capacity; });
+        wait_until(lock, q, [&] { return used < capacity; }, glock::Site::kWaitMsg);
     }
     uint32_t slot;
     if (flags & kMessageHighPriority) {
@@ -348,14 +451,14 @@ bool OSSendMessage(GuestAddress queue, GuestAddress message, uint32_t flags) {
 }
 
 bool OSReceiveMessage(GuestAddress queue, GuestAddress message, uint32_t flags) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     const uint32_t q = queue.value;
     const uint32_t capacity = field<uint32_t>(q, 0x30);
     be<uint32_t>& used = field<uint32_t>(q, 0x38);
     be<uint32_t>& first = field<uint32_t>(q, 0x34);
     if (used == 0u) {
         if (!(flags & kMessageBlocking)) return false;
-        wait_until(lock, q, [&] { return used != 0u; });
+        wait_until(lock, q, [&] { return used != 0u; }, glock::Site::kWaitMsg);
     }
     std::memcpy(message.as<uint8_t>(), guest_pointer(field<uint32_t>(q, 0x2C) + first * 16), 16);
     first = (first + 1) % capacity;
@@ -366,19 +469,19 @@ bool OSReceiveMessage(GuestAddress queue, GuestAddress message, uint32_t flags) 
 
 // ----------------------------------------------------------- thread queue
 void OSInitThreadQueue(GuestAddress queue) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     std::memset(queue.as<uint8_t>(), 0, 0x10);
 }
 
 void OSSleepThread(GuestAddress queue) {
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     const uint64_t generation = g_generations[queue.value];
-    wait_until(lock, queue.value, [&] { return g_generations[queue.value] != generation; });
+    wait_until(lock, queue.value, [&] { return g_generations[queue.value] != generation; }, glock::Site::kSleepThr);
 }
 
 void OSWakeupThread(GuestAddress queue) {
     if (queue.value == 0) return;
-    KernelLock lock(kernel_mutex());
+    KernelLock lock = lock_kernel();
     ++g_generations[queue.value];
     wake(queue.value);
 }

@@ -376,10 +376,16 @@ void* ax_main(void*) {
     bind_current_thread(t);
     track_thread_cpu(nullptr, t->guest);
     glock::set_realtime(true);
+    const bool ax_core0 = glock::ax_core0_enabled();
+    if (ax_core0) {
+        glock::t_lock = glock::lock_for_core(t->core);
+    }
+    glock::register_thread("cafe audio", t->core);
     auto next = std::chrono::steady_clock::now();
     float output[6 * kOutputSamples];
     for (;;) {
         wait_for_frame(next);
+        if (ax_core0) glock::record_ax_core0_frame(glock::t_lock);
         uint32_t callback, callback2, final_mix[2];
         {
             std::lock_guard lock(g_ax_mutex);
@@ -392,7 +398,7 @@ void* ax_main(void*) {
         }
         {
             // Frame callbacks run as AX's interrupt handler would.
-            glock::Scope guest_scope; // guest code below (lock order: guest, then kernel)
+            glock::Scope guest_scope(glock::Site::kAxCb); // guest code below (lock order: guest, then kernel)
             KernelLock lock(kernel_mutex());
             acquire_interrupt_lock(lock, t);
             lock.unlock();

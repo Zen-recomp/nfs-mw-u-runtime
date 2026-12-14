@@ -209,9 +209,39 @@ inline void stsw(const PPCContext& ctx, uint8_t* base, uint32_t rs, uint32_t ea,
 namespace resv {
 inline constexpr uint32_t kGranuleShift = 7;
 inline constexpr uint32_t kEntries = 1u << 22; // 512 MB of granules: no aliasing in the guest's RAM
+inline constexpr uint32_t kPageShift = 12;     // 4 KiB pages -> 16 KiB L1-resident active bitmap
+inline constexpr uint32_t kPageCount = 1u << 17;
+inline constexpr uint32_t kPageWords = kPageCount / 64u;
 inline uint32_t* generations() {
     static uint32_t* table = new uint32_t[kEntries]();
     return table;
+}
+inline uint64_t* page_active() {
+    static uint64_t bitmap[kPageWords]{};
+    return bitmap;
+}
+inline void mark_page_active(uint32_t ea) {
+    const uint32_t p = (ea >> kPageShift) & (kPageCount - 1);
+    const uint64_t bit = uint64_t{1} << (p & 63u);
+    uint64_t* word = &page_active()[p >> 6];
+    if ((__atomic_load_n(word, __ATOMIC_RELAXED) & bit) == 0) {
+        __atomic_fetch_or(word, bit, __ATOMIC_SEQ_CST);
+    }
+}
+inline bool page_is_active(uint32_t page) {
+    const uint32_t p = page & (kPageCount - 1);
+    return (__atomic_load_n(&page_active()[p >> 6], __ATOMIC_RELAXED) & (uint64_t{1} << (p & 63u))) != 0;
+}
+inline bool fast_resv_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NFS_N60L_FAST_RESV");
+        const bool enabled = e != nullptr && e[0] == '1';
+        if (enabled) {
+            std::fprintf(stderr, "nfs: n60l_fast_resv: NFS_N60L_FAST_RESV=1 active (16 KiB L1 page bitmap for resv::invalidate_range)\n");
+        }
+        return enabled;
+    }();
+    return on;
 }
 inline uint32_t* granule(uint32_t ea) {
     return &generations()[(ea >> kGranuleShift) & (kEntries - 1)];
@@ -236,21 +266,24 @@ struct TraceStats {
     uint64_t gen_fail = 0;
     uint64_t plain_store_race = 0;
     uint64_t invalidated = 0;
+    uint64_t fast_skips = 0;
+    uint64_t slow_walks = 0;
 };
 inline TraceStats& stats() {
     static TraceStats s;
     return s;
 }
-// Called after HLE bulk writes (FSRead, OSBlockMove/Set, memcpy/memset, DMAE, DCZeroRange, dcbz)
-// so any live lwarx reservation on an overwritten 128-byte granule is cancelled.
-// Granules that have never seen lwarx stay 0 and are skipped with a single relaxed load.
-inline void invalidate_range(uint32_t ea, uint32_t size) {
-    if (size == 0 || !invalidate_enabled()) return;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+inline void record_fast_resv(bool skipped) {
+    auto& s = stats();
+    const uint64_t n = __atomic_fetch_add(skipped ? &s.fast_skips : &s.slow_walks, 1, __ATOMIC_RELAXED) + 1;
+    if ((n & 0xFFFFFull) == 0) {
+        std::fprintf(stderr, "nfs: n60l_fast_resv: fast_skips=%llu slow_walks=%llu\n",
+                     static_cast<unsigned long long>(__atomic_load_n(&s.fast_skips, __ATOMIC_RELAXED)),
+                     static_cast<unsigned long long>(__atomic_load_n(&s.slow_walks, __ATOMIC_RELAXED)));
+    }
+}
+inline void invalidate_granules(uint32_t first, uint32_t count) {
     uint32_t* const table = generations();
-    const uint32_t first = ea >> kGranuleShift;
-    const uint32_t last = (ea + size - 1) >> kGranuleShift;
-    const uint32_t count = (last - first) + 1;
     const uint32_t limit = count > kEntries ? kEntries : count;
     for (uint32_t i = 0; i < limit; ++i) {
         uint32_t* const gen = &table[(first + i) & (kEntries - 1)];
@@ -262,6 +295,38 @@ inline void invalidate_range(uint32_t ea, uint32_t size) {
         }
         if (trace_enabled()) __atomic_fetch_add(&stats().invalidated, 1, __ATOMIC_RELAXED);
     }
+}
+// Called after HLE bulk writes (FSRead, OSBlockMove/Set, memcpy/memset, DMAE, DCZeroRange, dcbz)
+// so any live lwarx reservation on an overwritten 128-byte granule is cancelled.
+// Granules that have never seen lwarx stay 0 and are skipped with a single relaxed load.
+inline void invalidate_range(uint32_t ea, uint32_t size) {
+    if (size == 0 || !invalidate_enabled()) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (fast_resv_enabled()) {
+        const uint32_t first_p = ea >> kPageShift;
+        const uint32_t last_p = (ea + size - 1) >> kPageShift;
+        const uint32_t pcount = (last_p - first_p) + 1;
+        if (pcount <= kPageCount) {
+            bool any_active = false;
+            const uint32_t first_g = ea >> kGranuleShift;
+            const uint32_t last_g = (ea + size - 1) >> kGranuleShift;
+            for (uint32_t i = 0; i < pcount; ++i) {
+                const uint32_t page = first_p + i;
+                if (!page_is_active(page)) continue;
+                any_active = true;
+                const uint32_t pg_first = page << (kPageShift - kGranuleShift);
+                const uint32_t pg_last = pg_first + ((1u << (kPageShift - kGranuleShift)) - 1u);
+                const uint32_t lo = first_g > pg_first ? first_g : pg_first;
+                const uint32_t hi = last_g < pg_last ? last_g : pg_last;
+                invalidate_granules(lo, (hi - lo) + 1);
+            }
+            record_fast_resv(!any_active);
+            return;
+        }
+    }
+    const uint32_t first = ea >> kGranuleShift;
+    const uint32_t last = (ea + size - 1) >> kGranuleShift;
+    invalidate_granules(first, (last - first) + 1);
 }
 } // namespace resv
 
@@ -278,6 +343,7 @@ inline uint32_t lwarx(PPCContext& ctx, const uint8_t* base, uint32_t ea) {
     for (;;) {
         while (g & 1) g = __atomic_load_n(gen, __ATOMIC_ACQUIRE);
         if (g != 0) break;
+        resv::mark_page_active(ea);
         if (__atomic_compare_exchange_n(gen, &g, 2u, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
             g = 2u;
             break;

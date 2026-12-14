@@ -11,6 +11,7 @@
 #include "cafe/ppc_ops.h"
 #include "cafe/sysmem.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -162,15 +163,31 @@ int64_t ticks_since_2000() {
     const auto now = std::chrono::system_clock::now();
     const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
     const time_t seconds = static_cast<time_t>(ns / 1000000000);
-    const int64_t local_ns = ns + host::utc_offset_seconds(seconds) * 1000000000;
+    int64_t utc_off = 0;
+    if (glock::fast_sync_enabled()) {
+        static std::atomic<int64_t> cached_minute{INT64_MIN};
+        static std::atomic<int64_t> cached_offset{0};
+        const int64_t minute = static_cast<int64_t>(seconds) / 60;
+        if (cached_minute.load(std::memory_order_acquire) == minute) {
+            utc_off = cached_offset.load(std::memory_order_relaxed);
+            glock::record_tz_hit();
+        } else {
+            utc_off = host::utc_offset_seconds(seconds);
+            cached_offset.store(utc_off, std::memory_order_relaxed);
+            cached_minute.store(minute, std::memory_order_release);
+        }
+    } else {
+        utc_off = host::utc_offset_seconds(seconds);
+    }
+    const int64_t local_ns = ns + utc_off * 1000000000;
     const int64_t since_2000 = local_ns - kUnixTo2000 * 1000000000;
     return since_2000 / 1000000000 * static_cast<int64_t>(kTimerHz) +
            since_2000 % 1000000000 * static_cast<int64_t>(kTimerHz) / 1000000000;
 }
 
 // Spin loops (the title's frame limiter) poll these: let queued guest threads run (guest lock).
-int64_t OSGetTime() { glock::yield_timed(); return ticks_since_2000(); }
-int64_t OSGetSystemTime() { glock::yield_timed(); return static_cast<int64_t>(cafe_ppc_timebase()); }
+int64_t OSGetTime() { glock::yield_timed(glock::Site::kGetTime); return ticks_since_2000(); }
+int64_t OSGetSystemTime() { glock::yield_timed(glock::Site::kGetSysTime); return static_cast<int64_t>(cafe_ppc_timebase()); }
 uint32_t OSGetTick() { return static_cast<uint32_t>(cafe_ppc_timebase()); }
 
 // Days since 2000-01-01 <-> civil date (proleptic Gregorian).

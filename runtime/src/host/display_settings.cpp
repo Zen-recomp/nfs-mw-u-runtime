@@ -282,7 +282,14 @@ Active resolve(const Settings& settings, const char* fullscreen, const char* sca
             active.scale = scale_of(*resolution);
             log.push_back(std::string("display: TTT2_SCALE=") + scale + ": " + std::string(name_of(*resolution)));
         } else {
-            log.push_back(std::string("display: TTT2_SCALE=") + scale + " is not 1, 1.5, 2, 3 or 4, ignored");
+            const char* hd_fx = std::getenv("NFS_HD60_METALFX");
+            char* end = nullptr;
+            const double parsed_scale = (hd_fx && hd_fx[0] == '1') ? std::strtod(scale, &end) : 0.0;
+            if (hd_fx && hd_fx[0] == '1' && end && *end == '\0' && parsed_scale >= 0.5 && parsed_scale <= 4.0) {
+                log.push_back(std::string("display: TTT2_SCALE=") + scale + " (fractional via NFS_HD60_METALFX=1)");
+            } else {
+                log.push_back(std::string("display: TTT2_SCALE=") + scale + " is not 1, 1.5, 2, 3 or 4, ignored");
+            }
         }
     }
     if (set(fps)) {

@@ -53,9 +53,11 @@ void* alarm_main(void*) {
     Thread* t = g_alarm_thread;
     bind_current_thread(t);
     track_thread_cpu(nullptr, t->guest);
+    glock::register_thread("cafe alarms", t->core);
     KernelLock lock(kernel_mutex());
     for (;;) {
         if (g_schedule.empty()) {
+            ChannelWaiterGuard wg(kWaitAlarms);
             wait_channel(kWaitAlarms).wait(lock);
             continue;
         }
@@ -63,6 +65,7 @@ void* alarm_main(void*) {
         const auto next = g_schedule.begin();
         if (next->first > now) {
             const uint64_t wait = (next->first - now) * 1000000000ull / kTimerHz;
+            ChannelWaiterGuard wg(kWaitAlarms);
             host::timed_wait(wait_channel(kWaitAlarms), lock, std::chrono::nanoseconds(wait));
             continue;
         }
@@ -73,7 +76,7 @@ void* alarm_main(void*) {
         if (period != 0) arm(alarm, field<uint64_t>(alarm, 0x18) + period);
         const uint32_t handler = field<uint32_t>(alarm, 0x0C);
         lock.unlock();
-        glock::acquire(); // lock order: guest, then kernel
+        glock::acquire(glock::Site::kAlarmCb); // lock order: guest, then kernel
         lock.lock();
         acquire_interrupt_lock(lock, t);
         lock.unlock();

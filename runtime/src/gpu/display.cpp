@@ -120,6 +120,7 @@ void note_swap_requested() {
 }
 
 void frame_ready() {
+    os::glock::note_frame();
     os::KernelLock lock(os::kernel_mutex());
     ++g_frames_ready;
     // NFS_ADAPTIVE_FLIP=1: a frame that missed its blank (swap interval 2+, the blank it was due at already
@@ -169,7 +170,7 @@ void wait_for_vsync() {
     const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     os::KernelLock lock(os::kernel_mutex());
     const uint64_t target = g_vsyncs + 1;
-    os::wait_until(lock, os::kWaitDisplay, [&] { return g_vsyncs >= target; });
+    os::wait_until(lock, os::kWaitDisplay, [&] { return g_vsyncs >= target; }, os::glock::Site::kGpuWait);
     if (timed) {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - t0).count();
@@ -183,7 +184,7 @@ void wait_for_flip() {
     os::KernelLock lock(os::kernel_mutex());
     if (g_flips == g_swaps) return; // nothing pending
     const uint32_t target = g_flips + 1;
-    os::wait_until(lock, os::kWaitDisplay, [&] { return g_flips >= target; });
+    os::wait_until(lock, os::kWaitDisplay, [&] { return g_flips >= target; }, os::glock::Site::kGpuWait);
     if (timed) {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - t0).count();

@@ -148,9 +148,13 @@ void pin_guest_host_thread(int cafe_core) {
 // guest lock (index 2, unused by the single lock and by g100), so the game's streaming threads load the world while
 // the main thread runs instead of queueing behind it (map pieces arriving late on the Mac's single-lock mode).
 int apart_lock(uint32_t name_address) {
-    static const std::string list = [] { const char* v = std::getenv("NFS_LOCK_APART"); return std::string(v ? v : ""); }();
-    if (list.empty() || name_address == 0) return -1;
+    if (name_address == 0) return -1;
     const std::string_view name = guest_string(name_address);
+    if (glock::split_job1_enabled() && name.find("General Job Thread 1") != std::string_view::npos) {
+        return 2;
+    }
+    static const std::string list = [] { const char* v = std::getenv("NFS_LOCK_APART"); return std::string(v ? v : ""); }();
+    if (list.empty()) return -1;
     size_t at = 0;
     while (at <= list.size()) {
         const size_t comma = std::min(list.find(',', at), list.size());
@@ -165,13 +169,19 @@ void* host_main(void* argument) {
     Thread* t = static_cast<Thread*>(argument);
     pin_guest_host_thread(t->core);
     glock::t_lock = glock::lock_for_core(static_cast<int>(t->core));
-    if (const int apart = apart_lock(field<uint32_t>(t->guest, kName)); apart >= 0) {
+    glock::set_desired_lock_ptr(&t->desired_lock);
+    glock::set_lr_ptr(&t->ctx.lr);
+    const uint32_t init_name_addr = field<uint32_t>(t->guest, kName);
+    if (const int apart = apart_lock(init_name_addr); apart >= 0) {
         glock::t_lock = apart;
-        std::fprintf(stderr, "ttt2: thread 0x%08X starts with its own guest lock%c", t->guest, 10);
+        if (glock::split_job1_enabled()) glock::record_split_job1_moved();
+        std::fprintf(stderr, "ttt2: thread 0x%08X starts with its own guest lock (lock %d)\n", t->guest, apart);
     }
     bool keep_default_qos = false;
-    if (const uint32_t name_addr = field<uint32_t>(t->guest, kName); name_addr != 0) {
-        const std::string_view n = guest_string(name_addr);
+    char prof_name[32]{};
+    if (init_name_addr != 0) {
+        const std::string_view n = guest_string(init_name_addr);
+        std::snprintf(prof_name, sizeof(prof_name), "%.*s", static_cast<int>(std::min<size_t>(n.size(), 31)), n.data());
         if (n.find("Audio") != std::string_view::npos || n.find("Sound") != std::string_view::npos ||
             n.find("Snd") != std::string_view::npos || n.find("AX") != std::string_view::npos) {
             glock::set_realtime(true);
@@ -180,7 +190,10 @@ void* host_main(void* argument) {
                    n.find("VPAD") != std::string_view::npos || n.find("KPAD") != std::string_view::npos) {
             keep_default_qos = true;
         }
+    } else {
+        std::snprintf(prof_name, sizeof(prof_name), "%08X/c%d", t->guest, t->core);
     }
+    glock::register_thread(prof_name, t->core);
     glock::set_priority(field<int32_t>(t->guest, kBasePriority));
     glock::acquire();
     // "OSThread address/core", for debuggers and profilers.
@@ -224,10 +237,13 @@ void* system_thread_main(void*) {
     track_thread_cpu(nullptr, t->guest);
     t_current = t;
     set_current_context(&t->ctx);
+    glock::set_lr_ptr(&t->ctx.lr);
+    glock::register_thread("cafe system", t->core);
     for (;;) {
         std::function<void(PPCContext&)> work;
         {
             KernelLock lock(g_kernel);
+            ChannelWaiterGuard wg(kWaitDeferred);
             wait_channel(kWaitDeferred).wait(lock, [] { return !g_deferred.empty(); });
             work = std::move(g_deferred.front());
             g_deferred.pop_front();
@@ -264,17 +280,42 @@ void bind_current_thread(Thread* t) {
     pin_guest_host_thread(t->core);
     t_current = t;
     set_current_context(&t->ctx);
+    glock::set_lr_ptr(&t->ctx.lr);
 }
 
 std::mutex& kernel_mutex() { return g_kernel; }
 Thread* current_thread() { return t_current; }
 
+namespace {
+constexpr size_t kChannelCount = 256;
+std::atomic<uint32_t> g_channel_waiters[kChannelCount]{};
+inline size_t channel_index(uint32_t key) { return static_cast<size_t>((key * 0x9E3779B1u) >> 24); }
+} // namespace
+
 std::condition_variable& wait_channel(uint32_t key) {
-    static std::condition_variable channels[256];
-    return channels[(key * 0x9E3779B1u) >> 24];
+    static std::condition_variable channels[kChannelCount];
+    return channels[channel_index(key)];
 }
 
-void wake(uint32_t key) { wait_channel(key).notify_all(); }
+void add_channel_waiter(uint32_t key) {
+    g_channel_waiters[channel_index(key)].fetch_add(1, std::memory_order_seq_cst);
+}
+
+void sub_channel_waiter(uint32_t key) {
+    g_channel_waiters[channel_index(key)].fetch_sub(1, std::memory_order_release);
+}
+
+bool has_channel_waiters(uint32_t key) {
+    return g_channel_waiters[channel_index(key)].load(std::memory_order_acquire) != 0;
+}
+
+void wake(uint32_t key) {
+    if (glock::fast_sync_enabled() && !has_channel_waiters(key)) {
+        glock::record_wake_skipped();
+        return;
+    }
+    wait_channel(key).notify_all();
+}
 
 Thread* thread_for(uint32_t guest_thread) {
     const auto it = g_threads.find(guest_thread);
@@ -476,17 +517,32 @@ bool OSIsThreadTerminated(GuestAddress thread) {
 }
 
 void OSSetThreadName(GuestAddress thread, uint32_t name) {
+    Thread* target = nullptr;
     {
         KernelLock lock(g_kernel);
         field<uint32_t>(thread.value, kName) = name;
+        target = thread_for(thread.value);
     }
-    // A running thread naming itself: move it to its own lock now (host_main covers threads named before they start).
-    if (const int apart = apart_lock(name); apart >= 0 && t_current && t_current->guest == thread.value &&
-                                           glock::t_lock != apart) {
-        const int depth = glock::release_all();
-        glock::t_lock = apart;
-        glock::acquire_n(depth);
-        std::fprintf(stderr, "ttt2: thread 0x%08X has its own guest lock%c", thread.value, 10);
+    const int apart = apart_lock(name);
+    if (t_current && t_current->guest == thread.value) {
+        if (name != 0) {
+            const std::string_view sv = guest_string(name);
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "%.*s", static_cast<int>(std::min<size_t>(sv.size(), 31)), sv.data());
+            glock::register_thread(buf, t_current->core);
+        }
+        // A running thread naming itself: move it to its own lock now (host_main covers threads named before they start).
+        if (apart >= 0 && glock::t_lock != apart) {
+            const int depth = glock::release_all();
+            glock::t_lock = apart;
+            glock::acquire_n(depth);
+            if (glock::split_job1_enabled()) glock::record_split_job1_moved();
+            std::fprintf(stderr, "ttt2: thread 0x%08X has its own guest lock (lock %d)\n", thread.value, apart);
+        }
+    } else if (apart >= 0 && target != nullptr) {
+        // Another thread named `target` after it started: schedule lock migration on its next top-level acquire.
+        const int prev = target->desired_lock.exchange(apart, std::memory_order_release);
+        if (prev != apart && glock::split_job1_enabled()) glock::record_split_job1_moved();
     }
     if (trace_threads()) {
         std::fprintf(stderr, "ttt2: thread 0x%08X is \"%.*s\"\n", thread.value,
@@ -551,8 +607,8 @@ uint32_t OSSetThreadDeallocator(GuestAddress thread, uint32_t deallocator) {
 
 void OSSleepTicks(uint64_t ticks) {
     const uint64_t ns = ticks / 62156250u * 1000000000u + ticks % 62156250u * 1000000000u / 62156250u;
-    KernelLock lock(g_kernel);
-    wait_until_for(lock, kWaitNothing, ns, [] { return false; });
+    KernelLock lock = lock_kernel();
+    wait_until_for(lock, kWaitNothing, ns, [] { return false; }, glock::Site::kSleepTicks);
 }
 
 void OSYieldThread() {

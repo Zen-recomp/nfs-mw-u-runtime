@@ -22,7 +22,9 @@
 
 #include "cafe/ppc_ops.h"
 #include "nfs_aspect.h"
+#include "os/kernel.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -30,7 +32,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
+
+extern "C" uint64_t cafe_ppc_timebase(void);
 
 extern "C" void sub_02BB1BA0_orig(::cafe::PPCContext& __restrict ctx, uint8_t* __restrict base);
 extern "C" void sub_02BB3208_orig(::cafe::PPCContext& __restrict ctx, uint8_t* __restrict base);
@@ -320,6 +325,64 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
         return e != nullptr && e[0] == '1';
     }();
     const uint32_t clock = ctx.r[3], min_steps = ctx.r[4], max_steps = ctx.r[5];
+    static const bool clock_sleep = [] {
+        const char* e = std::getenv("NFS_N60L_CLOCK_SLEEP");
+        const bool on = e != nullptr && e[0] == '1';
+        if (on) {
+            std::fprintf(stderr, "nfs: n60l_clock_sleep: NFS_N60L_CLOCK_SLEEP=1 active (sleep outside glock before sub_02CA0B3C spin loop)\n");
+        }
+        return on;
+    }();
+    if (clock_sleep && clock >= 0x10000000u && base[clock + 54] == 0 &&
+        !(cafe::os::current_thread() && cafe::os::current_thread()->interrupts_disabled)) {
+        auto rd32 = [&](uint32_t a) {
+            uint32_t raw;
+            std::memcpy(&raw, base + a, 4);
+            return bswap32(raw);
+        };
+        auto rd64 = [&](uint32_t a) {
+            return (uint64_t{rd32(a)} << 32) | uint64_t{rd32(a + 4)};
+        };
+        const uint64_t pause_off = rd64(0x10103D70u);
+        const uint64_t last_time = rd64(clock + 8u) + pause_off;
+        const int64_t accum = static_cast<int64_t>(rd64(clock + 16u));
+        const int64_t step_ticks = static_cast<int64_t>(rd64(clock + 32u));
+        const int64_t pending = static_cast<int64_t>(static_cast<int32_t>(rd32(clock + 44u)));
+        if (step_ticks > 0 && step_ticks < 62156250LL) {
+            const uint64_t now_tb = cafe_ppc_timebase();
+            const int64_t target = (pending + static_cast<int64_t>(static_cast<int32_t>(min_steps))) * step_ticks;
+            const int64_t elapsed = static_cast<int64_t>(now_tb - last_time) + accum + step_ticks;
+            const int64_t rem_ticks = target - elapsed;
+            if (rem_ticks > 0 && rem_ticks < 62156250LL) {
+                const int64_t rem_ns = (rem_ticks * 1000000000LL) / 62156250LL;
+                if (rem_ns > 600'000 && rem_ns < 50'000'000) {
+                    const int64_t sleep_ns = rem_ns - 400'000;
+                    const int depth = cafe::os::glock::release_all();
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+                    if (cafe::os::glock::lockprof_enabled()) {
+                        cafe::os::glock::record_guest_block(cafe::os::glock::Site::kGetSysTime,
+                                                            static_cast<uint64_t>(sleep_ns));
+                    }
+                    cafe::os::glock::acquire_n(depth, cafe::os::glock::Site::kGetSysTime);
+                    static std::atomic<uint64_t> sleeps{0}, slept_ns{0};
+                    static std::atomic<int64_t> last_log_ms{0};
+                    const uint64_t n_sl = sleeps.fetch_add(1, std::memory_order_relaxed) + 1;
+                    slept_ns.fetch_add(static_cast<uint64_t>(sleep_ns), std::memory_order_relaxed);
+                    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    int64_t prev = last_log_ms.load(std::memory_order_relaxed);
+                    if ((n_sl == 1 || now_ms - prev >= 10000) &&
+                        last_log_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) {
+                        const uint64_t sl = sleeps.exchange(0, std::memory_order_relaxed);
+                        const uint64_t ns = slept_ns.exchange(0, std::memory_order_relaxed);
+                        std::fprintf(stderr, "nfs: n60l_clock_sleep: sleeps=%llu slept=%.2f ms (%.2f ms/sleep)\n",
+                                     static_cast<unsigned long long>(sl), ns * 1e-6,
+                                     sl ? (ns * 1e-6) / static_cast<double>(sl) : 0.0);
+                    }
+                }
+            }
+        }
+    }
     sub_02CA0B3C_orig(ctx, base);
     if (true60) {
         // The clock's own lag does not build up in play (the game slows down when a frame runs late, as on the

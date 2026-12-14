@@ -170,7 +170,7 @@ CAFE_EXPORT_RAW(zlib125, inflate) {
     const int r = ::inflate(s, static_cast<int>(ctx.r[4]));
     if (reloc_lock.owns_lock()) reloc_lock.unlock();
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    if (glock_depth > 0) os::glock::acquire_n(glock_depth);
+    if (glock_depth > 0) os::glock::acquire_n(glock_depth, os::glock::Site::kIoUnlock);
     store(g, *s);
     if (out_addr && out_avail > s->avail_out) {
         ppc::resv::invalidate_range(out_addr, out_avail - s->avail_out);

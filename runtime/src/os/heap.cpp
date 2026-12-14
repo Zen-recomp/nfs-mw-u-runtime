@@ -43,6 +43,21 @@ std::unordered_map<uint32_t, std::unique_ptr<ExpHeap>> g_exp_heaps;
 std::unordered_map<uint32_t, std::unique_ptr<FrameHeap>> g_frame_heaps;
 uint32_t g_base_heaps[9]; // MEMGetBaseHeapHandle arenas: 0 MEM1, 1 MEM2, 8 FG
 
+std::unique_lock<std::mutex> lock_heap() {
+    if (!glock::lockprof_enabled()) return std::unique_lock<std::mutex>(g_heap_mutex);
+    std::unique_lock<std::mutex> lock(g_heap_mutex, std::defer_lock);
+    if (lock.try_lock()) {
+        glock::record_heap_wait(0);
+        return lock;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    lock.lock();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    glock::record_heap_wait(ns > 0 ? static_cast<uint64_t>(ns) : 0ull);
+    return lock;
+}
+
 uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 uint32_t align_down(uint32_t v, uint32_t a) { return v & ~(a - 1); }
 
@@ -144,13 +159,13 @@ GuestAddress MEMDestroyExpHeap(GuestAddress heap) {
 }
 
 uint32_t MEMAllocFromExpHeapEx(uint32_t heap, uint32_t size, int32_t alignment) {
-    std::lock_guard lock(g_heap_mutex);
+    auto lock = lock_heap();
     return exp_alloc(exp_heap(heap), size, alignment);
 }
 
 void MEMFreeToExpHeap(uint32_t heap, uint32_t payload) {
     if (payload == 0) return;
-    std::lock_guard lock(g_heap_mutex);
+    auto lock = lock_heap();
     exp_free(exp_heap(heap), payload);
 }
 

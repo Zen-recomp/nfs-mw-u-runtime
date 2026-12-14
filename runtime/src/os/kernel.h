@@ -13,6 +13,7 @@
 #include "host/timed_wait.h"
 #include "guest_lock.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <csetjmp>
@@ -65,12 +66,28 @@ struct Thread {
     bool finished = false; // entry returned or OSExitThread ran
     bool interrupts_disabled = false;
     int core = 1;
+    std::atomic<int> desired_lock{-1};
     std::jmp_buf exit_jump{};
 };
 
 // The kernel lock, held while any kernel object is examined or changed.
 std::mutex& kernel_mutex();
 using KernelLock = std::unique_lock<std::mutex>;
+
+inline KernelLock lock_kernel() {
+    if (!glock::lockprof_enabled()) return KernelLock(kernel_mutex());
+    KernelLock lock(kernel_mutex(), std::defer_lock);
+    if (lock.try_lock()) {
+        glock::record_kmutex_wait(0);
+        return lock;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    lock.lock();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    glock::record_kmutex_wait(ns > 0 ? static_cast<uint64_t>(ns) : 0ull);
+    return lock;
+}
 
 Thread* current_thread();
 // A guest thread for runtime work (alarms, deallocators): OSThread and stack
@@ -94,6 +111,17 @@ enum WaitKey : uint32_t {
 };
 std::condition_variable& wait_channel(uint32_t key);
 void wake(uint32_t key);
+void add_channel_waiter(uint32_t key);
+void sub_channel_waiter(uint32_t key);
+bool has_channel_waiters(uint32_t key);
+
+struct ChannelWaiterGuard {
+    uint32_t key;
+    explicit ChannelWaiterGuard(uint32_t k) : key(k) { add_channel_waiter(k); }
+    ~ChannelWaiterGuard() { sub_channel_waiter(key); }
+    ChannelWaiterGuard(const ChannelWaiterGuard&) = delete;
+    ChannelWaiterGuard& operator=(const ChannelWaiterGuard&) = delete;
+};
 // (Timed waits on a channel go through host::timed_wait, which sleeps on
 // Windows too.)
 
@@ -101,10 +129,11 @@ void wake(uint32_t key);
 // waits for. Gives up the interrupt lock while blocked, as a context switch
 // would on hardware.
 template <typename Predicate>
-void wait_until(KernelLock& lock, uint32_t key, Predicate ready);
+void wait_until(KernelLock& lock, uint32_t key, Predicate ready, glock::Site site = glock::Site::kOther);
 // Same, with a timeout in nanoseconds; returns whether `ready()` held.
 template <typename Predicate>
-bool wait_until_for(KernelLock& lock, uint32_t key, uint64_t nanoseconds, Predicate ready);
+bool wait_until_for(KernelLock& lock, uint32_t key, uint64_t nanoseconds, Predicate ready,
+                    glock::Site site = glock::Site::kOther);
 
 // OSDisableInterrupts as a global critical section (see sync.cpp).
 void acquire_interrupt_lock(KernelLock& lock, Thread* self);
@@ -126,20 +155,28 @@ int run_main_thread(uint32_t entry, uint32_t argc, uint32_t argv, uint32_t stack
 
 // ---- implementation of the wait templates
 template <typename Predicate>
-void wait_until(KernelLock& lock, uint32_t key, Predicate ready) {
+void wait_until(KernelLock& lock, uint32_t key, Predicate ready, glock::Site site) {
     Thread* self = current_thread();
     if (ready()) return;
     bool held = false;
     release_interrupt_lock_for_wait(self, held);
     const bool guest_key = self != nullptr && self->guest != 0 && key >= 0x10000000u;
     if (guest_key) field<uint32_t>(self->guest, osthread::kQueue) = key;
+    ChannelWaiterGuard waiter_guard(key);
+    const bool prof = glock::lockprof_enabled();
     // Guest lock: given up while blocked; taken back without the kernel lock held (lock order: guest, then kernel).
     int depth = glock::release_all();
     for (;;) {
+        const auto bt0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         wait_channel(key).wait(lock, ready);
+        if (prof) {
+            const auto bns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - bt0).count();
+            if (bns > 0) glock::record_guest_block(site, static_cast<uint64_t>(bns));
+        }
         if (depth == 0) break;
         lock.unlock();
-        glock::acquire_n(depth);
+        glock::acquire_n(depth, site);
         lock.lock();
         if (ready()) break;
         depth = glock::release_all();
@@ -149,22 +186,29 @@ void wait_until(KernelLock& lock, uint32_t key, Predicate ready) {
 }
 
 template <typename Predicate>
-bool wait_until_for(KernelLock& lock, uint32_t key, uint64_t nanoseconds, Predicate ready) {
+bool wait_until_for(KernelLock& lock, uint32_t key, uint64_t nanoseconds, Predicate ready, glock::Site site) {
     Thread* self = current_thread();
     if (ready()) return true;
     bool held = false;
     release_interrupt_lock_for_wait(self, held);
     const bool guest_key = self != nullptr && self->guest != 0 && key >= 0x10000000u;
     if (guest_key) field<uint32_t>(self->guest, osthread::kQueue) = key;
+    ChannelWaiterGuard waiter_guard(key);
+    const bool prof = glock::lockprof_enabled();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanoseconds);
     int depth = glock::release_all();
     bool result = false;
     for (;;) {
         const auto now = std::chrono::steady_clock::now();
         result = now < deadline ? host::timed_wait(wait_channel(key), lock, deadline - now, ready) : ready();
+        if (prof) {
+            const auto bns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - now).count();
+            if (bns > 0) glock::record_guest_block(site, static_cast<uint64_t>(bns));
+        }
         if (depth == 0) break;
         lock.unlock();
-        glock::acquire_n(depth);
+        glock::acquire_n(depth, site);
         lock.lock();
         // If ready() became true while re-acquiring glock, treat the wait as succeeded
         // so a signalled handoff is never dropped as a spurious timeout.
