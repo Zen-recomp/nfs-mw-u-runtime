@@ -135,8 +135,43 @@ void write_register(uint32_t index, uint32_t value) {
     if (g_log.enabled && g_log.record) g_log.events.push_back({LogEvent::kRegister, index, value});
 }
 
+// NFS_PM4_BULK=1: one acquire fence per submission, then plain loads + byte swap
+// for immutable PM4 command/shadow reads (shared memory polls keep atomic rd32).
+bool pm4_bulk_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NFS_PM4_BULK");
+        const bool enabled = v != nullptr && v[0] == '1';
+        if (enabled) std::fprintf(stderr, "nfs: cp: NFS_PM4_BULK=1 active (bulk PM4 reads)\n");
+        return enabled;
+    }();
+    return on;
+}
+uint64_t g_pm4_bulk_submissions = 0;
+uint64_t g_pm4_bulk_words = 0;
+
+void log_pm4_bulk_stats() {
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (g_pm4_bulk_submissions == 1 || now - last >= std::chrono::seconds(10)) {
+        last = now;
+        std::fprintf(stderr, "nfs: cp: NFS_PM4_BULK=1 active submissions=%llu bulk_words=%llu\n",
+                     static_cast<unsigned long long>(g_pm4_bulk_submissions),
+                     static_cast<unsigned long long>(g_pm4_bulk_words));
+    }
+}
+
 uint32_t rd32(uint32_t address) {
     return byteswap_value(__atomic_load_n(guest<uint32_t>(address), __ATOMIC_ACQUIRE));
+}
+inline uint32_t rd32_plain(uint32_t address) {
+    uint32_t value;
+    std::memcpy(&value, guest<uint8_t>(address), sizeof(value));
+    return byteswap_value(value);
+}
+inline uint32_t pm4_rd32(uint32_t address, bool bulk) {
+    if (!bulk) return rd32(address);
+    ++g_pm4_bulk_words;
+    return rd32_plain(address);
 }
 void wr32(uint32_t address, uint32_t value) {
     __atomic_store_n(guest<uint32_t>(address), byteswap_value(value), __ATOMIC_RELEASE);
@@ -153,6 +188,38 @@ void set_register(uint32_t address, uint32_t value) {
 // SET_*: [dword offset within the space, values...]
 void set_registers(SpaceId id, uint32_t payload, uint32_t count) {
     Space& space = g_spaces[id];
+    const bool bulk = pm4_bulk_enabled();
+    if (bulk) {
+        const uint32_t offset = rd32_plain(payload) & 0xFFFF;
+        const uint32_t num = count > 1 ? count - 1 : 0;
+        g_pm4_bulk_words += 1 + num;
+        if (num == 0) return;
+        const uint32_t max_words = (space.end - space.base) >> 2;
+        if (offset >= max_words || num > max_words - offset) {
+            const uint32_t bad_index = offset >= max_words ? offset : max_words;
+            fatal("GPU: SET packet past the end of its register space (0x%05X)", space.base + bad_index * 4);
+        }
+        const bool shadowed = (g_shadow_enable & space.enable_bit) && space.shadow != 0;
+        const uint8_t* src = guest<uint8_t>(payload + 4);
+        const uint32_t reg_base = (space.base >> 2) + offset;
+        if (!shadowed && !(g_log.enabled && g_log.record)) {
+            uint32_t* dst = &g_regs->value[reg_base];
+            for (uint32_t i = 0; i < num; ++i) {
+                uint32_t raw;
+                std::memcpy(&raw, src + i * 4, sizeof(raw));
+                dst[i] = byteswap_value(raw);
+            }
+            return;
+        }
+        for (uint32_t i = 0; i < num; ++i) {
+            uint32_t raw;
+            std::memcpy(&raw, src + i * 4, sizeof(raw));
+            const uint32_t value = byteswap_value(raw);
+            write_register(reg_base + i, value);
+            if (shadowed) wr32(space.shadow + (offset + i) * 4, value);
+        }
+        return;
+    }
     const uint32_t offset = rd32(payload) & 0xFFFF;
     const bool shadowed = (g_shadow_enable & space.enable_bit) && space.shadow != 0;
     for (uint32_t i = 1; i < count; ++i) {
@@ -169,6 +236,41 @@ void set_registers(SpaceId id, uint32_t payload, uint32_t count) {
 // shadow copy and loads the listed ranges from it.
 void load_registers(SpaceId id, uint32_t payload, uint32_t count) {
     Space& space = g_spaces[id];
+    const bool bulk = pm4_bulk_enabled();
+    if (bulk) {
+        space.shadow = rd32_plain(payload) & ~3u;
+        ++g_pm4_bulk_words;
+        if (!(g_load_control & space.enable_bit)) return;
+        const uint32_t max_words = (space.end - space.base) >> 2;
+        const bool log_regs = g_log.enabled && g_log.record;
+        for (uint32_t i = 2; i + 1 < count; i += 2) {
+            const uint32_t offset = rd32_plain(payload + i * 4) & 0xFFFF;
+            const uint32_t num = rd32_plain(payload + (i + 1) * 4);
+            g_pm4_bulk_words += 2 + num;
+            if (num == 0) continue;
+            if (offset >= max_words || num > max_words - offset) {
+                const uint32_t bad_index = offset >= max_words ? offset : max_words;
+                fatal("GPU: LOAD packet past the end of its register space (0x%05X)", space.base + bad_index * 4);
+            }
+            const uint8_t* src = guest<uint8_t>(space.shadow + offset * 4);
+            const uint32_t reg_base = (space.base >> 2) + offset;
+            if (!log_regs) {
+                uint32_t* dst = &g_regs->value[reg_base];
+                for (uint32_t j = 0; j < num; ++j) {
+                    uint32_t raw;
+                    std::memcpy(&raw, src + j * 4, sizeof(raw));
+                    dst[j] = byteswap_value(raw);
+                }
+            } else {
+                for (uint32_t j = 0; j < num; ++j) {
+                    uint32_t raw;
+                    std::memcpy(&raw, src + j * 4, sizeof(raw));
+                    write_register(reg_base + j, byteswap_value(raw));
+                }
+            }
+        }
+        return;
+    }
     space.shadow = rd32(payload) & ~3u;
     if (!(g_load_control & space.enable_bit)) return;
     for (uint32_t i = 2; i + 1 < count; i += 2) {
@@ -328,7 +430,8 @@ void advance_stream_out(uint32_t vertices) {
 }
 
 void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t header_address, int depth) {
-    const auto arg = [&](uint32_t i) { return rd32(payload + i * 4); };
+    const bool bulk = pm4_bulk_enabled();
+    const auto arg = [&](uint32_t i) { return pm4_rd32(payload + i * 4, bulk); };
     switch (opcode) {
     case pm4::kNop:
         break;
@@ -525,20 +628,23 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         break;
     case pm4::kHleCopySurface: {
         const uint32_t dst = payload + sizeof(gx2::Surface) + 8;
+        const uint32_t src_level = pm4_rd32(dst - 8, bulk), src_slice = pm4_rd32(dst - 4, bulk);
+        const uint32_t dst_level = pm4_rd32(dst + sizeof(gx2::Surface), bulk);
+        const uint32_t dst_slice = pm4_rd32(dst + sizeof(gx2::Surface) + 4, bulk);
         g_log.op(LogEvent::kCopySurface,
-                 CopySurfaceArgs{*guest<gx2::Surface>(payload), rd32(dst - 8), rd32(dst - 4), *guest<gx2::Surface>(dst),
-                                 rd32(dst + sizeof(gx2::Surface)), rd32(dst + sizeof(gx2::Surface) + 4)});
-        g_backend->copy_surface(*guest<gx2::Surface>(payload), rd32(dst - 8), rd32(dst - 4),
-                                *guest<gx2::Surface>(dst), rd32(dst + sizeof(gx2::Surface)),
-                                rd32(dst + sizeof(gx2::Surface) + 4));
+                 CopySurfaceArgs{*guest<gx2::Surface>(payload), src_level, src_slice, *guest<gx2::Surface>(dst),
+                                 dst_level, dst_slice});
+        g_backend->copy_surface(*guest<gx2::Surface>(payload), src_level, src_slice,
+                                *guest<gx2::Surface>(dst), dst_level, dst_slice);
         break;
     }
     case pm4::kHleResolveColor: {
         const uint32_t dst = payload + sizeof(gx2::ColorBuffer);
+        const uint32_t level = pm4_rd32(dst + sizeof(gx2::Surface), bulk);
+        const uint32_t slice = pm4_rd32(dst + sizeof(gx2::Surface) + 4, bulk);
         g_log.op(LogEvent::kResolve, ResolveArgs{*guest<gx2::ColorBuffer>(payload), *guest<gx2::Surface>(dst),
-                                                 rd32(dst + sizeof(gx2::Surface)), rd32(dst + sizeof(gx2::Surface) + 4)});
-        g_backend->resolve_color(*guest<gx2::ColorBuffer>(payload), *guest<gx2::Surface>(dst),
-                                 rd32(dst + sizeof(gx2::Surface)), rd32(dst + sizeof(gx2::Surface) + 4));
+                                                 level, slice});
+        g_backend->resolve_color(*guest<gx2::ColorBuffer>(payload), *guest<gx2::Surface>(dst), level, slice);
         break;
     }
     case pm4::kHleExpandDepth:
@@ -547,11 +653,11 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         break;
     case pm4::kHleConvertDepth: {
         const uint32_t dst = payload + sizeof(gx2::DepthBuffer);
+        const uint32_t level = pm4_rd32(dst + sizeof(gx2::Surface), bulk);
+        const uint32_t slice = pm4_rd32(dst + sizeof(gx2::Surface) + 4, bulk);
         g_log.op(LogEvent::kConvertDepth, ConvertDepthArgs{*guest<gx2::DepthBuffer>(payload), *guest<gx2::Surface>(dst),
-                                                           rd32(dst + sizeof(gx2::Surface)),
-                                                           rd32(dst + sizeof(gx2::Surface) + 4)});
-        g_backend->convert_depth(*guest<gx2::DepthBuffer>(payload), *guest<gx2::Surface>(dst),
-                                 rd32(dst + sizeof(gx2::Surface)), rd32(dst + sizeof(gx2::Surface) + 4));
+                                                           level, slice});
+        g_backend->convert_depth(*guest<gx2::DepthBuffer>(payload), *guest<gx2::Surface>(dst), level, slice);
         break;
     }
 
@@ -562,16 +668,42 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
 }
 
 void execute(uint32_t address, uint32_t words, int depth) {
+    const bool bulk = pm4_bulk_enabled();
     uint32_t pos = 0;
     while (pos < words) {
         const uint32_t header_address = address + pos * 4;
-        const uint32_t header = rd32(header_address);
+        const uint32_t header = pm4_rd32(header_address, bulk);
         switch (header >> 30) {
         case 0: {
             // Type 0: consecutive register writes from a register index.
             const uint32_t count = ((header >> 16) & 0x3FFF) + 1;
             const uint32_t base = (header & 0xFFFF) << 2;
-            for (uint32_t i = 0; i < count; ++i) set_register(base + i * 4, rd32(header_address + 4 + i * 4));
+            if (bulk) {
+                g_pm4_bulk_words += count;
+                const uint32_t max_words = kRegisterSpaceSize >> 2;
+                const uint32_t reg_base = base >> 2;
+                if (reg_base >= max_words || count > max_words - reg_base) {
+                    const uint32_t bad = reg_base >= max_words ? base : kRegisterSpaceSize;
+                    fatal("GPU: register write outside the register space: 0x%05X", bad);
+                }
+                const uint8_t* src = guest<uint8_t>(header_address + 4);
+                if (!(g_log.enabled && g_log.record)) {
+                    uint32_t* dst = &g_regs->value[reg_base];
+                    for (uint32_t i = 0; i < count; ++i) {
+                        uint32_t raw;
+                        std::memcpy(&raw, src + i * 4, sizeof(raw));
+                        dst[i] = byteswap_value(raw);
+                    }
+                } else {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        uint32_t raw;
+                        std::memcpy(&raw, src + i * 4, sizeof(raw));
+                        write_register(reg_base + i, byteswap_value(raw));
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < count; ++i) set_register(base + i * 4, rd32(header_address + 4 + i * 4));
+            }
             pos += 1 + count;
             break;
         }
@@ -639,6 +771,11 @@ void command_processor_main() {
             }
             g_saw_swap = false;
             g_saw_wait = false;
+            if (pm4_bulk_enabled()) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                ++g_pm4_bulk_submissions;
+                log_pm4_bulk_stats();
+            }
             execute(s.buffer, s.words, 0);
             batch_ts.push_back(s.timestamp);
             if (!coalesce || g_saw_swap || g_saw_wait || batch_ts.size() >= 32) break;

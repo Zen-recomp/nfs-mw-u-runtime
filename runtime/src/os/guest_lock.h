@@ -7,12 +7,14 @@
 // the system thread's deferred work, AX and alarm callbacks); released around every kernel wait and on yields;
 // handed to waiting threads from points spin loops reach (OSGetSystemTime/OSGetTime, spinlocks, OSYieldThread).
 // Enabled when CAFE_RPX is set, unless NFS_GUEST_LOCK=0.
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <algorithm>
 #include <thread>
 #include <vector>
 
@@ -107,11 +109,43 @@ inline bool rt_enabled() {
     return on;
 }
 
+inline bool lock_backoff_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NFS_LOCK_BACKOFF");
+        const bool enabled = v != nullptr && v[0] == '1';
+        if (enabled) std::fprintf(stderr, "nfs: glock: NFS_LOCK_BACKOFF=1 active (cap 200 us, backoffs=0)\n");
+        return enabled;
+    }();
+    return on;
+}
+
+inline void record_lock_backoff(long delay_us, bool solo) {
+    static std::atomic<uint64_t> total{0}, solo_count{0}, waiter_count{0}, total_us{0};
+    static std::atomic<int64_t> last_log_ms{0};
+    const uint64_t n = total.fetch_add(1, std::memory_order_relaxed) + 1;
+    (solo ? solo_count : waiter_count).fetch_add(1, std::memory_order_relaxed);
+    total_us.fetch_add(static_cast<uint64_t>(delay_us), std::memory_order_relaxed);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t prev = last_log_ms.load(std::memory_order_relaxed);
+    if ((n == 1 || now_ms - prev >= 10000) &&
+        last_log_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "nfs: glock: NFS_LOCK_BACKOFF=1 active backoffs=%llu (solo=%llu waiters=%llu slept=%.2f ms)\n",
+                     static_cast<unsigned long long>(n),
+                     static_cast<unsigned long long>(solo_count.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(waiter_count.load(std::memory_order_relaxed)),
+                     static_cast<double>(total_us.load(std::memory_order_relaxed)) / 1000.0);
+    }
+}
+
 inline bool enabled() {
     static const bool on = [] {
         if (!std::getenv("CAFE_RPX")) return false;
         const char* v = std::getenv("NFS_GUEST_LOCK");
-        return !(v && v[0] == '0');
+        const bool active = !(v && v[0] == '0');
+        if (active) (void)lock_backoff_enabled();
+        return active;
     }();
     return on;
 }
@@ -212,7 +246,8 @@ inline void yield_spin() {
         const char* v = std::getenv("NFS_GLOCK_BACKOFF_US");
         return v ? std::atol(v) : 100L;
     }();
-    if (backoff_us <= 0) {
+    const bool cross_backoff = lock_backoff_enabled();
+    if (!cross_backoff && backoff_us <= 0) {
         yield();
         return;
     }
@@ -229,13 +264,31 @@ inline void yield_spin() {
         std::lock_guard<std::mutex> l(s.m);
         others_waiting = (s.serving < s.next) || (s.rt_serving < s.rt_next);
     }
-    if (!others_waiting) return;
-    const int depth = release_all();
-    if (t_spin_streak >= 2) {
-        const long delay = std::min<long>(backoff_us * static_cast<long>(std::min(t_spin_streak, 4u)), 400L);
+    if (!others_waiting) {
+        if (!cross_backoff || t_spin_streak < 2 || t_realtime) return;
+        const long step = backoff_us > 0 ? std::min(backoff_us, 50L) : 50L;
+        const long delay = std::min<long>(step * static_cast<long>(std::min(t_spin_streak - 1u, 4u)), 200L);
+        const int depth = release_all();
         std::this_thread::sleep_for(std::chrono::microseconds(delay));
+        acquire_n(depth);
+        t_last_yield = std::chrono::steady_clock::now();
+        record_lock_backoff(delay, true);
+        return;
+    }
+    const int depth = release_all();
+    if (t_spin_streak >= 2 && !(cross_backoff && t_realtime)) {
+        const long cap = cross_backoff ? 200L : 400L;
+        const long step = cross_backoff ? (backoff_us > 0 ? std::min(backoff_us, 50L) : 50L) : backoff_us;
+        const long mult = cross_backoff ? static_cast<long>(std::min(t_spin_streak - 1u, 4u))
+                                        : static_cast<long>(std::min(t_spin_streak, 4u));
+        const long delay = std::min<long>(step * mult, cap);
+        if (delay > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delay));
+            if (cross_backoff) record_lock_backoff(delay, false);
+        }
     }
     acquire_n(depth);
+    if (cross_backoff) t_last_yield = std::chrono::steady_clock::now();
 }
 
 // From the time calls spin loops poll: hands over only once this thread has held the lock for a time slice
