@@ -3305,18 +3305,6 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 blit = blit_encoder("texture from target");
                 ++copytex_counts_[t.level_address[0]];
             }
-            if (!timing_pass_ && n60_times_ && !replay60_ && n60_gpu_cur_ >= 0 &&
-            n60_gpu_ring_[n60_gpu_cur_].passes.size() < kN60GpuMaxPasses) {
-            auto& slot = n60_gpu_ring_[n60_gpu_cur_];
-            const uint32_t sample = static_cast<uint32_t>(slot.passes.size() * 4);
-            auto* sa = rp.sampleBufferAttachments[0];
-            sa.sampleBuffer = slot.buffer;
-            sa.startOfVertexSampleIndex = sample;
-            sa.endOfVertexSampleIndex = sample + 1;
-            sa.startOfFragmentSampleIndex = sample + 2;
-            sa.endOfFragmentSampleIndex = sample + 3;
-            slot.passes.push_back({sample, false});
-        }
         if (tape24_) {
                 const bool stable = pruneCopies_ && probes26_ && type == MTLTextureTypeCube &&
                     !c.level && c.layer < 6 && width == 256 && height == 256 &&
@@ -3607,18 +3595,6 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                         end_encoders("stencil view");
                         id<MTLComputeCommandEncoder> ce = [cmd() computeCommandEncoder];
                         if (ce != nil) {
-                            if (!timing_pass_ && n60_times_ && !replay60_ && n60_gpu_cur_ >= 0 &&
-            n60_gpu_ring_[n60_gpu_cur_].passes.size() < kN60GpuMaxPasses) {
-            auto& slot = n60_gpu_ring_[n60_gpu_cur_];
-            const uint32_t sample = static_cast<uint32_t>(slot.passes.size() * 4);
-            auto* sa = rp.sampleBufferAttachments[0];
-            sa.sampleBuffer = slot.buffer;
-            sa.startOfVertexSampleIndex = sample;
-            sa.endOfVertexSampleIndex = sample + 1;
-            sa.startOfFragmentSampleIndex = sample + 2;
-            sa.endOfFragmentSampleIndex = sample + 3;
-            slot.passes.push_back({sample, false});
-        }
         if (tape24_) {
                                 tape24_->stencilView = stencil_view_pso_;
                                 tape24_->gStencilViews = g_stencil_views_;
