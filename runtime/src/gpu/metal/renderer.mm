@@ -558,6 +558,8 @@ struct Texture {
     // Per (level, slice) copied from a target: which target and its `written` stamp then (copy only what changed).
     std::vector<std::pair<const void*, uint64_t>> slice_from;
     id<MTLTexture> slice_image = nil;
+    uint64_t cubeEpoch30 = 0, cubeLoad30 = 0;
+    bool cubeWhole30 = false;
     bool dirty = true;
     const Target* source = nullptr;
     float scale_x = 1, scale_y = 1;
@@ -923,6 +925,7 @@ public:
         nfs_aspect_scales(scale_, scale_x_, scale_y_);
         compiler_ = shaderc_compiler_initialize();
         init_guest_memory();
+        if (gather30_) initGather30();
         init_presentation();
         warm_shader_cache();
         draws_on_ = std::getenv("NFS_METAL_NO_DRAWS") == nullptr;
@@ -2085,7 +2088,7 @@ private:
         end_encoders("pending clear");
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         apply_clear(rp, t);
-        if (tape24_ && !producer26(t)) tape24_->pass(rp);
+        if (tape24_ && !producer26(t)) tape24_->pass(rp, t->address);
         [[cmd() renderCommandEncoderWithDescriptor:rp] endEncoding];
     }
     // Sets `t` (with its pending clear, if any) as an attachment of `rp`; color index `i`.
@@ -2369,6 +2372,31 @@ private:
             t.slice_from.assign(size_t{levels} * layers, {nullptr, 0});
             t.slice_image = t.texture;
         }
+        // The destination is a private sampled cube. Never assume that its
+        // contents survived G. Prime every level on the first refresh per tape.
+        // A partial chain may generate mips, invalidating all non-base stamps.
+        const bool cube30 = slices30_ && all_slices && tape24_ && type == MTLTextureTypeCube &&
+            t.level_address[0] == 0xf5cc0000 && r.width == 256 && r.height == 256 &&
+            copies.size() >= 6 && copies[5].level == 0;
+        const bool intact30 = cube30 && copies.size() == size_t{levels} * layers;
+        bool complete30 = cube30;
+        if (cube30) {
+            slicesSeen30_ += copies.size();
+            if (t.cubeEpoch30 == epoch30_ && t.cubeLoad30 == t.loaded && t.source == src && !t.dirty) {
+                std::erase_if(copies, [&](const Copy& c) {
+                    // For partial chains retain all higher levels and at least
+                    // one base blit, so the original mip generation still fires.
+                    if (c.level && (!intact30 || !t.cubeWhole30)) return false;
+                    if (!intact30 && !c.level && c.layer == 0) return false;
+                    const auto& e = t.slice_from[size_t{c.level} * layers + c.layer];
+                    if (e.first != c.from || e.second != c.from->written || c.from->pending_clear) return false;
+                    ++slicesCut30_;
+                    slicePixels30_ += uint64_t{std::max(1u, 256u >> c.level)} * std::max(1u, 256u >> c.level);
+                    return true;
+                });
+            }
+        }
+        if (slices30_) t.cubeEpoch30 = 0;
         if (!all_slices) {
             std::erase_if(copies, [&](const Copy& c) {
                 const auto& e = t.slice_from[size_t{c.level} * layers + c.layer];
@@ -2381,7 +2409,7 @@ private:
         }
         for (const Copy& c : copies) {
             id<MTLTexture> from = view_as(*c.from, want);
-            if (from == nil) continue;
+            if (from == nil) { complete30 = false; continue; }
             const uint32_t width = std::min<uint32_t>({scaled(std::max(1u, r.width >> c.level), sx),
                                                        std::max<uint32_t>(1, static_cast<uint32_t>(t.texture.width) >> c.level),
                                                        static_cast<uint32_t>(from.width)});
@@ -2416,7 +2444,7 @@ private:
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
         // Levels no target holds: filtered down from level 0 (the Vulkan renderer filters from the level above).
-        if (layered && levels > 1 && blit != nil) {
+        if (layered && levels > 1 && blit != nil && !intact30) {
             bool missing = false;
             for (uint32_t level = 1; level < levels && !missing; ++level) {
                 missing = std::none_of(copies.begin(), copies.end(), [&](const Copy& c) { return c.level == level; });
@@ -2431,6 +2459,11 @@ private:
                 std::fprintf(stderr, "ttt2: gpu: layered texture %08X %ux%u x%u, %u levels: %zu (level, slice) copies (Metal)%c",
                              t.level_address[0], r.width, r.height, layers, levels, copies.size(), 10);
             }
+        }
+        if (complete30 && blit) {
+            t.cubeEpoch30 = epoch30_;
+            t.cubeLoad30 = events_ + 1;
+            t.cubeWhole30 = intact30;
         }
         t.source = src;
         t.loaded = ++events_;
@@ -3649,11 +3682,14 @@ private:
                 (dst.usage & usage) != usage)
                 dst = make_private_tex(device_, src.pixelFormat, ow, oh, usage);
             end_encoders(); // MetalFX and the optional input blit own their encoders.
+            const bool measure30 = output30_ && slot && dst && total_frames_ % 90 == 31;
+            if (measure30) flush(); // isolate direct real spatial + any input stage
             if (!dst || !spatial_.encode(cmd(), src, dst)) {
                 spatial_.scaler = nil;
                 std::fprintf(stderr, "ttt2: GPU: spatial encode failed; using sampler\n");
                 return src;
             }
+            if (measure30) timeOutput30(cmd(), "B-FX");
             if (changed) std::fprintf(stderr, "ttt2: GPU: native MetalFX spatial active (%ux%u -> %ux%u)\n",
                                       sw, sh, ow, oh);
             return dst;
@@ -4004,6 +4040,29 @@ private:
     const bool cacheState_ = option23("NFS_REPLAY60_ALWAYS_BIND") != 1;
     const bool pruneCopies_ = option23("NFS_REPLAY60_PRUNE_COPIES") == 1;
     const bool tileStores_ = option23("NFS_REPLAY60_TILE_STORES") == 1;
+    // Task 30. CPU-side planning and counting only. The presenter owns its own counter.
+    const bool slices30_ = async24_ && option23("NFS_GPU_CUBE_SLICES") == 1;
+    const bool stores30_ = async24_ && option23("NFS_GPU_G_STORES") == 1;
+    const bool transient30_ = async24_ && option23("NFS_GPU_G_MEMORYLESS") == 1;
+    const bool blits30_ = async24_ && option23("NFS_GPU_G_BLITS") == 1;
+    const bool present30_ = async24_ && option23("NFS_GPU_PRESENT_LOAD") == 1;
+    const bool times30_ = async24_ && option23("NFS_GPU_G_TIMES") == 1;
+    const bool output30_ = async24_ && option23("NFS_GPU_OUTPUT_TIMES") == 1;
+    uint64_t shows30_[2]{};
+    const bool mips30_ = async24_ && option23("NFS_GPU_G_MIPS") == 1;
+    const bool filters30_ = async24_ && option23("NFS_GPU_G_FILTERS") == 1;
+    const bool mask30_ = async24_ && option23("NFS_GPU_G_MASK") == 1;
+    uint64_t epoch30_ = 0, slicesSeen30_ = 0, slicesCut30_ = 0, slicePixels30_ = 0;
+    std::atomic<uint64_t> covers30_{0};
+    struct Counts30 {
+        uint64_t stores = 0, transient = 0, repeated = 0, dead = 0;
+        uint64_t mips = 0, filters = 0, mask = 0;
+        void add(const Counts30& x) {
+            stores += x.stores; transient += x.transient;
+            repeated += x.repeated; dead += x.dead;
+            mips += x.mips; filters += x.filters; mask += x.mask;
+        }
+    } submitted30_;
     // Replay only. Restrict to the measured NFS 1x guest layout. Keys use
     // deswizzled guest addresses, independent of host texture allocation.
     const int shadows26_ = replay60_ && position_only_ == 4 ? option23("NFS_REPLAY60_REUSE_SHADOWS") : 0;
@@ -5558,6 +5617,7 @@ private:
         EncoderState state;
         uint32_t instances, count, record;
         bool discard, shadowNear = false;
+        unsigned effect30 = 0;
         uint32_t depthAddr = 0;
         unsigned first, last, tex, endTex, off[2]{}, len[2]{};
         uint64_t shader[2]{};
@@ -5616,6 +5676,84 @@ private:
             if (n < 2) idle[n++] = std::move(s);
         }
     };
+    // Disjoint from 30a's real-frame buffer. A probe belongs to one G
+    // command buffer. Only the worker fills rows, before commit.
+    struct Probe30 {
+        id<MTLCounterSampleBuffer> buffer = nil;
+        uint64_t frame = 0;
+        std::vector<TimedPass> rows;
+        void render(MTLRenderPassDescriptor* rp, uint32_t tag) {
+            if (rows.size() >= 1024) return;
+            char label[80];
+            std::snprintf(label, sizeof label, "%ux%u target:%08X", unsigned(rp.renderTargetWidth),
+                          unsigned(rp.renderTargetHeight), tag);
+            auto& row = rows.emplace_back();
+            row.label = label;
+            row.sample = unsigned(rows.size()-1)*4;
+            auto* a = rp.sampleBufferAttachments[0];
+            a.sampleBuffer = buffer;
+            a.startOfVertexSampleIndex = row.sample;
+            a.endOfVertexSampleIndex = row.sample+1;
+            a.startOfFragmentSampleIndex = row.sample+2;
+            a.endOfFragmentSampleIndex = row.sample+3;
+        }
+        id<MTLBlitCommandEncoder> blit(id<MTLCommandBuffer> cb, const char* first) {
+            if (rows.size() >= 1024) return [cb blitCommandEncoder];
+            auto& row = rows.emplace_back();
+            row.label = std::string("BLIT first:") + first;
+            row.blit = true;
+            row.sample = unsigned(rows.size()-1)*4;
+            auto* bd = [MTLBlitPassDescriptor blitPassDescriptor];
+            auto* a = bd.sampleBufferAttachments[0];
+            a.sampleBuffer = buffer;
+            a.startOfEncoderSampleIndex = row.sample;
+            a.endOfEncoderSampleIndex = row.sample+1;
+            return [cb blitCommandEncoderWithDescriptor:bd];
+        }
+        void report() const {
+            if (rows.empty()) return;
+            NSData* raw = [buffer resolveCounterRange:NSMakeRange(0, rows.size()*4)];
+            if (!raw || raw.length < rows.size()*4*sizeof(MTLCounterResultTimestamp)) {
+                std::fprintf(stderr, "nfs: t30 Gtimes resolve failed\n");
+                return;
+            }
+            const auto* ts = static_cast<const MTLCounterResultTimestamp*>(raw.bytes);
+            auto ms = [&](unsigned i) {
+                auto a = ts[i].timestamp, b = ts[i+1].timestamp;
+                return a && b > a && a != MTLCounterErrorValue && b != MTLCounterErrorValue ?
+                    double(b-a)*1e-6 : -1.;
+            };
+            for (const auto& row : rows)
+                std::fprintf(stderr, "Gpasstime %llu %u %.5f ms vertex %.5f draws %llu %s\n",
+                    (unsigned long long)frame, row.sample/4, ms(row.sample+(row.blit ? 0 : 2)),
+                    row.blit ? -1. : ms(row.sample), (unsigned long long)row.draws, row.label.c_str());
+        }
+    };
+    std::shared_ptr<Probe30> probe30() {
+        id<MTLCounterSet> set = nil;
+        for (id<MTLCounterSet> c in device_.counterSets)
+            if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) set = c;
+        if (set && [device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            auto* cd = [MTLCounterSampleBufferDescriptor new];
+            cd.counterSet = set;
+            cd.storageMode = MTLStorageModeShared;
+            cd.sampleCount = 4096;
+            NSError* err = nil;
+            auto probe = std::make_shared<Probe30>();
+            probe->buffer = [device_ newCounterSampleBufferWithDescriptor:cd error:&err];
+            probe->frame = total_frames_;
+            if (probe->buffer) return probe;
+        }
+        std::fprintf(stderr, "nfs: t30 Gtimes unavailable\n");
+        return {};
+    }
+    static void timeOutput30(id<MTLCommandBuffer> cb, const char* stage) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            double dt = done.GPUEndTime - done.GPUStartTime;
+            if (done.status == MTLCommandBufferStatusCompleted && dt > 0 && dt < 1)
+                std::fprintf(stderr, "nfs: t30 output %s %.5f ms\n", stage, 1000*dt);
+        }];
+    }
     struct Tape24 : Storage24 {
         // The last shared owner may be a GPU completion block, the worker,
         // or the CP dropping a skipped tape. Do not capture Renderer here.
@@ -5629,6 +5767,9 @@ private:
         bool cacheState = true;
         bool failed = false;
         NSUInteger staging = 0;
+        Counts30 changes30;
+        std::shared_ptr<Probe30> probe30;
+        std::vector<uint32_t> tags30;
         // Only for the six immutable base faces retained from this real tick.
         // Keep the first blit into each cube and all non-base levels. The
         // destination is a sampled cube, never a render attachment. Mip
@@ -5660,7 +5801,8 @@ private:
             prior.storeAction = MTLStoreActionDontCare;
             return true;
         }
-        void pass(MTLRenderPassDescriptor* rp) {
+        void pass(MTLRenderPassDescriptor* rp, uint32_t tag) {
+            if (probe30) tags30.push_back(tag);
             copiesAtPass = copies.size();
             ops.emplace_back(Op24::Pass, unsigned(passes.size()));
             // Descriptor created for this pass only. Copy also freezes its attachments.
@@ -5703,12 +5845,14 @@ private:
         tape24_.reset();
         if (!async24_ || budget23_ == 2) return;
         tape24_ = std::make_shared<Tape24>();
+        ++epoch30_;
         if (pool24_) {
             ++poolRequests24_;
             tape24_->pool = pool24_;
             poolHits24_ += pool24_->take(*tape24_);
         }
         tape24_->cacheState = cacheState_;
+        if (times30_ && total_frames_ % 180 == 97) tape24_->probe30 = probe30();
         auto& p = *tape24_;
         p.draws.reserve(5500);
         p.uses.reserve(12000);
@@ -5721,6 +5865,66 @@ private:
     }
     // Merge only within one contiguous committed Metal mapping. Preserve the
     // two low address bits used by the translated shaders for unaligned loads.
+    // Keep the B retirement boundary, private heap, and stream-out event.
+    // Replace hundreds of small range blits with one gather. No cross-tick
+    // payload cache or guest pointers survive into the worker.
+    const bool gather30_ = async24_ && option23("NFS_GPU_SNAPSHOT") == 1;
+    id<MTLComputePipelineState> gatherPipe30_ = nil;
+    uint64_t gathers30_ = 0, fallbacks30_ = 0, ranges30_ = 0, bytes30_ = 0;
+    void initGather30() {
+        static const char* source = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 [[buffer(1)]],
+                     device uint* dst [[buffer(2)]], device const uint4* jobs [[buffer(3)]],
+                     uint lane [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
+    uint4 r = jobs[group.x];
+    for (uint k = lane; k < r.z; k += 128u)
+        dst[r.y + k] = r.w ? g1[r.x + k] : g0[r.x + k];
+}
+)msl";
+        NSError* err = nil;
+        auto lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:source] options:nil error:&err];
+        auto fn = [lib newFunctionWithName:@"gather30"];
+        if (fn) gatherPipe30_ = [device_ newComputePipelineStateWithFunction:fn error:&err];
+        if (!gatherPipe30_ || gatherPipe30_.maxTotalThreadsPerThreadgroup < 128) gatherPipe30_ = nil;
+        std::fprintf(stderr, "nfs: t30 snapshot gather %s\n", gatherPipe30_ ? "ready" : "unavailable, using blits");
+    }
+    struct Tile30 { uint32_t src, dst, count, region; };
+    static_assert(sizeof(Tile30) == 16);
+    std::vector<Tile30> tiles30_;
+    bool gather30(id<MTLBuffer> heap) {
+        if (!gatherPipe30_ || guest_.empty() || guest_.size() > 2) return false;
+        tiles30_.clear();
+        for (const auto& s : spans24_) {
+            const auto& g = guest_[s.region];
+            uint64_t at = s.lo - g.buffer.gpuAddress;
+            const uint64_t size = s.hi - s.lo;
+            if (((at | size | s.at) & 3) || at > g.size || size > g.size - at || s.at + size > heap.length)
+                return false;
+            for (uint64_t k = 0; k < size; k += 4096) {
+                tiles30_.push_back({uint32_t((at+k)/4), uint32_t((s.at+k)/4),
+                                    uint32_t(std::min<uint64_t>(size-k,4096)/4), s.region});
+            }
+        }
+        if (tiles30_.empty()) return false;
+        auto jobs = [device_ newBufferWithBytes:tiles30_.data() length:tiles30_.size()*sizeof(Tile30)
+                                        options:MTLResourceStorageModeShared];
+        if (!jobs) return false;
+        auto e = [cmd() computeCommandEncoder];
+        if (!e) return false;
+        [e setComputePipelineState:gatherPipe30_];
+        [e setBuffer:guest_.front().buffer offset:0 atIndex:0];
+        [e setBuffer:guest_.back().buffer offset:0 atIndex:1];
+        [e setBuffer:heap offset:0 atIndex:2];
+        [e setBuffer:jobs offset:0 atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(tiles30_.size(),1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [e endEncoding];
+        ++gathers30_;
+        ranges30_ += spans24_.size();
+        bytes30_ += bytes24_;
+        return true;
+    }
     bool layout24(Tape24& p) {
         spans24_.clear();
         for (auto& u : p.uses) {
@@ -5737,7 +5941,7 @@ private:
         std::sort(spans24_.begin(), spans24_.end(), [](auto a, auto b) { return a.lo < b.lo; });
         size_t n = 0;
         for (auto s : spans24_) {
-            if (n && s.region == spans24_[n-1].region && s.lo <= spans24_[n-1].hi + 256)
+            if (n && s.region == spans24_[n-1].region && s.lo <= spans24_[n-1].hi + (gatherPipe30_ ? 0 : 256))
                 spans24_[n-1].hi = std::max(spans24_[n-1].hi, s.hi);
             else spans24_[n++] = s;
         }
@@ -5844,7 +6048,12 @@ private:
                 blit = nil;
             }
             if (op == Op24::Pass) {
-                e = [cb renderCommandEncoderWithDescriptor:p.passes[i]];
+                auto* rp = p.passes[i];
+                if (p.probe30) {
+                    rp = [rp copy];
+                    p.probe30->render(rp, p.tags30[i]);
+                }
+                e = [cb renderCommandEncoderWithDescriptor:rp];
                 if (!e) return false;
                 lastPipe = nil;
                 lastDepth = nil;
@@ -5855,6 +6064,7 @@ private:
             }
             if (op == Op24::Draw) {
                 if (!e) return false;
+                if (p.probe30 && !p.probe30->rows.empty()) ++p.probe30->rows.back().draws;
                 const auto& d = p.draws[i];
                 if (lastPipe != d.pipe) {
                     [e setRenderPipelineState:d.pipe];
@@ -5924,7 +6134,12 @@ private:
                 [aa endEncoding];
                 continue;
             }
-            if (!blit) blit = [cb blitCommandEncoder];
+            if (!blit) {
+                const char* first = op == Op24::Depth ? "depth" : op == Op24::Stencil ? "stencil" :
+                    op == Op24::Scan ? "scan" : op == Op24::Mips ? "mips" : op == Op24::All ? "all" :
+                    c.to.textureType == MTLTextureTypeCube ? "cube" : "rect";
+                blit = p.probe30 ? p.probe30->blit(cb, first) : [cb blitCommandEncoder];
+            }
             if (!blit) return false;
             if (op == Op24::All) {
                 [blit copyFromTexture:c.from toTexture:c.to];
@@ -5948,6 +6163,13 @@ private:
         }
         if (e) [e endEncoding];
         if (blit) [blit endEncoding];
+        if (auto sample = p.probe30) {
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                @autoreleasepool {
+                    if (done.status == MTLCommandBufferStatusCompleted) sample->report();
+                }
+            }];
+        }
         return true;
     }
 
@@ -6384,6 +6606,223 @@ private:
     bool streamDirty24_ = false;
     uint64_t streamVersion24_ = 0;
     double snapshot24_ = 1.3; // initial 13 MB at 10 GB/s effective copy rate
+    // The worker will see this exact sequence, including selected-out producers.
+    // Never infer death from the end of G: B of the next tick can still read it.
+    static const void* root30(id<MTLTexture> t) {
+        while (t.parentTexture) t = t.parentTexture;
+        return (__bridge const void*)t;
+    }
+    static bool single30(id<MTLTexture> t) {
+        return t && !t.parentTexture && t.textureType == MTLTextureType2D && t.sampleCount == 1 &&
+               t.mipmapLevelCount == 1 && t.storageMode == MTLStorageModePrivate;
+    }
+    // Only one full-sized level, no resolves. Treat packed depth and stencil
+    // as one lifetime. A depth-only clear must preserve any live stencil.
+    struct Slot30 {
+        MTLRenderPassAttachmentDescriptor* a = nil;
+        MTLRenderPassAttachmentDescriptor* b = nil;
+        bool clear = false;
+    };
+    static Slot30 slot30(MTLRenderPassDescriptor* rp, MTLRenderPassAttachmentDescriptor* a, bool depth) {
+        auto t = a.texture;
+        if (!single30(t) || a.slice || a.level || a.resolveTexture) return {};
+        if (!rp.renderTargetWidth && !rp.renderTargetHeight) {
+            // flush_clear uses a single attachment with implicit full extent.
+            if (depth ? rp.colorAttachments[0].texture != nil :
+                (rp.depthAttachment.texture || rp.stencilAttachment.texture || a != rp.colorAttachments[0])) return {};
+            for (unsigned j = 1; j < 8; ++j) if (rp.colorAttachments[j].texture) return {};
+        } else if (rp.renderTargetWidth != t.width || rp.renderTargetHeight != t.height) return {};
+        MTLRenderPassAttachmentDescriptor* b = depth && has_stencil(t.pixelFormat) ? rp.stencilAttachment : nil;
+        if (b && (b.texture != t || b.slice || b.level || b.resolveTexture)) return {};
+        return {a, b, a.loadAction == MTLLoadActionClear && (!b || b.loadAction == MTLLoadActionClear)};
+    }
+    void discard30(const Slot30& s, Counts30& out) {
+        if (!s.a || s.a.storeAction != MTLStoreActionStore ||
+            (s.b && s.b.storeAction != MTLStoreActionStore)) return;
+        bool replace = false;
+        if (transient30_ && s.clear) {
+            if (@available(macOS 11.0, *)) {
+                if ([device_ supportsFamily:MTLGPUFamilyApple1]) {
+                    auto t = s.a.texture;
+                    auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat
+                                     width:t.width height:t.height mipmapped:NO];
+                    d.usage = MTLTextureUsageRenderTarget;
+                    d.storageMode = MTLStorageModeMemoryless;
+                    auto tmp = [device_ newTextureWithDescriptor:d];
+                    if (tmp) {
+                        s.a.texture = tmp;
+                        if (s.b) s.b.texture = tmp;
+                        ++out.transient;
+                        replace = true;
+                    }
+                }
+            }
+        }
+        if (!replace && !stores30_) return;
+        s.a.storeAction = MTLStoreActionDontCare;
+        if (s.b) s.b.storeAction = MTLStoreActionDontCare;
+        if (!replace) ++out.stores;
+    }
+    // Signatures from matched G trials. Never match by size alone: F4E90000
+    // is also a depth buffer and a smaller bloom target. No visibility pass.
+    static unsigned effect30(uint32_t a, uint32_t w, uint32_t h) {
+        if (a == 0xf4e90000 && w == 640 && h == 352) return 31;
+        if (w != h) return 0;
+        auto six = [&](uint32_t base, uint32_t step, unsigned first) {
+            return a >= base && a-base < step*6 && (a-base)%step == 0 ? first+(a-base)/step : 0u;
+        };
+        if (w == 128) return six(0xf5e40000, 65536, 1);
+        if (w == 64) return six(0xf5ec0000, 16384, 7);
+        if (w != 32) return 0;
+        return six(0xf5ee0000, 4096, 13) + six(0x120d4000, 4096, 19) + six(0x120dc000, 4096, 25);
+    }
+    static bool shader30(unsigned id30, const Draw24& d) {
+        if (!id30 || d.discard || (d.count != 4 && d.count != 6) || d.instances != 1 || d.depthAddr) return false;
+        auto v = d.shader[0], f = d.shader[1];
+        if (id30 <= 18) return v == 0xf88c64c8402c917eULL && f == 0xefdd8c63f0a3e817ULL;
+        if (id30 <= 30) return v == 0x92caf84599322889ULL &&
+            f == (id30 <= 24 ? 0x387b8ca3942d5db9ULL : 0x7a8f6a2653f958fbULL);
+        return v == 0x9bd44272fb72ded1ULL && f == 0xdbfbe4a1884ebfa4ULL;
+    }
+    // Run after select24. Keep record numbering and every downstream copy.
+    // A must-have condition for reusing B is that no other op in G can
+    // overwrite that physical result, including via a view or pending clear.
+    void reuse30(Tape24& p) {
+        std::unordered_map<const void*, unsigned> writers;
+        for (auto* rp : p.passes) {
+            auto track = [&](MTLRenderPassAttachmentDescriptor* a) {
+                if (a.texture) ++writers[root30(a.texture)];
+                if (a.resolveTexture) ++writers[root30(a.resolveTexture)];
+            };
+            for (unsigned j = 0; j < 8; ++j) track(rp.colorAttachments[j]);
+            track(rp.depthAttachment);
+            track(rp.stencilAttachment);
+        }
+        for (const auto& [op,i] : p.ops) {
+            if (op == Op24::Pass || op == Op24::Draw || op == Op24::Scan) continue;
+            const auto& c = p.copies[i];
+            ++writers[root30(op == Op24::Mips ? c.from : c.to)];
+        }
+        std::array<size_t,32> pos{};
+        uint32_t seen = 0, duplicate = 0;
+        for (size_t n = 0; n+1 < p.ops.size(); ++n) {
+            if (p.ops[n].first != Op24::Pass || p.ops[n+1].first != Op24::Draw ||
+                (n+2 < p.ops.size() && p.ops[n+2].first == Op24::Draw)) continue;
+            const auto& d = p.draws[p.ops[n+1].second];
+            unsigned k = d.effect30;
+            if (!shader30(k,d)) continue;
+            auto* rp = p.passes[p.ops[n].second];
+            auto a = rp.colorAttachments[0];
+            if (!slot30(rp,a,false).a || a.storeAction != MTLStoreActionStore ||
+                rp.depthAttachment.texture || rp.stencilAttachment.texture || writers[root30(a.texture)] != 1)
+                continue;
+            bool single = true;
+            for (unsigned j = 1; j < 8; ++j) if (rp.colorAttachments[j].texture) single = false;
+            if (!single) continue;
+            uint32_t bit = 1u << k;
+            duplicate |= seen & bit;
+            seen |= bit;
+            pos[k] = n;
+        }
+        seen &= ~duplicate;
+        std::vector<uint8_t> skip(p.passes.size());
+        auto group = [&](bool enabled, unsigned first, unsigned last, uint64_t& counter) {
+            if (!enabled) return;
+            for (unsigned k = first; k <= last; ++k) if (!(seen & (1u << k))) return;
+            for (unsigned k = first; k <= last; ++k) skip[p.ops[pos[k]].second] = 1;
+            counter += last-first+1;
+        };
+        auto& x = p.changes30;
+        group(mips30_ && probes26_,1,18,x.mips);
+        group(filters30_ && probes26_,19,30,x.filters);
+        group(mask30_,31,31,x.mask);
+        if (!x.mips && !x.filters && !x.mask) return;
+        size_t out = 0;
+        for (size_t n = 0; n < p.ops.size(); ++n) {
+            const auto entry = p.ops[n];
+            if (entry.first == Op24::Pass && skip[entry.second]) { ++n; continue; }
+            p.ops[out++] = entry;
+        }
+        p.ops.resize(out);
+    }
+    void optimize30(Tape24& p) {
+        // Copies are reads of the source. Pass loads, partial writes and mip
+        // regeneration break the chain. Look through draw bindings only when
+        // an overwrite is found. All texture slots used by VS/PS are on tape.
+        struct Last {
+            size_t stamp = 0;
+            Slot30 slot;
+            bool copy = false, read = false;
+        };
+        std::unordered_map<const void*, Last> history;
+        history.reserve(128);
+        std::vector<uint8_t> remove(p.copies.size());
+        auto& out = p.changes30;
+        const auto kill = [&](const void* k, const Last& prev, size_t end) {
+            if (!prev.stamp || prev.read || (prev.copy ? !blits30_ : !prev.slot.a)) return;
+            for (size_t j = prev.stamp; j < end; ++j) {
+                auto [op,i] = p.ops[j];
+                if (op != Op24::Draw) continue;
+                const auto& d = p.draws[i];
+                for (unsigned a = d.tex; a < d.endTex; ++a)
+                    if (root30(p.textures[a].texture) == k) return;
+            }
+            if (prev.copy) {
+                remove[p.ops[prev.stamp-1].second] = 1;
+                ++out.dead;
+            } else discard30(prev.slot, out);
+        };
+        for (size_t n = 0; n < p.ops.size(); ++n) {
+            auto [op,i] = p.ops[n];
+            if (op == Op24::Draw) continue;
+            if (op == Op24::Pass) {
+                auto* rp = p.passes[i];
+                auto write = [&](MTLRenderPassAttachmentDescriptor* a, bool depth) {
+                    if (!a.texture) return;
+                    auto key = root30(a.texture);
+                    auto& prev = history[key];
+                    auto slot = slot30(rp, a, depth);
+                    if (slot.clear) kill(key, prev, n);
+                    prev = {n+1, slot, false, false};
+                    if (a.resolveTexture) history[root30(a.resolveTexture)] = {n+1, {}, false, false};
+                };
+                for (unsigned j = 0; j < 8; ++j) write(rp.colorAttachments[j], false);
+                write(rp.depthAttachment, true);
+                if (rp.stencilAttachment.texture != rp.depthAttachment.texture) write(rp.stencilAttachment, false);
+                continue;
+            }
+            const auto& c = p.copies[i];
+            auto src = root30(c.from);
+            auto& source = history[src];
+            source.read = true;
+            if (op == Op24::Scan) continue; // private slot, never a guest texture
+            if (op == Op24::Mips) { source = {n+1, {}, false, true}; continue; }
+            auto dst = root30(c.to);
+            auto& prev = history[dst];
+            if (!dst || dst == src || !single30(c.to)) {
+                prev = {n+1, {}, false, true};
+                continue;
+            }
+            // A read of dst is fine for equality, but forbids deleting the
+            // earlier write. Any write to either endpoint defeats equality.
+            if (blits30_ && prev.copy && source.stamp < prev.stamp) {
+                auto [before,j] = p.ops[prev.stamp-1];
+                const auto& b = p.copies[j];
+                if (before == op && b.from == c.from && b.to == c.to && b.w == c.w && b.h == c.h &&
+                    b.sy == c.sy && b.dy == c.dy && b.slice == c.slice && b.level == c.level && b.pitch == c.pitch) {
+                    remove[i] = 1;
+                    ++out.repeated;
+                    continue;
+                }
+            }
+            if (op == Op24::All || (!c.dy && !c.slice && !c.level && c.w == c.to.width && c.h == c.to.height))
+                kill(dst, prev, n);
+            prev = {n+1, {}, true, false};
+        }
+        if (out.dead || out.repeated) std::erase_if(p.ops, [&](const auto& item) {
+            return item.first != Op24::Pass && item.first != Op24::Draw && remove[item.second];
+        });
+    }
     void prepare24(bool admitted) {
         stage23_ = 2;
         send24_ = false;
@@ -6414,6 +6853,8 @@ private:
         start_blend_replay();
         const double apply = thread_cpu_seconds();
         const bool selected = select24(p);
+        if (selected && (mips30_ || filters30_ || mask30_)) reuse30(p);
+        if (selected && (stores30_ || transient30_ || blits30_)) optimize30(p);
         report23_.apply += (thread_cpu_seconds()-apply)*1000;
         planned23_ = (thread_cpu_seconds()-cpu)*1000;
         report23_.select += planned23_;
@@ -6483,12 +6924,15 @@ private:
             // Guest mappings are untracked. Order any earlier GPU stream-out
             // producer explicitly, even when it belonged to an earlier flush.
             if (streamVersion24_) [cmd() encodeWaitForEvent:streamEvent24_ value:streamVersion24_];
-            auto blit = blit_encoder("async guest snapshot");
-            if (!blit) { stage23_ = 2; return false; }
-            for (const auto& s : spans24_) {
-                id<MTLBuffer> from = guest_[s.region].buffer;
-                [blit copyFromBuffer:from sourceOffset:s.lo-from.gpuAddress toBuffer:p->heap
-                   destinationOffset:s.at size:s.hi-s.lo];
+            if (!gather30_ || !gather30(p->heap)) {
+                if (gather30_) ++fallbacks30_;
+                auto blit = blit_encoder("async guest snapshot");
+                if (!blit) { stage23_ = 2; return false; }
+                for (const auto& s : spans24_) {
+                    id<MTLBuffer> from = guest_[s.region].buffer;
+                    [blit copyFromBuffer:from sourceOffset:s.lo-from.gpuAddress toBuffer:p->heap
+                       destinationOffset:s.at size:s.hi-s.lo];
+                }
             }
             flush();
             stage23_ = 2;
@@ -6536,6 +6980,7 @@ private:
         slot.ticket24 = result;
         // enqueue reserves this position even if another thread commits
         // the next tick first. The CP's submitted_/completed_ stay unchanged.
+        submitted30_.add(p.changes30);
         [cb enqueue];
         if (split) [probe enqueue];
         worker24_.submit({std::move(p), result, totals, cb, probe, scaled ? input : nil, scaled ? slot.extra : nil});
@@ -6548,6 +6993,31 @@ private:
         return true;
     }
     void log24(double elapsed) {
+        if (gather30_) {
+            std::fprintf(stderr, "nfs: t30 snapshot dispatch %llu fallback %llu ranges %llu MB %.2f\n",
+                (unsigned long long)gathers30_, (unsigned long long)fallbacks30_,
+                (unsigned long long)ranges30_, double(bytes30_)/1e6);
+            gathers30_ = fallbacks30_ = ranges30_ = bytes30_ = 0;
+        }
+        if (mips30_ || filters30_ || mask30_) {
+            std::fprintf(stderr, "nfs: t30 submitted G mips %d skipped %llu filters %d skipped %llu "
+                "mask %d skipped %llu reflections %d\n", mips30_, (unsigned long long)submitted30_.mips,
+                filters30_, (unsigned long long)submitted30_.filters, mask30_,
+                (unsigned long long)submitted30_.mask, probes26_);
+        }
+        if (slices30_ || stores30_ || transient30_ || blits30_ || present30_ || times30_ ||
+            mips30_ || filters30_ || mask30_) {
+            const auto& x = submitted30_;
+            std::fprintf(stderr, "nfs: t30 cube %d removed %llu/%llu guest-Mpix %.2f | submitted G "
+                "stores %d dropped %llu memoryless %d replaced %llu blits %d repeat %llu dead %llu | "
+                "present %d full %llu Gtimes %d\n", slices30_, (unsigned long long)slicesCut30_,
+                (unsigned long long)slicesSeen30_, double(slicePixels30_)/1e6, stores30_,
+                (unsigned long long)x.stores, transient30_, (unsigned long long)x.transient,
+                blits30_, (unsigned long long)x.repeated, (unsigned long long)x.dead, present30_,
+                (unsigned long long)covers30_.exchange(0), times30_);
+            submitted30_ = {};
+            slicesSeen30_ = slicesCut30_ = slicePixels30_ = 0;
+        }
         if (stats23_) {
             encodeWait24_.report("replay-ticket");
             drawableWait24_.report("nextDrawable");
@@ -6601,12 +7071,17 @@ private:
         const uint32_t w = static_cast<uint32_t>(drawable.texture.width), h = static_cast<uint32_t>(drawable.texture.height);
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = drawable.texture;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        const MTLViewport vp30 = image ? picture_viewport(w, h, image) : MTLViewport{};
+        // present_vs covers the viewport. Keep the clear for bars and blank frames.
+        const bool cover30 = present30_ && image && w && h && vp30.originX <= 0 && vp30.originY <= 0 &&
+                             vp30.originX + vp30.width >= w && vp30.originY + vp30.height >= h;
+        rp.colorAttachments[0].loadAction = cover30 ? MTLLoadActionDontCare : MTLLoadActionClear;
+        if (cover30) ++covers30_;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
         if (image) {
-            [e setViewport:picture_viewport(w, h, image)];
+            [e setViewport:vp30];
             [e setRenderPipelineState:present_pipeline_];
             [e setFragmentTexture:image atIndex:0];
             [e setFragmentSamplerState:present_sampler_ atIndex:0];
@@ -6650,6 +7125,8 @@ private:
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 if (d) {
                     show_on_drawable(cb, d, image);
+                    if (output30_ && ++shows30_[generated ? 1 : 0] % 90 == 1)
+                        timeOutput30(cb, generated ? "G-present" : "B-present");
                     if (counts) {
                         [d addPresentedHandler:^(id<MTLDrawable> x) {
                             if (x.presentedTime > 0) {
@@ -7885,7 +8362,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             if (omit26_ && timing_pass_ && !timed_.empty()) timed_.back().label += " G:reused";
             if (!omit26_) {
                 if (tileStores_ && tape24_->discardDepthBefore(rp)) ++savedStores_;
-                tape24_->pass(rp);
+                tape24_->pass(rp, colors[0] ? colors[0]->address : depth ? depth->address : 0);
             }
         }
         pass_ = [cmd() renderCommandEncoderWithDescriptor:rp];
@@ -8087,6 +8564,9 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         b.count = indexed ? index_count : d.count;
         b.record = unsigned(recs_[rec_cur_].draws.size()) - 1;
         b.discard = rasterizer_discard;
+        // Match the original guest quad before using the converted Metal index count.
+        if (d.count == 4 && colors[0] && !depth && (mips30_ || filters30_ || mask30_))
+            b.effect30 = effect30(colors[0]->address, colors[0]->pitch, colors[0]->height);
         b.depthAddr = depth ? depth->address : 0;
         b.shadowNear = !colors[0] && depth && depth->address == 0xf4520000 && depth->pitch == 1024 && depth->height == 1024;
         std::memcpy(b.tail, &dc.base_vertex, sizeof b.tail);
