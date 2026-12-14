@@ -6980,7 +6980,7 @@ private:
         slot.ticket24 = result;
         // enqueue reserves this position even if another thread commits
         // the next tick first. The CP's submitted_/completed_ stay unchanged.
-        submitted30_.add(p.changes30);
+        submitted30_.add(p->changes30);
         [cb enqueue];
         if (split) [probe enqueue];
         worker24_.submit({std::move(p), result, totals, cb, probe, scaled ? input : nil, scaled ? slot.extra : nil});
