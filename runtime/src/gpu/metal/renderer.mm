@@ -1824,6 +1824,49 @@ private:
         buffer = c.buffer;
         return static_cast<uint8_t*>(c.buffer.contents) + offset;
     }
+    // Dedicated real-frame DrawConstants ring for NFS_DRAW_CACHE=1, kept separate from
+    // chunks_ / current_chunk_ so index uploads and Tape24::leases match NFS_DRAW_CACHE=0.
+    struct DcChunk {
+        id<MTLBuffer> buffer;
+        size_t size, used;
+        uint64_t last_use;
+    };
+    std::vector<DcChunk> dc_chunks_;
+    int dc_current_chunk_ = -1;
+    uint8_t* upload_dc(size_t bytes, size_t align, __strong id<MTLBuffer>& buffer, size_t& offset) {
+        if (dc_current_chunk_ < 0 ||
+            dc_chunks_[dc_current_chunk_].used + bytes + align > dc_chunks_[dc_current_chunk_].size) {
+            dc_current_chunk_ = -1;
+            const uint64_t done = completed_.load();
+            for (size_t i = 0; i < dc_chunks_.size(); ++i) {
+                if (dc_chunks_[i].last_use <= done && dc_chunks_[i].size >= bytes + align) {
+                    dc_current_chunk_ = static_cast<int>(i);
+                    dc_chunks_[i].used = 0;
+                    break;
+                }
+            }
+            if (dc_current_chunk_ < 0) {
+                const size_t size = std::max<size_t>(8u << 20, bytes + align);
+                id<MTLBuffer> b = [device_ newBufferWithLength:size
+                                                       options:MTLResourceStorageModeShared |
+                                                               MTLResourceCPUCacheModeWriteCombined];
+                if (b == nil) {
+                    buffer = nil;
+                    offset = 0;
+                    return nullptr;
+                }
+                dc_chunks_.push_back({b, size, 0, 0});
+                dc_current_chunk_ = static_cast<int>(dc_chunks_.size() - 1);
+            }
+        }
+        DcChunk& c = dc_chunks_[dc_current_chunk_];
+        c.used = (c.used + align - 1) / align * align;
+        offset = c.used;
+        c.used += bytes;
+        c.last_use = submitted_ + 1;
+        buffer = c.buffer;
+        return static_cast<uint8_t*>(c.buffer.contents) + offset;
+    }
     struct Chunk {
         id<MTLBuffer> buffer;
         size_t size, used;
@@ -6058,6 +6101,11 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         unsigned scans = 0;
         bool cacheState = true;
         bool failed = false;
+        uint8_t failReason = 0; // 1=timing, 2=omit26, 3=idxChunk, 4=capLimit
+        void fail(uint8_t reason) {
+            if (!failed) failReason = reason;
+            failed = true;
+        }
         NSUInteger staging = 0;
         Counts30 changes30;
         std::shared_ptr<Probe30> probe30;
@@ -6294,6 +6342,10 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
     struct Report24 {
         uint64_t realFX = 0, realSlots = 0, requestedFX = 0, directReal = 0;
         uint64_t sent = 0, invalid = 0, pressure = 0, late = 0, bytes = 0, spans = 0;
+        // Per-site invalid breakdown for the 6 ++report24_.invalid sites in prepare24().
+        uint64_t invState = 0, invNullPass = 0, invNullCopy = 0, invOutOfPass = 0, invLayout = 0, invSelect = 0;
+        uint64_t invNoTape = 0, invStream = 0, invFailed = 0, invScans = 0, invEmpty = 0, invNoScan = 0, invOverflow = 0;
+        uint64_t invFailTiming = 0, invFailOmit = 0, invFailChunk = 0, invFailCap = 0;
         double capture = 0, layout = 0, copy = 0;
     } report24_;
     std::shared_ptr<Totals24> totals24_ = async24_ ? std::make_shared<Totals24>() : nullptr;
@@ -7140,21 +7192,34 @@ private:
         if (!tape24_ || streamDirty24_ || tape24_->failed || tape24_->scans != 1 || tape24_->draws.empty() ||
             !new_tv_scan_ || !scan_[0] || recs_[rec_cur_].overflow || recs_[rec_cur_^1].overflow) {
             ++report24_.invalid;
+            ++report24_.invState;
+            if (!tape24_) ++report24_.invNoTape;
+            else if (streamDirty24_) ++report24_.invStream;
+            else if (tape24_->failed) {
+                ++report24_.invFailed;
+                if (tape24_->failReason == 1) ++report24_.invFailTiming;
+                else if (tape24_->failReason == 2) ++report24_.invFailOmit;
+                else if (tape24_->failReason == 3) ++report24_.invFailChunk;
+                else if (tape24_->failReason == 4) ++report24_.invFailCap;
+            } else if (tape24_->scans != 1) ++report24_.invScans;
+            else if (tape24_->draws.empty()) ++report24_.invEmpty;
+            else if (!new_tv_scan_ || !scan_[0]) ++report24_.invNoScan;
+            else ++report24_.invOverflow;
             return;
         }
         auto& p = *tape24_;
         bool inPass = false;
-        for (auto* pass : p.passes) if (!pass) { ++report24_.invalid; return; }
-        for (const auto& cp : p.copies) if (!cp.from) { ++report24_.invalid; return; }
+        for (auto* pass : p.passes) if (!pass) { ++report24_.invalid; ++report24_.invNullPass; return; }
+        for (const auto& cp : p.copies) if (!cp.from) { ++report24_.invalid; ++report24_.invNullCopy; return; }
         for (auto [op,i] : p.ops) {
             if (op == Op24::Draw) {
-                if (!inPass) { ++report24_.invalid; return; }
+                if (!inPass) { ++report24_.invalid; ++report24_.invOutOfPass; return; }
             } else inPass = op == Op24::Pass;
         }
         const double wall = now_seconds(), cpu = thread_cpu_seconds();
         const bool valid = layout24(p);
         report24_.layout += (now_seconds()-wall)*1000;
-        if (!valid) { ++report24_.invalid; return; }
+        if (!valid) { ++report24_.invalid; ++report24_.invLayout; return; }
         start_blend_replay();
         const double apply = thread_cpu_seconds();
         const bool selected = select24(p);
@@ -7164,7 +7229,7 @@ private:
         planned23_ = (thread_cpu_seconds()-cpu)*1000;
         report23_.select += planned23_;
         ++report23_.attempts;
-        if (!selected) { ++report24_.invalid; return; }
+        if (!selected) { ++report24_.invalid; ++report24_.invSelect; return; }
         const double spent = std::max(planned23_, (now_seconds()-wall)*1000);
         if (budget23_ && gate23_.overAfterSelection(real23_ + spent + priorPresent23_,
                 gate23_.predictedGpu + std::max(0., double(bytes24_) / 1.e7 - snapshot24_))) {
@@ -7348,6 +7413,22 @@ private:
             totals24_->cpu.exchange(0)*k, totals24_->wall.exchange(0)*k, gpuNs*k,
             s.snapshot/std::max(1u,s.pairs), r.bytes/sent/1.e6, r.spans/sent,
             (unsigned long long)totals24_->errors.exchange(0));
+        if (r.invalid) {
+            std::fprintf(stderr,
+                "nfs: t24 invalid-reasons total=%llu state=%llu"
+                "(noTape=%llu stream=%llu failed=%llu[time=%llu omit=%llu chunk=%llu cap=%llu] "
+                "scans=%llu empty=%llu noScan=%llu overflow=%llu) "
+                "nullPass=%llu nullCopy=%llu outOfPass=%llu layout=%llu select=%llu\n",
+                (unsigned long long)r.invalid, (unsigned long long)r.invState,
+                (unsigned long long)r.invNoTape, (unsigned long long)r.invStream,
+                (unsigned long long)r.invFailed, (unsigned long long)r.invFailTiming,
+                (unsigned long long)r.invFailOmit, (unsigned long long)r.invFailChunk,
+                (unsigned long long)r.invFailCap, (unsigned long long)r.invScans,
+                (unsigned long long)r.invEmpty, (unsigned long long)r.invNoScan,
+                (unsigned long long)r.invOverflow, (unsigned long long)r.invNullPass,
+                (unsigned long long)r.invNullCopy, (unsigned long long)r.invOutOfPass,
+                (unsigned long long)r.invLayout, (unsigned long long)r.invSelect);
+        }
         if (spatial_requested_) {
             std::lock_guard lock(union_->m);
             const auto samples = totals24_->timed;
@@ -8711,7 +8792,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             }
         }
         if (tape24_) {
-            if (timing_pass_) tape24_->failed = true;
+            if (timing_pass_) tape24_->fail(1);
             // The real encoder always runs. Omit the producer from G at
             // capture, including its load clears and private draw payloads.
             // The real pass has already chosen all consumer texture objects.
@@ -8778,10 +8859,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         if (!dc_same) {
             id<MTLBuffer> dc_buf = nil;
             size_t dc_off = 0;
-            uint8_t* ptr = upload(sizeof(dc), 256, dc_buf, dc_off);
+            uint8_t* ptr = upload_dc(sizeof(dc), 256, dc_buf, dc_off);
             if (ptr != nullptr && dc_buf != nil) {
                 std::memcpy(ptr, &dc, sizeof(dc));
-                cached_dc_ = dc;
+                std::memcpy(&cached_dc_, &dc, sizeof(dc));
                 cached_dc_buf_ = dc_buf;
                 cached_dc_off_ = dc_off;
                 cached_dc_valid_ = true;
@@ -9038,7 +9119,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
 
     if (tape24_ && !stream_out && !tape24_->failed && reuse26_) {
         // Never detach a draw from a mixed or predicted wider pass.
-        if (omit26_ != pass26(logical)) tape24_->failed = true;
+        if (omit26_ != pass26(logical)) tape24_->fail(2);
         else if (omit26_) ++omitted26_[omit26_];
     }
     if (tape24_ && !stream_out && !tape24_->failed && !omit26_) {
@@ -9064,7 +9145,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         std::memcpy(b.tail, &dc.base_vertex, sizeof b.tail);
         if (indexed) {
             auto& chunk = chunks_[current_chunk_];
-            if (chunk.buffer != index_buffer) p.failed = true;
+            if (chunk.buffer != index_buffer) p.fail(3);
             if (!chunk.lease) chunk.lease = std::make_shared<int>(0);
             if (p.leases.empty() || p.leases.back() != chunk.lease) p.leases.push_back(chunk.lease);
         }
@@ -9098,7 +9179,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             b.len[k] = 16 * (s->info.register_count ? s->info.register_count : 256u);
             p.regs.insert(p.regs.end(), data, data + b.len[k]);
         }
-        if (p.draws.size() > 16000 || p.regs.size() > (16u<<20)) p.failed = true;
+        if (p.draws.size() > 16000 || p.regs.size() > (16u<<20)) p.fail(4);
         if (stats23_) report24_.capture += (now_seconds()-start)*1000;
     }
     if (indexed) {
