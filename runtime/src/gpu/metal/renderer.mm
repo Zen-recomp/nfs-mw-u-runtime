@@ -46,6 +46,9 @@
 #include <shaderc/shaderc.h>
 #include <spirv_cross/spirv_cross_c.h>
 
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void*);
+
 namespace cafe::gpu::vk {
 uint32_t slice_base(uint32_t base_reg, uint32_t size_reg, uint32_t info_reg, uint32_t slice); // targets.cpp
 }
@@ -1134,7 +1137,20 @@ public:
             destinationOrigin:MTLOriginMake(0, 0, 0)];
     }
 
+    // The command thread is a plain std::thread with no Cocoa run loop, so every autoreleased Metal object
+    // (blit/compute encoders, drawables, descriptors) it creates was never freed: ~11 MB/min growth, measured on M1
+    // 2026-12-14 with `heap` (AGXG13GFamilyBlitContext +950/s). Drain a pool once per frame on that thread.
+    void* frame_pool_ = nullptr;
+    std::thread::id frame_pool_thread_{};
+    void cycle_frame_pool() {
+        const auto self = std::this_thread::get_id();
+        if (frame_pool_ && frame_pool_thread_ == self) objc_autoreleasePoolPop(frame_pool_);
+        else if (frame_pool_) return; // (another thread swapped: leave that pool alone)
+        frame_pool_thread_ = self;
+        frame_pool_ = objc_autoreleasePoolPush();
+    }
     void swap() override {
+        cycle_frame_pool();
         if (replay60_) {
             real23_ = (thread_cpu_seconds() - replay60_frame_start_) * 1000;
             replay60_real_cpu_ += real23_ * .001;
