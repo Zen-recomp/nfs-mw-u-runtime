@@ -111,6 +111,7 @@ struct DmaFillArgs { uint32_t address, value, size; }; // NFS probe
 
 struct FrameLog {
     bool enabled = false;  // the backend replays frames (interpolation, a view from another camera)
+    bool record = true;    // store PM4 payloads only for serial replay
     bool complete = false; // started at a swap
     std::unique_ptr<Registers> start;
     std::vector<LogEvent> events;
@@ -124,14 +125,14 @@ struct FrameLog {
     }
     template <typename T>
     void op(LogEvent::Kind kind, const T& args, uint32_t extra = 0) {
-        if (enabled) events.push_back({kind, store(&args, sizeof(T)), extra});
+        if (enabled && record) events.push_back({kind, store(&args, sizeof(T)), extra});
     }
 };
 FrameLog g_log;
 
 void write_register(uint32_t index, uint32_t value) {
     g_regs->value[index] = value;
-    if (g_log.enabled) g_log.events.push_back({LogEvent::kRegister, index, value});
+    if (g_log.enabled && g_log.record) g_log.events.push_back({LogEvent::kRegister, index, value});
 }
 
 uint32_t rd32(uint32_t address) {
@@ -242,6 +243,11 @@ void retirement_main() {
 }
 
 void start_frame_log() {
+    g_log.record = g_backend->needs_frame_log_data();
+    if (!g_log.record) {
+        g_log.complete = true; // the backend owns this frame's payload
+        return;
+    }
     if (!g_log.start) g_log.start = std::make_unique<Registers>();
     std::memcpy(g_log.start.get(), g_regs, sizeof(Registers));
     g_log.events.clear();
@@ -382,7 +388,7 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
     case pm4::kDrawIndexImmd: {
         // [count, draw initiator, indices...]
         const Draw draw{Draw::kImmediate, arg(0), payload + 8, (*g_regs)[reg::VGT_DMA_NUM_INSTANCES], false};
-        if (g_log.enabled) {
+        if (g_log.enabled && g_log.record) {
             // The indices follow in the command buffer, which the title reuses.
             const uint32_t bytes = (count - 2) * 4;
             std::vector<uint8_t> indices(bytes);
@@ -481,10 +487,10 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
         if (g_log.enabled) {
             // The replays read the frame's guest memory again: the title
             // learns the frame is done (and may reuse its buffers) after them.
-            if (g_log.complete && g_backend->want_replays()) {
+            if (g_log.complete && g_backend->want_replays() && g_log.record) {
                 for (uint32_t n = 1; n < g_backend->frames_per_frame(); ++n) replay_frame(n);
             }
-            if (g_log.complete && g_backend->want_view_replay()) replay_frame(0);
+            if (g_log.complete && g_log.record && g_backend->want_view_replay()) replay_frame(0);
             g_backend->frame_shown();
         }
         g_log.enabled = g_backend->logs_frames();
@@ -671,6 +677,7 @@ void start() {
         else g_backend = make_null_backend();
         std::fprintf(stderr, "ttt2: GPU backend: %s\n", g_backend->name());
         g_log.enabled = g_backend->frames_per_frame() > 1;
+        g_log.record = g_backend->needs_frame_log_data();
         std::thread(command_processor_main).detach();
         std::thread(retirement_main).detach();
         start_display();

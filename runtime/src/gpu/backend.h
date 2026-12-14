@@ -93,6 +93,9 @@ public:
     // Whether the frame starting now is to be logged for replays (asked at
     // each swap): for the extra frames, or for a view from another camera.
     virtual bool logs_frames() { return frames_per_frame() > 1; }
+    // Some backends capture their own draw tape. They still need the
+    // swap callbacks, but never walk the serial register/operation log.
+    virtual bool needs_frame_log_data() const { return true; }
     // A view replay of the frame just swapped (begin_replay(0), after its
     // extra frames): the frame rendered again from another camera, not
     // shown as a frame of its own.
