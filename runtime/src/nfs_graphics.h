@@ -74,3 +74,16 @@ inline float nfs_sub1_scale(const char* env) {
     if (std::fabs(v - 0.5) < 1e-4) return 0.5f;
     return 0.0f;
 }
+
+// Fractional TTT2_SCALE support (e.g. 1.25 = 1600x900 / 1600x1000) gated behind
+// NFS_HD60_METALFX=1 so host::display::resolve and display_settings_test remain unchanged.
+inline float nfs_hd60_scale(const char* env) {
+    const char* on = std::getenv("NFS_HD60_METALFX");
+    if (on == nullptr || on[0] != '1') return 0.0f;
+    if (env == nullptr || env[0] == '\0') return 0.0f;
+    char* end = nullptr;
+    const double v = std::strtod(env, &end);
+    if (end == env || (end && *end != '\0') || !std::isfinite(v)) return 0.0f;
+    if (v < 0.5 || v > 4.0) return 0.0f;
+    return static_cast<float>(v);
+}

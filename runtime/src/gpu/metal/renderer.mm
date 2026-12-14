@@ -1250,7 +1250,9 @@ public:
         queue_ = [device_ newCommandQueue];
         queue_.label = @"ttt2 gpu";
         const char* scale_env = std::getenv("TTT2_SCALE");
-        if (const float sub = nfs_sub1_scale(scale_env); sub > 0.0f) {
+        if (const float hd = nfs_hd60_scale(scale_env); hd > 0.0f) {
+            scale_ = hd;
+        } else if (const float sub = nfs_sub1_scale(scale_env); sub > 0.0f) {
             scale_ = sub;
         } else if ((scale_env == nullptr || scale_env[0] == '\0') && nfs_metalfx_preset_scale() > 0.0f) {
             scale_ = nfs_metalfx_preset_scale();
@@ -1270,6 +1272,17 @@ public:
         if (n60_present_) std::fprintf(stderr, "nfs: n60_present: NFS_N60_PRESENT=1 active\n");
         if (n60_fast_draw_) std::fprintf(stderr, "nfs: n60_fast_draw: NFS_N60_FAST_DRAW=1 active\n");
         if (n60_half_world_) std::fprintf(stderr, "nfs: n60_half_world: NFS_N60_HALF_WORLD=1 active\n");
+        if (hd60_metalfx_) {
+            std::fprintf(stderr, "nfs: hd60_metalfx: NFS_HD60_METALFX=1 active (scale=%.2f, spatial=%d)\n",
+                         static_cast<double>(scale_), int(spatial_requested_));
+        }
+        if (hd60_copies_) std::fprintf(stderr, "nfs: hd60_copies: NFS_HD60_COPIES=1 active\n");
+        if (hd60_tiles_) std::fprintf(stderr, "nfs: hd60_tiles: NFS_HD60_TILES=1 active\n");
+        if (hd60_cube_chain_) std::fprintf(stderr, "nfs: hd60_cube_chain: NFS_HD60_CUBE_CHAIN=1 active\n");
+        if (n60_times_) {
+            init_n60_gpu_timer();
+            n60_gpu_begin_frame();
+        }
         init_presentation();
         warm_shader_cache();
         draws_on_ = std::getenv("NFS_METAL_NO_DRAWS") == nullptr;
@@ -1313,7 +1326,9 @@ public:
         if (t == nullptr) return;
         if (replaying_ && producer26(t)) return;
         if (n60_skip_target(t)) { ++n60_half_clears_; return; }
+        if (hd60_skip_cube_chain_target(t)) { ++hd60_cube_clears_; return; }
         if (hidden_drc(t) || (t->cube_face && reuse_cube(t))) return;
+        materialize_hd60_scan(t);
         if (pass_uses(t)) end_pass("clear");
         t->pending_clear = true;
         if (trace_replay_frame()) trace_op("color-clear", 0, t->address);
@@ -1424,6 +1439,18 @@ public:
         flush_clear(t);
         const uint32_t width = std::min<uint32_t>(scaled(buffer.surface.width, t->scale_x), t->texture.width);
         const uint32_t height = std::min<uint32_t>(scaled(buffer.surface.height, t->scale_y), t->texture.height);
+        if (hd60_copies_ && n60_present_ && !replay60_ && !interp_requested_ && !fxaa_ && !pre_hud_wanted() &&
+            index == 0 && width == t->texture.width && height == t->texture.height &&
+            (display_format(t->texture.pixelFormat) == t->texture.pixelFormat ||
+             (t->texture.usage & MTLTextureUsagePixelFormatView))) {
+            end_encoders("scan defer");
+            tv_targets_.insert(t);
+            pre_hud_scan_valid_ = false;
+            hd60_scan_target_ = t;
+            hd60_scan_tex_ = t->texture;
+            new_tv_scan_ = true;
+            return;
+        }
         __strong id<MTLTexture>& scan = scan_[index];
         if (scan == nil || scan.width != width || scan.height != height || scan.pixelFormat != t->texture.pixelFormat) {
             MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t->texture.pixelFormat
@@ -1518,6 +1545,11 @@ public:
             present_pending_ = true; // (frame_shown: the replay's image first, then this one)
         } else {
             present();
+            if (n60_times_) {
+                n60_gpu_end_frame();
+                n60_gpu_resolve();
+                n60_gpu_begin_frame();
+            }
         }
         tv_scene_written_ = false;
         tv_active_ = nullptr;
@@ -1600,6 +1632,33 @@ public:
                              static_cast<unsigned long long>(n60_half_clears_));
                 n60_half_draws_[1] = n60_half_draws_[2] = n60_half_clears_ = 0;
             }
+            if (hd60_metalfx_) {
+                std::fprintf(stderr, "nfs: hd60_metalfx: spatial_frames=%llu direct_slot=%llu\n",
+                             static_cast<unsigned long long>(hd60_fx_frames_),
+                             static_cast<unsigned long long>(hd60_fx_direct_));
+                hd60_fx_frames_ = hd60_fx_direct_ = 0;
+            }
+            if (hd60_copies_) {
+                std::fprintf(stderr, "nfs: hd60_copies: cow_aliases=%llu clears_before_copy=%llu scan_blits_elided=%llu\n",
+                             static_cast<unsigned long long>(hd60_cow_aliases_),
+                             static_cast<unsigned long long>(hd60_clears_before_copy_),
+                             static_cast<unsigned long long>(hd60_scan_elided_));
+                hd60_cow_aliases_ = hd60_clears_before_copy_ = hd60_scan_elided_ = 0;
+            }
+            if (hd60_tiles_) {
+                std::fprintf(stderr, "nfs: hd60_tiles: present_dontcare=%llu predict_kept=%llu predict_candidates=%llu\n",
+                             static_cast<unsigned long long>(hd60_present_dontcare_.exchange(0, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(wide_kept_),
+                             static_cast<unsigned long long>(prediction_candidates_));
+            }
+            if (hd60_cube_chain_) {
+                std::fprintf(stderr, "nfs: hd60_cube_chain: skipped_draws mips=%llu cube_filt=%llu irrad32=%llu skipped_clears=%llu\n",
+                             static_cast<unsigned long long>(hd60_cube_draws_[1]),
+                             static_cast<unsigned long long>(hd60_cube_draws_[2]),
+                             static_cast<unsigned long long>(hd60_cube_draws_[3]),
+                             static_cast<unsigned long long>(hd60_cube_clears_));
+                hd60_cube_draws_[1] = hd60_cube_draws_[2] = hd60_cube_draws_[3] = hd60_cube_clears_ = 0;
+            }
             if (n60_times_) {
                 auto& gt = gpu::n60_times();
                 auto& lt = os::glock::n60_glock_times();
@@ -1616,6 +1675,11 @@ public:
                 const uint64_t draw_ns = n60_draw_ns_;
                 const uint64_t pres_ns = n60_present_ns_;
                 n60_draw_ns_ = n60_present_ns_ = 0;
+                const uint64_t gpu_n = n60_gpu_samples_;
+                const double gpu_render_ms = gpu_n ? (n60_gpu_render_ns_ * 1e-6) / gpu_n : -1.0;
+                const double gpu_blit_ms = gpu_n ? (n60_gpu_blit_ns_ * 1e-6) / gpu_n : -1.0;
+                const double gpu_total_ms = gpu_n ? ((n60_gpu_render_ns_ + n60_gpu_blit_ns_) * 1e-6) / gpu_n : -1.0;
+                n60_gpu_render_ns_ = n60_gpu_blit_ns_ = n60_gpu_samples_ = 0;
                 const double to_ms = 1e-6 / n;
                 const double wall_ms = (t - window_start_) * 1000.0 / n;
                 const double fps_w = frames_ / (t - window_start_);
@@ -1624,10 +1688,12 @@ public:
                 std::fprintf(stderr,
                              "nfs: n60_times: wall=%.2f ms (%.1f fps) | logic c12=%.2f c0=%.2f | "
                              "cp=%.2f (pm4=%.2f encode=%.2f flush=%.2f present=%.2f idle=%.2f submits=%.1f) | "
-                             "wait flip=%.2f gpu_ts=%.2f vsync=%.2f glock=%.2f\n",
+                             "wait flip=%.2f gpu_ts=%.2f vsync=%.2f glock=%.2f | "
+                             "gpu_hw=%.2f ms (render=%.2f blit=%.2f, n=%llu)\n",
                              wall_ms, fps_w, c12_ns * to_ms, c0_ns * to_ms, cp_ms, pm4_ms, draw_ns * to_ms,
                              flush_ns * to_ms, pres_ns * to_ms, idle_ns * to_ms, submits / n,
-                             flip_ns * to_ms, ts_ns * to_ms, vsync_ns * to_ms, gwait_ns * to_ms);
+                             flip_ns * to_ms, ts_ns * to_ms, vsync_ns * to_ms, gwait_ns * to_ms,
+                             gpu_total_ms, gpu_render_ms, gpu_blit_ms, static_cast<unsigned long long>(gpu_n));
             }
             if (interp_requested_) {
                 std::fprintf(stderr, "ttt2: GPU: native present queued %llu real, %llu generated in %.1f s\n",
@@ -2029,6 +2095,16 @@ private:
                 bd.sampleBufferAttachments[0].endOfEncoderSampleIndex = tp.sample + 1;
                 timed_.push_back(std::move(tp));
                 blit_ = [cmd() blitCommandEncoderWithDescriptor:bd];
+            } else if (n60_times_ && !replay60_ && n60_gpu_cur_ >= 0 &&
+                       n60_gpu_ring_[n60_gpu_cur_].passes.size() < kN60GpuMaxPasses) {
+                auto& slot = n60_gpu_ring_[n60_gpu_cur_];
+                const uint32_t sample = static_cast<uint32_t>(slot.passes.size() * 4);
+                MTLBlitPassDescriptor* bd = [MTLBlitPassDescriptor blitPassDescriptor];
+                bd.sampleBufferAttachments[0].sampleBuffer = slot.buffer;
+                bd.sampleBufferAttachments[0].startOfEncoderSampleIndex = sample;
+                bd.sampleBufferAttachments[0].endOfEncoderSampleIndex = sample + 1;
+                slot.passes.push_back({sample, true});
+                blit_ = [cmd() blitCommandEncoderWithDescriptor:bd];
             } else {
                 blit_ = [cmd() blitCommandEncoder];
             }
@@ -2268,7 +2344,8 @@ private:
         if (scale_x_ == scale_y_ && scale_ >= 1.0f) {
             if (scale_ <= 1 || width < 64) return false;
             for (uint32_t k = 0; k < 4; ++k) {
-                if (height == ((720u >> k) + 15) / 16 * 16) return true;
+                if (height == ((720u >> k) + 15) / 16 * 16 ||
+                    (hd60_metalfx_ && height == ((704u >> k) + 15) / 16 * 16)) return true;
             }
             return false;
         }
@@ -2472,6 +2549,155 @@ private:
     const bool n60_present_ = option("NFS_N60_PRESENT");
     const bool n60_fast_draw_ = option("NFS_N60_FAST_DRAW");
     const bool n60_half_world_ = option("NFS_N60_HALF_WORLD");
+    const bool hd60_metalfx_ = option("NFS_HD60_METALFX");
+    const bool hd60_copies_ = option("NFS_HD60_COPIES");
+    const bool hd60_tiles_ = option("NFS_HD60_TILES");
+    const bool hd60_cube_chain_ = option("NFS_HD60_CUBE_CHAIN");
+    uint64_t hd60_fx_frames_ = 0, hd60_fx_direct_ = 0;
+    uint64_t hd60_cow_aliases_ = 0, hd60_clears_before_copy_ = 0, hd60_scan_elided_ = 0;
+    std::atomic<uint64_t> hd60_present_dontcare_{0};
+    uint64_t hd60_cube_draws_[4]{}, hd60_cube_clears_ = 0;
+    Target* hd60_scan_target_ = nullptr;
+    id<MTLTexture> hd60_scan_tex_ = nil;
+    void materialize_hd60_scan(const Target* written = nullptr) {
+        if (hd60_scan_target_ == nullptr) return;
+        if (written != nullptr && written != hd60_scan_target_) return;
+        id<MTLTexture> src = hd60_scan_tex_;
+        hd60_scan_target_ = nullptr;
+        hd60_scan_tex_ = nil;
+        if (src == nil) return;
+        const uint32_t width = static_cast<uint32_t>(src.width);
+        const uint32_t height = static_cast<uint32_t>(src.height);
+        __strong id<MTLTexture>& scan = scan_[0];
+        if (scan == nil || scan.width != width || scan.height != height || scan.pixelFormat != src.pixelFormat) {
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                                         width:width
+                                                                                        height:height
+                                                                                     mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModePrivate;
+            if (display_format(d.pixelFormat) != d.pixelFormat) d.usage |= MTLTextureUsagePixelFormatView;
+            scan = [device_ newTextureWithDescriptor:d];
+        }
+        if (scan == nil) return;
+        id<MTLBlitCommandEncoder> blit = blit_encoder("scan materialize");
+        if (blit == nil) return;
+        [blit copyFromTexture:src
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(width, height, 1)
+                    toTexture:scan
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+    unsigned hd60_cube_chain_target(const Target* t) const {
+        if (!hd60_cube_chain_ || replay60_ || !t || t->depth) return 0;
+        if (t->pitch != t->height) return 0;
+        const uint32_t a = t->address, w = t->pitch;
+        const auto in_six = [&](uint32_t base, uint32_t step) {
+            return a >= base && (a - base) < step * 6u && ((a - base) % step) == 0;
+        };
+        if (w == 128) {
+            if (in_six(0xf5e40000u, 0x10000u)) return 1;
+            if (in_six(0xf5c60000u, 0x10000u)) return 2;
+        } else if (w == 64) {
+            if (in_six(0xf5ec0000u, 0x4000u)) return 1;
+        } else if (w == 32) {
+            if (in_six(0xf5ee0000u, 0x1000u)) return 1;
+            if (in_six(0x120d4000u, 0x1000u) || in_six(0x120dc000u, 0x1000u)) return 3;
+        }
+        return 0;
+    }
+    bool hd60_skip_cube_chain_target(const Target* t) const {
+        if (!hd60_cube_chain_target(t)) return false;
+        return (frame_number_ & 1) != 0 && t->ever_drawn && t->written > t->overwritten && !t->pending_clear;
+    }
+    // 4-slot stage-boundary GPU hardware timestamp ring for NFS_N60_TIMES=1 (actual GPU ticks, not CB duration).
+    static constexpr size_t kN60GpuMaxPasses = 512;
+    struct N60GpuPass {
+        uint32_t sample = 0;
+        bool blit = false;
+    };
+    struct N60GpuSlot {
+        id<MTLCounterSampleBuffer> buffer = nil;
+        std::vector<N60GpuPass> passes;
+        uint64_t fence = 0;
+        bool submitted = false;
+    };
+    N60GpuSlot n60_gpu_ring_[4]{};
+    bool n60_gpu_avail_ = false;
+    int n60_gpu_cur_ = -1;
+    uint64_t n60_gpu_render_ns_ = 0, n60_gpu_blit_ns_ = 0, n60_gpu_samples_ = 0;
+    void init_n60_gpu_timer() {
+        id<MTLCounterSet> set = nil;
+        for (id<MTLCounterSet> c in device_.counterSets) {
+            if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) set = c;
+        }
+        if (set == nil || ![device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return;
+        for (auto& slot : n60_gpu_ring_) {
+            MTLCounterSampleBufferDescriptor* cd = [MTLCounterSampleBufferDescriptor new];
+            cd.counterSet = set;
+            cd.storageMode = MTLStorageModeShared;
+            cd.sampleCount = kN60GpuMaxPasses * 4;
+            NSError* err = nil;
+            slot.buffer = [device_ newCounterSampleBufferWithDescriptor:cd error:&err];
+            if (slot.buffer == nil) return;
+            slot.passes.reserve(192);
+        }
+        n60_gpu_avail_ = true;
+    }
+    void n60_gpu_begin_frame() {
+        if (!n60_gpu_avail_ || replay60_) return;
+        if (n60_gpu_cur_ >= 0) return;
+        for (int i = 0; i < 4; ++i) {
+            if (!n60_gpu_ring_[i].submitted) {
+                n60_gpu_ring_[i].passes.clear();
+                n60_gpu_cur_ = i;
+                return;
+            }
+        }
+    }
+    void n60_gpu_end_frame() {
+        if (!n60_gpu_avail_ || n60_gpu_cur_ < 0) return;
+        auto& slot = n60_gpu_ring_[n60_gpu_cur_];
+        if (slot.passes.empty()) return;
+        slot.fence = cmd_ != nil ? submitted_ + 1 : submitted_;
+        slot.submitted = true;
+        n60_gpu_cur_ = -1;
+    }
+    void n60_gpu_resolve() {
+        if (!n60_gpu_avail_) return;
+        const uint64_t done = completed_.load();
+        const auto ok = [](uint64_t v) { return v != MTLCounterErrorValue && v != 0; };
+        for (auto& slot : n60_gpu_ring_) {
+            if (!slot.submitted || done < slot.fence) continue;
+            const size_t n = slot.passes.size();
+            if (n > 0) {
+                NSData* data = [slot.buffer resolveCounterRange:NSMakeRange(0, n * 4)];
+                if (data != nil && data.length >= n * 4 * sizeof(MTLCounterResultTimestamp)) {
+                    const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                    uint64_t render_ticks = 0, blit_ticks = 0;
+                    for (const auto& p : slot.passes) {
+                        const uint64_t vs = ts[p.sample].timestamp, ve = ts[p.sample + 1].timestamp;
+                        if (p.blit) {
+                            if (ok(vs) && ok(ve) && ve > vs) blit_ticks += (ve - vs);
+                        } else {
+                            const uint64_t fs = ts[p.sample + 2].timestamp, fe = ts[p.sample + 3].timestamp;
+                            if (ok(fs) && ok(fe) && fe > fs) render_ticks += (fe - fs);
+                            else if (ok(vs) && ok(ve) && ve > vs) render_ticks += (ve - vs);
+                        }
+                    }
+                    n60_gpu_render_ns_ += render_ticks;
+                    n60_gpu_blit_ns_ += blit_ticks;
+                    ++n60_gpu_samples_;
+                }
+            }
+            slot.passes.clear();
+            slot.submitted = false;
+        }
+    }
     uint64_t target_epoch_ = 0;
     uint64_t n60_draw_ns_ = 0, n60_present_ns_ = 0;
     uint64_t n60_present_queued_ = 0, n60_present_dropped_ = 0;
@@ -2624,6 +2850,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     void detach_copy(Target& t, bool preserve) {
         Target* peer = t.copy_peer;
         if (!peer) return;
+        materialize_hd60_scan(&t);
         id<MTLTexture> spare = t.copy_spare ? t.copy_spare : peer->copy_spare;
         if (preserve) {
             copy_rectangle(t.texture, 0, spare, 0, spare.width, spare.height, "target COW detach", !producer26(&t));
@@ -2667,16 +2894,22 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             report_once("copy between targets of other formats (not done yet), fmt", src.format);
             return;
         }
+        materialize_hd60_scan(&dst);
         flush_clear(&src);
-        flush_clear(&dst);
-        from = view_as(src, dst.texture.pixelFormat); // a pending clear may have detached the source
-        if (from == nil) return;
         const uint32_t w = std::min<uint32_t>({scaled(width, dst.scale_x), static_cast<uint32_t>(src.texture.width),
                                                static_cast<uint32_t>(dst.texture.width)});
         const uint32_t h = std::min<uint32_t>({scaled(height, dst.scale_y), static_cast<uint32_t>(src.texture.height),
                                                static_cast<uint32_t>(dst.texture.height)});
         const bool full = w == dst.texture.width && h == dst.texture.height;
-        const bool share = copy_alias_ && full && w >= 1024 && w == src.texture.width && h == src.texture.height &&
+        if (hd60_copies_ && full && dst.pending_clear) {
+            dst.pending_clear = dst.clear_depth = dst.clear_stencil = false;
+            ++hd60_clears_before_copy_;
+        } else {
+            flush_clear(&dst);
+        }
+        from = view_as(src, dst.texture.pixelFormat); // a pending clear may have detached the source
+        if (from == nil) return;
+        const bool share = (copy_alias_ || hd60_copies_) && full && w >= 1024 && w == src.texture.width && h == src.texture.height &&
                            src.depth == dst.depth && src.texture.pixelFormat == dst.texture.pixelFormat &&
                            src.shadow_band < 0 && dst.shadow_band < 0 &&
                            ((!src.copy_peer && !dst.copy_peer) || src.copy_peer == &dst);
@@ -2690,6 +2923,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         }
         if (share) {
             ++shared_copies_;
+            if (hd60_copies_) ++hd60_cow_aliases_;
             end_pass("target copy alias");
             if (!dst.copy_peer) {
                 dst.copy_spare = dst.texture;
@@ -2718,6 +2952,19 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         end_encoders("pending clear");
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         apply_clear(rp, t);
+        if (n60_times_ && !replay60_ && n60_gpu_cur_ >= 0 &&
+            !(time_buffer_ != nil && total_frames_ == time_frame_req_) &&
+            n60_gpu_ring_[n60_gpu_cur_].passes.size() < kN60GpuMaxPasses) {
+            auto& slot = n60_gpu_ring_[n60_gpu_cur_];
+            const uint32_t sample = static_cast<uint32_t>(slot.passes.size() * 4);
+            auto* sa = rp.sampleBufferAttachments[0];
+            sa.sampleBuffer = slot.buffer;
+            sa.startOfVertexSampleIndex = sample;
+            sa.endOfVertexSampleIndex = sample + 1;
+            sa.startOfFragmentSampleIndex = sample + 2;
+            sa.endOfFragmentSampleIndex = sample + 3;
+            slot.passes.push_back({sample, false});
+        }
         if (tape24_ && !producer26(t)) tape24_->pass(rp, t->address);
         [[cmd() renderCommandEncoderWithDescriptor:rp] endEncoding];
     }
@@ -3058,7 +3305,19 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 blit = blit_encoder("texture from target");
                 ++copytex_counts_[t.level_address[0]];
             }
-            if (tape24_) {
+            if (!timing_pass_ && n60_times_ && !replay60_ && n60_gpu_cur_ >= 0 &&
+            n60_gpu_ring_[n60_gpu_cur_].passes.size() < kN60GpuMaxPasses) {
+            auto& slot = n60_gpu_ring_[n60_gpu_cur_];
+            const uint32_t sample = static_cast<uint32_t>(slot.passes.size() * 4);
+            auto* sa = rp.sampleBufferAttachments[0];
+            sa.sampleBuffer = slot.buffer;
+            sa.startOfVertexSampleIndex = sample;
+            sa.endOfVertexSampleIndex = sample + 1;
+            sa.startOfFragmentSampleIndex = sample + 2;
+            sa.endOfFragmentSampleIndex = sample + 3;
+            slot.passes.push_back({sample, false});
+        }
+        if (tape24_) {
                 const bool stable = pruneCopies_ && probes26_ && type == MTLTextureTypeCube &&
                     !c.level && c.layer < 6 && width == 256 && height == 256 &&
                     t.level_address[0] == 0xf5cc0000 && producer26(c.from) == 2 &&
@@ -3348,7 +3607,19 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                         end_encoders("stencil view");
                         id<MTLComputeCommandEncoder> ce = [cmd() computeCommandEncoder];
                         if (ce != nil) {
-                            if (tape24_) {
+                            if (!timing_pass_ && n60_times_ && !replay60_ && n60_gpu_cur_ >= 0 &&
+            n60_gpu_ring_[n60_gpu_cur_].passes.size() < kN60GpuMaxPasses) {
+            auto& slot = n60_gpu_ring_[n60_gpu_cur_];
+            const uint32_t sample = static_cast<uint32_t>(slot.passes.size() * 4);
+            auto* sa = rp.sampleBufferAttachments[0];
+            sa.sampleBuffer = slot.buffer;
+            sa.startOfVertexSampleIndex = sample;
+            sa.endOfVertexSampleIndex = sample + 1;
+            sa.startOfFragmentSampleIndex = sample + 2;
+            sa.endOfFragmentSampleIndex = sample + 3;
+            slot.passes.push_back({sample, false});
+        }
+        if (tape24_) {
                                 tape24_->stencilView = stencil_view_pso_;
                                 tape24_->gStencilViews = g_stencil_views_;
                                 tape24_->copy(Op24::StencilView, sview, t.stack.parentTexture, tw, th);
@@ -4288,7 +4559,10 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     }
     const bool spatial_requested_ = [] {
         const char* v = std::getenv("NFS_METALFX");
-        return v && *v ? *v == '1' : nfs_metalfx_preset() != NfsMetalFxPreset::kOff;
+        if (v && *v) return *v == '1';
+        const char* hd = std::getenv("NFS_HD60_METALFX");
+        if (hd && hd[0] == '1') return true;
+        return nfs_metalfx_preset() != NfsMetalFxPreset::kOff;
     }();
     const bool interp_requested_ = present_option("NFS_METALFX_INTERP");
     const int fill_mode_ = [] {
@@ -7334,15 +7608,21 @@ private:
 
     void draw_drawable(id<CAMetalDrawable> drawable, id<MTLTexture> scan) {
         const uint32_t w = static_cast<uint32_t>(drawable.texture.width), h = static_cast<uint32_t>(drawable.texture.height);
+        id<MTLTexture> raw_scan = scan;
         scan = upscale(scan, w, h);
+        if (hd60_metalfx_ && scan != raw_scan) ++hd60_fx_frames_;
+        const MTLViewport vp = scan ? picture_viewport(w, h, scan) : MTLViewport{};
+        const bool cover = hd60_tiles_ && scan && w && h && vp.originX <= 0 && vp.originY <= 0 &&
+                           vp.originX + vp.width >= w && vp.originY + vp.height >= h;
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = drawable.texture;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].loadAction = cover ? MTLLoadActionDontCare : MTLLoadActionClear;
+        if (cover) hd60_present_dontcare_.fetch_add(1, std::memory_order_relaxed);
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         id<MTLRenderCommandEncoder> e = [cmd() renderCommandEncoderWithDescriptor:rp];
         if (scan) {
-            [e setViewport:picture_viewport(w, h, scan)];
+            [e setViewport:vp];
             [e setRenderPipelineState:present_pipeline_];
             [e setFragmentTexture:scan atIndex:0];
             [e setFragmentSamplerState:present_sampler_ atIndex:0];
@@ -7899,10 +8179,13 @@ private:
         rp.colorAttachments[0].texture = drawable.texture;
         const MTLViewport vp30 = image ? picture_viewport(w, h, image) : MTLViewport{};
         // present_vs covers the viewport. Keep the clear for bars and blank frames.
-        const bool cover30 = present30_ && image && w && h && vp30.originX <= 0 && vp30.originY <= 0 &&
+        const bool cover30 = (present30_ || hd60_tiles_) && image && w && h && vp30.originX <= 0 && vp30.originY <= 0 &&
                              vp30.originX + vp30.width >= w && vp30.originY + vp30.height >= h;
         rp.colorAttachments[0].loadAction = cover30 ? MTLLoadActionDontCare : MTLLoadActionClear;
-        if (cover30) ++covers30_;
+        if (cover30) {
+            ++covers30_;
+            if (hd60_tiles_) hd60_present_dontcare_.fetch_add(1, std::memory_order_relaxed);
+        }
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
@@ -8047,6 +8330,8 @@ private:
         if (i < 0) {
             ++present_dropped_;
             if (n60_only) ++n60_present_dropped_;
+            hd60_scan_target_ = nullptr;
+            hd60_scan_tex_ = nil;
             flush();
             return true;
         }
@@ -8071,12 +8356,24 @@ private:
         slot.hasExtra = extra != nil && slot.extra != nil;
         if (n60_only) slot.ticket24.reset();
         __strong id<MTLTexture>& real_keep = slot.real;
-        id<MTLTexture> realInput = display_values(scan_[0], tv_values_);
-        const bool direct = async24_ && directReal28_;
+        id<MTLTexture> scan_src = scan_[0];
+        if (n60_only && hd60_scan_tex_ != nil) {
+            scan_src = hd60_scan_tex_;
+            hd60_scan_target_ = nullptr;
+            hd60_scan_tex_ = nil;
+            ++hd60_scan_elided_;
+        }
+        id<MTLTexture> realInput = display_values(scan_src, tv_values_);
+        const bool direct = (async24_ && directReal28_) || (n60_only && hd60_metalfx_);
         id<MTLTexture> realOutput = upscale(realInput, w, h, direct ? &real_keep : nullptr);
         const bool scaled = realOutput != realInput;
-        if (direct && scaled) ++report24_.directReal;
-        else slot.real = slot_copy(realOutput, real_keep);
+        if (hd60_metalfx_ && scaled) {
+            ++hd60_fx_frames_;
+            if (direct) ++hd60_fx_direct_;
+        }
+        if (direct && scaled) {
+            if (async24_) ++report24_.directReal;
+        } else slot.real = slot_copy(realOutput, real_keep);
         if (extra) ++extra_presents_;
         ++real_presents_;
         if (pre_hud_scan_valid_) dump_frame(pre_hud_scan_, "prehud");
@@ -8138,6 +8435,7 @@ private:
         end_encoders();
         if ((budget23_ || async24_) && !fresh_scan) return;
         if (fresh_scan && present_threaded(dt, after)) return;
+        materialize_hd60_scan(nullptr);
         double tp0 = now_seconds();
         id<CAMetalDrawable> first = [layer_ nextDrawable];
         double tp1 = now_seconds();
@@ -8391,7 +8689,7 @@ private:
         return v && std::strcmp(v, "1") == 0;
     }
     const bool subset_on_ = !enabled_pass_option("NFS_METAL_NO_PASS_SUBSET");
-    const bool predict_on_ = enabled_pass_option("NFS_METAL_PASS_PREDICT");
+    const bool predict_on_ = enabled_pass_option("NFS_METAL_PASS_PREDICT") || option("NFS_HD60_TILES");
     bool predicted_prefix_ = false, pass_mergeable_ = false;
     uint32_t pass_width_ = 0, pass_height_ = 0;
     id<MTLRenderPipelineState> bound_pipeline_ = nil;
@@ -8646,6 +8944,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if (!stream_out && n60_half_world_) {
         if (const unsigned kind = n60_skip_pass(colors, color_count, depth)) {
             ++n60_half_draws_[kind];
+            return;
+        }
+    }
+    if (!stream_out && hd60_cube_chain_ && color_count == 1 && depth == nullptr && colors[0] != nullptr) {
+        if (const unsigned kind = hd60_cube_chain_target(colors[0]); kind != 0 && hd60_skip_cube_chain_target(colors[0])) {
+            ++hd60_cube_draws_[kind];
             return;
         }
     }
@@ -9370,7 +9674,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             const bool replace = fully_cleared(*t) && width == t->texture.width && height == t->texture.height;
             detach_copy(*t, !replace);
         };
-        for (Target* a : physical.colors) prepare_attachment(a);
+        for (Target* a : physical.colors) {
+            if (a) materialize_hd60_scan(a);
+            prepare_attachment(a);
+        }
         prepare_attachment(physical.depth);
         const bool use_band = band_draw && physical == logical;
         if (use_band) {
@@ -9448,6 +9755,18 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                     time_reported_ = false;
                 }
             }
+        }
+        if (!timing_pass_ && n60_times_ && !replay60_ && n60_gpu_cur_ >= 0 &&
+            n60_gpu_ring_[n60_gpu_cur_].passes.size() < kN60GpuMaxPasses) {
+            auto& slot = n60_gpu_ring_[n60_gpu_cur_];
+            const uint32_t sample = static_cast<uint32_t>(slot.passes.size() * 4);
+            auto* sa = rp.sampleBufferAttachments[0];
+            sa.sampleBuffer = slot.buffer;
+            sa.startOfVertexSampleIndex = sample;
+            sa.endOfVertexSampleIndex = sample + 1;
+            sa.startOfFragmentSampleIndex = sample + 2;
+            sa.endOfFragmentSampleIndex = sample + 3;
+            slot.passes.push_back({sample, false});
         }
         if (tape24_) {
             if (timing_pass_) tape24_->fail(1);
