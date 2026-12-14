@@ -927,6 +927,7 @@ public:
         init_guest_memory();
         if (gather30_) initGather30();
         if (depth_views_) initDepthViews();
+        if (draw_cache_) std::fprintf(stderr, "nfs: draw_cache: NFS_DRAW_CACHE=1 active\n");
         init_presentation();
         warm_shader_cache();
         draws_on_ = std::getenv("NFS_METAL_NO_DRAWS") == nullptr;
@@ -1205,6 +1206,27 @@ public:
                              static_cast<unsigned long long>(g_stencils));
                 depth_views_used_ = depth_views_ro_used_ = depth_views_fallback_ = 0;
                 stencil_views_used_ = stencil_views_fallback_ = 0;
+            }
+            if (draw_cache_) {
+                std::fprintf(stderr,
+                             "nfs: draw_cache: binds skipped=%llu done=%llu (tex=%llu/%llu const=%llu/%llu) "
+                             "lookups_skipped shader=%llu/%llu pipe=%llu/%llu dss=%llu/%llu bytes_saved=%.2f MB\n",
+                             static_cast<unsigned long long>(dc_tex_skipped_ + dc_const_skipped_),
+                             static_cast<unsigned long long>(dc_tex_done_ + dc_const_done_),
+                             static_cast<unsigned long long>(dc_tex_skipped_),
+                             static_cast<unsigned long long>(dc_tex_done_),
+                             static_cast<unsigned long long>(dc_const_skipped_),
+                             static_cast<unsigned long long>(dc_const_done_),
+                             static_cast<unsigned long long>(dc_shader_hits_),
+                             static_cast<unsigned long long>(dc_shader_hits_ + dc_shader_misses_),
+                             static_cast<unsigned long long>(dc_pipe_hits_),
+                             static_cast<unsigned long long>(dc_pipe_hits_ + dc_pipe_misses_),
+                             static_cast<unsigned long long>(dc_dss_hits_),
+                             static_cast<unsigned long long>(dc_dss_hits_ + dc_dss_misses_),
+                             static_cast<double>(dc_bytes_saved_) / 1e6);
+                dc_tex_skipped_ = dc_tex_done_ = dc_const_skipped_ = dc_const_done_ = 0;
+                dc_shader_hits_ = dc_shader_misses_ = dc_pipe_hits_ = dc_pipe_misses_ = 0;
+                dc_dss_hits_ = dc_dss_misses_ = dc_bytes_saved_ = 0;
             }
             if (interp_requested_) {
                 std::fprintf(stderr, "ttt2: GPU: native present queued %llu real, %llu generated in %.1f s\n",
@@ -1694,6 +1716,7 @@ private:
             bound_pipeline_ = nil;
             bound_dss_ = nil;
             state_ = {};
+            if (draw_cache_) reset_draw_cache_pass();
         }
     }
     // The encoder's dynamic state, so a draw sets only what changed.
@@ -1999,6 +2022,50 @@ private:
     const bool copy_alias_ = option("NFS_METAL_TARGET_COW");
     const bool shadow_atlas_on_ = !option("NFS_METAL_NO_SHADOW_ATLAS"); // (Codex patch 3: -0.3 ms, pixel-clean)
     const bool depth_views_ = option("NFS_DEPTH_VIEWS");
+    const bool draw_cache_ = option("NFS_DRAW_CACHE");
+    // Per-pass real-frame draw cache (NFS_DRAW_CACHE=1): cleared on end_pass().
+    std::array<id<MTLTexture>, abi::kTextureSlots> bound_vs_tex_{}, bound_ps_tex_{};
+    std::array<id<MTLSamplerState>, abi::kTextureSlots> bound_vs_samp_{}, bound_ps_samp_{};
+    id<MTLBuffer> bound_vs_buf0_ = nil, bound_ps_buf0_ = nil;
+    id<MTLBuffer> cached_dc_buf_ = nil;
+    size_t cached_dc_off_ = 0;
+    abi::DrawConstants cached_dc_{};
+    bool cached_dc_valid_ = false, cached_vs_dc_valid_ = false, cached_ps_dc_valid_ = false;
+    uint8_t cached_vs_regs_[4096]{}, cached_ps_regs_[4096]{};
+    uint32_t cached_vs_regs_len_ = 0, cached_ps_regs_len_ = 0;
+    // Cross-pass MRU lookup caches (keyed by exact canonical inputs + shader_epoch_).
+    uint64_t shader_epoch_ = 0;
+    struct ShaderMru {
+        uint64_t epoch = UINT64_MAX, env_key = 0;
+        uint32_t addr = 0, size = 0, fetch_addr = 0, fetch_size = 0;
+        Shader* shader = nullptr;
+    } last_vs_, last_ps_;
+    bool last_pipe_valid_ = false;
+    PipelineKey last_pipe_key_{};
+    id<MTLRenderPipelineState> last_pipe_ = nil;
+    bool last_dss_valid_ = false;
+    uint32_t last_dss_words_[5]{};
+    id<MTLDepthStencilState> last_dss_ = nil;
+    uint64_t dc_tex_skipped_ = 0, dc_tex_done_ = 0, dc_const_skipped_ = 0, dc_const_done_ = 0;
+    uint64_t dc_shader_hits_ = 0, dc_shader_misses_ = 0;
+    uint64_t dc_pipe_hits_ = 0, dc_pipe_misses_ = 0;
+    uint64_t dc_dss_hits_ = 0, dc_dss_misses_ = 0;
+    uint64_t dc_bytes_saved_ = 0;
+    void reset_draw_cache_pass() {
+        bound_vs_tex_.fill(nil);
+        bound_vs_samp_.fill(nil);
+        bound_ps_tex_.fill(nil);
+        bound_ps_samp_.fill(nil);
+        bound_vs_buf0_ = nil;
+        bound_ps_buf0_ = nil;
+        cached_dc_buf_ = nil;
+        cached_dc_off_ = 0;
+        cached_dc_valid_ = false;
+        cached_vs_dc_valid_ = false;
+        cached_ps_dc_valid_ = false;
+        cached_vs_regs_len_ = 0;
+        cached_ps_regs_len_ = 0;
+    }
     id<MTLComputePipelineState> stencil_view_pso_ = nil;
     std::shared_ptr<std::atomic<uint64_t>> g_stencil_views_ = std::make_shared<std::atomic<uint64_t>>(0);
     uint64_t depth_views_used_ = 0, depth_views_ro_used_ = 0, depth_views_fallback_ = 0;
@@ -2191,13 +2258,18 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         }
         if (end - address > (64u << 20)) {
             programs_.clear();
+            ++shader_epoch_;
             return;
         }
+        bool erased_prog = false;
         for (auto it = programs_.begin(); it != programs_.end();) {
             const uint32_t a = static_cast<uint32_t>(it->first >> 32), s = static_cast<uint32_t>(it->first);
-            if (a < end && uint64_t{a} + s > address) it = programs_.erase(it);
-            else ++it;
+            if (a < end && uint64_t{a} + s > address) {
+                it = programs_.erase(it);
+                erased_prog = true;
+            } else ++it;
         }
+        if (erased_prog) ++shader_epoch_;
     }
 
     // --------------------------------------------------------------- textures
@@ -3228,8 +3300,22 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         }
         k.topology_class = topology_class;
         k.discard = discard;
+        if (draw_cache_) {
+            if (last_pipe_valid_ && last_pipe_ != nil && std::memcmp(&k, &last_pipe_key_, sizeof(k)) == 0) {
+                ++dc_pipe_hits_;
+                return last_pipe_;
+            }
+            ++dc_pipe_misses_;
+        }
         const uint64_t key = fnv(&k, sizeof(k));
-        if (auto it = pipelines_.find(key); it != pipelines_.end()) return it->second;
+        if (auto it = pipelines_.find(key); it != pipelines_.end()) {
+            if (draw_cache_ && it->second != nil) {
+                last_pipe_key_ = k;
+                last_pipe_ = it->second;
+                last_pipe_valid_ = true;
+            }
+            return it->second;
+        }
         __strong id<MTLRenderPipelineState>& entry = pipelines_[key];
         id<MTLFunction> vf = function(vs, true, topology_class == 0);
         id<MTLFunction> ff = discard ? nil : function(ps, false, false);
@@ -3277,6 +3363,10 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         if (entry == nil) {
             static int said = 0;
             if (said++ < 20) std::fprintf(stderr, "ttt2: gpu: Metal pipeline: %s\n", error.localizedDescription.UTF8String);
+        } else if (draw_cache_) {
+            last_pipe_key_ = k;
+            last_pipe_ = entry;
+            last_pipe_valid_ = true;
         }
         return entry;
     }
@@ -3285,8 +3375,22 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                                            uint32_t ref_bf) {
         const uint32_t key_words[5] = {has_depth ? depth_control : 0, has_depth, stencil_aspect, (ref >> 8) & 0xFFFF,
                                        (ref_bf >> 8) & 0xFFFF};
+        if (draw_cache_) {
+            if (last_dss_valid_ && last_dss_ != nil && std::memcmp(key_words, last_dss_words_, sizeof(key_words)) == 0) {
+                ++dc_dss_hits_;
+                return last_dss_;
+            }
+            ++dc_dss_misses_;
+        }
         const uint64_t key = fnv(key_words, sizeof(key_words));
-        if (auto it = dss_.find(key); it != dss_.end()) return it->second;
+        if (auto it = dss_.find(key); it != dss_.end()) {
+            if (draw_cache_ && it->second != nil) {
+                std::memcpy(last_dss_words_, key_words, sizeof(key_words));
+                last_dss_ = it->second;
+                last_dss_valid_ = true;
+            }
+            return it->second;
+        }
         MTLDepthStencilDescriptor* d = [MTLDepthStencilDescriptor new];
         if (has_depth && ((depth_control >> 1) & 1)) d.depthCompareFunction = static_cast<MTLCompareFunction>((depth_control >> 4) & 7);
         else d.depthCompareFunction = MTLCompareFunctionAlways;
@@ -3327,6 +3431,11 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         }
         id<MTLDepthStencilState> s = [device_ newDepthStencilStateWithDescriptor:d];
         dss_[key] = s;
+        if (draw_cache_ && s != nil) {
+            std::memcpy(last_dss_words_, key_words, sizeof(key_words));
+            last_dss_ = s;
+            last_dss_valid_ = true;
+        }
         return s;
     }
 
@@ -7922,9 +8031,37 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     ShaderEnvironment vs_env, ps_env;
     build_environment(regs.value, Stage::kVertex, vs_env);
     build_environment(regs.value, Stage::kPixel, ps_env);
-    Shader* vs = shader(Stage::kVertex, r(reg::SQ_PGM_START_VS) << 8, r(reg::SQ_PGM_START_VS + 4) << 3,
-                        r(reg::SQ_PGM_START_FS) << 8, r(reg::SQ_PGM_START_FS + 4) << 3, vs_env);
-    Shader* ps = shader(Stage::kPixel, r(reg::SQ_PGM_START_PS) << 8, r(reg::SQ_PGM_START_PS + 4) << 3, 0, 0, ps_env);
+    const uint32_t vs_addr = r(reg::SQ_PGM_START_VS) << 8, vs_size = r(reg::SQ_PGM_START_VS + 4) << 3;
+    const uint32_t fs_addr = r(reg::SQ_PGM_START_FS) << 8, fs_size = r(reg::SQ_PGM_START_FS + 4) << 3;
+    const uint32_t ps_addr = r(reg::SQ_PGM_START_PS) << 8, ps_size = r(reg::SQ_PGM_START_PS + 4) << 3;
+    Shader* vs = nullptr;
+    Shader* ps = nullptr;
+    if (draw_cache_) {
+        const uint64_t vs_ek = environment_key(vs_env);
+        if (last_vs_.shader != nullptr && last_vs_.epoch == shader_epoch_ && last_vs_.addr == vs_addr &&
+            last_vs_.size == vs_size && last_vs_.fetch_addr == fs_addr && last_vs_.fetch_size == fs_size &&
+            last_vs_.env_key == vs_ek) {
+            vs = last_vs_.shader;
+            ++dc_shader_hits_;
+        } else {
+            ++dc_shader_misses_;
+            vs = shader(Stage::kVertex, vs_addr, vs_size, fs_addr, fs_size, vs_env);
+            last_vs_ = {shader_epoch_, vs_ek, vs_addr, vs_size, fs_addr, fs_size, vs};
+        }
+        const uint64_t ps_ek = environment_key(ps_env);
+        if (last_ps_.shader != nullptr && last_ps_.epoch == shader_epoch_ && last_ps_.addr == ps_addr &&
+            last_ps_.size == ps_size && last_ps_.env_key == ps_ek) {
+            ps = last_ps_.shader;
+            ++dc_shader_hits_;
+        } else {
+            ++dc_shader_misses_;
+            ps = shader(Stage::kPixel, ps_addr, ps_size, 0, 0, ps_env);
+            last_ps_ = {shader_epoch_, ps_ek, ps_addr, ps_size, 0, 0, ps};
+        }
+    } else {
+        vs = shader(Stage::kVertex, vs_addr, vs_size, fs_addr, fs_size, vs_env);
+        ps = shader(Stage::kPixel, ps_addr, ps_size, 0, 0, ps_env);
+    }
     if (vs == nullptr || ps == nullptr) {
         ++skipped_;
         return;
@@ -8564,28 +8701,161 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         bound_pipeline_ = pipe;
     }
 
-    [e setVertexBytes:&dc length:sizeof(dc) atIndex:0];
-    if (!rasterizer_discard) [e setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
-    if (vs->info.uses_registers) {
-        const uint32_t count = vs->info.register_count > 0 ? vs->info.register_count : 256u;
-        const void* vs_regs = replay_vs_regs_ ? static_cast<const void*>(replay_vs_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2];
-        [e setVertexBytes:vs_regs length:count * 16 atIndex:1];
-    }
-    if (ps->info.uses_registers && !rasterizer_discard) {
-        const uint32_t count = ps->info.register_count > 0 ? ps->info.register_count : 256u;
-        const void* ps_regs = replay_ps_regs_ ? static_cast<const void*>(replay_ps_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2];
-        [e setFragmentBytes:ps_regs length:count * 16 atIndex:1];
-    }
-    for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
-        if (vs->info.texture_mask & (1u << slot)) {
-            if (predict && vs_textures[slot].alias) vs_textures[slot].alias->sampled_in_pass = pass_serial_;
-            [e setVertexTexture:vs_textures[slot].texture atIndex:slot];
-            [e setVertexSamplerState:vs_textures[slot].sampler atIndex:slot];
+    if (draw_cache_) {
+        const bool dc_same = cached_dc_valid_ && cached_dc_buf_ != nil &&
+                             std::memcmp(&cached_dc_, &dc, sizeof(dc)) == 0;
+        const uint64_t baseline_dc_bytes = sizeof(dc) * (rasterizer_discard ? 1u : 2u);
+        if (!dc_same) {
+            id<MTLBuffer> dc_buf = nil;
+            size_t dc_off = 0;
+            uint8_t* ptr = upload(sizeof(dc), 256, dc_buf, dc_off);
+            if (ptr != nullptr && dc_buf != nil) {
+                std::memcpy(ptr, &dc, sizeof(dc));
+                cached_dc_ = dc;
+                cached_dc_buf_ = dc_buf;
+                cached_dc_off_ = dc_off;
+                cached_dc_valid_ = true;
+                cached_vs_dc_valid_ = false;
+                cached_ps_dc_valid_ = false;
+                dc_bytes_saved_ += baseline_dc_bytes - sizeof(dc);
+            } else {
+                cached_dc_buf_ = nil;
+                cached_dc_valid_ = cached_vs_dc_valid_ = cached_ps_dc_valid_ = false;
+                bound_vs_buf0_ = bound_ps_buf0_ = nil;
+                [e setVertexBytes:&dc length:sizeof(dc) atIndex:0];
+                ++dc_const_done_;
+                if (!rasterizer_discard) {
+                    [e setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
+                    ++dc_const_done_;
+                }
+            }
+        } else {
+            dc_bytes_saved_ += baseline_dc_bytes;
         }
-        if ((ps->info.texture_mask & (1u << slot)) && !rasterizer_discard) {
-            if (predict && ps_textures[slot].alias) ps_textures[slot].alias->sampled_in_pass = pass_serial_;
-            [e setFragmentTexture:ps_textures[slot].texture atIndex:slot];
-            [e setFragmentSamplerState:ps_textures[slot].sampler atIndex:slot];
+        if (cached_dc_valid_ && cached_dc_buf_ != nil) {
+            if (cached_vs_dc_valid_) {
+                ++dc_const_skipped_;
+            } else {
+                if (bound_vs_buf0_ == cached_dc_buf_) [e setVertexBufferOffset:cached_dc_off_ atIndex:0];
+                else {
+                    [e setVertexBuffer:cached_dc_buf_ offset:cached_dc_off_ atIndex:0];
+                    bound_vs_buf0_ = cached_dc_buf_;
+                }
+                cached_vs_dc_valid_ = true;
+                ++dc_const_done_;
+            }
+            if (!rasterizer_discard) {
+                if (cached_ps_dc_valid_) {
+                    ++dc_const_skipped_;
+                } else {
+                    if (bound_ps_buf0_ == cached_dc_buf_) [e setFragmentBufferOffset:cached_dc_off_ atIndex:0];
+                    else {
+                        [e setFragmentBuffer:cached_dc_buf_ offset:cached_dc_off_ atIndex:0];
+                        bound_ps_buf0_ = cached_dc_buf_;
+                    }
+                    cached_ps_dc_valid_ = true;
+                    ++dc_const_done_;
+                }
+            }
+        }
+        if (vs->info.uses_registers) {
+            const uint32_t count = vs->info.register_count > 0 ? vs->info.register_count : 256u;
+            const uint32_t bytes = count * 16;
+            const void* vs_regs = replay_vs_regs_ ? static_cast<const void*>(replay_vs_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2];
+            if (bytes <= cached_vs_regs_len_ && bytes <= sizeof(cached_vs_regs_) &&
+                std::memcmp(cached_vs_regs_, vs_regs, bytes) == 0) {
+                ++dc_const_skipped_;
+                dc_bytes_saved_ += bytes;
+            } else {
+                [e setVertexBytes:vs_regs length:bytes atIndex:1];
+                if (bytes <= sizeof(cached_vs_regs_)) {
+                    std::memcpy(cached_vs_regs_, vs_regs, bytes);
+                    cached_vs_regs_len_ = bytes;
+                } else {
+                    cached_vs_regs_len_ = 0;
+                }
+                ++dc_const_done_;
+            }
+        }
+        if (ps->info.uses_registers && !rasterizer_discard) {
+            const uint32_t count = ps->info.register_count > 0 ? ps->info.register_count : 256u;
+            const uint32_t bytes = count * 16;
+            const void* ps_regs = replay_ps_regs_ ? static_cast<const void*>(replay_ps_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2];
+            if (bytes <= cached_ps_regs_len_ && bytes <= sizeof(cached_ps_regs_) &&
+                std::memcmp(cached_ps_regs_, ps_regs, bytes) == 0) {
+                ++dc_const_skipped_;
+                dc_bytes_saved_ += bytes;
+            } else {
+                [e setFragmentBytes:ps_regs length:bytes atIndex:1];
+                if (bytes <= sizeof(cached_ps_regs_)) {
+                    std::memcpy(cached_ps_regs_, ps_regs, bytes);
+                    cached_ps_regs_len_ = bytes;
+                } else {
+                    cached_ps_regs_len_ = 0;
+                }
+                ++dc_const_done_;
+            }
+        }
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            if (vs->info.texture_mask & (1u << slot)) {
+                if (predict && vs_textures[slot].alias) vs_textures[slot].alias->sampled_in_pass = pass_serial_;
+                if (bound_vs_tex_[slot] != vs_textures[slot].texture) {
+                    [e setVertexTexture:vs_textures[slot].texture atIndex:slot];
+                    bound_vs_tex_[slot] = vs_textures[slot].texture;
+                    ++dc_tex_done_;
+                } else {
+                    ++dc_tex_skipped_;
+                }
+                if (bound_vs_samp_[slot] != vs_textures[slot].sampler) {
+                    [e setVertexSamplerState:vs_textures[slot].sampler atIndex:slot];
+                    bound_vs_samp_[slot] = vs_textures[slot].sampler;
+                    ++dc_tex_done_;
+                } else {
+                    ++dc_tex_skipped_;
+                }
+            }
+            if ((ps->info.texture_mask & (1u << slot)) && !rasterizer_discard) {
+                if (predict && ps_textures[slot].alias) ps_textures[slot].alias->sampled_in_pass = pass_serial_;
+                if (bound_ps_tex_[slot] != ps_textures[slot].texture) {
+                    [e setFragmentTexture:ps_textures[slot].texture atIndex:slot];
+                    bound_ps_tex_[slot] = ps_textures[slot].texture;
+                    ++dc_tex_done_;
+                } else {
+                    ++dc_tex_skipped_;
+                }
+                if (bound_ps_samp_[slot] != ps_textures[slot].sampler) {
+                    [e setFragmentSamplerState:ps_textures[slot].sampler atIndex:slot];
+                    bound_ps_samp_[slot] = ps_textures[slot].sampler;
+                    ++dc_tex_done_;
+                } else {
+                    ++dc_tex_skipped_;
+                }
+            }
+        }
+    } else {
+        [e setVertexBytes:&dc length:sizeof(dc) atIndex:0];
+        if (!rasterizer_discard) [e setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
+        if (vs->info.uses_registers) {
+            const uint32_t count = vs->info.register_count > 0 ? vs->info.register_count : 256u;
+            const void* vs_regs = replay_vs_regs_ ? static_cast<const void*>(replay_vs_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2];
+            [e setVertexBytes:vs_regs length:count * 16 atIndex:1];
+        }
+        if (ps->info.uses_registers && !rasterizer_discard) {
+            const uint32_t count = ps->info.register_count > 0 ? ps->info.register_count : 256u;
+            const void* ps_regs = replay_ps_regs_ ? static_cast<const void*>(replay_ps_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2];
+            [e setFragmentBytes:ps_regs length:count * 16 atIndex:1];
+        }
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            if (vs->info.texture_mask & (1u << slot)) {
+                if (predict && vs_textures[slot].alias) vs_textures[slot].alias->sampled_in_pass = pass_serial_;
+                [e setVertexTexture:vs_textures[slot].texture atIndex:slot];
+                [e setVertexSamplerState:vs_textures[slot].sampler atIndex:slot];
+            }
+            if ((ps->info.texture_mask & (1u << slot)) && !rasterizer_discard) {
+                if (predict && ps_textures[slot].alias) ps_textures[slot].alias->sampled_in_pass = pass_serial_;
+                [e setFragmentTexture:ps_textures[slot].texture atIndex:slot];
+                [e setFragmentSamplerState:ps_textures[slot].sampler atIndex:slot];
+            }
         }
     }
 
