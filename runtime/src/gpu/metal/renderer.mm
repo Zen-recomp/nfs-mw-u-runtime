@@ -98,6 +98,285 @@ namespace {
 using namespace latte;
 namespace abi = latte::abi;
 
+// TEST 8: CPU-built sprites. Keep two real ticks on the command processor.
+// The source is always big-endian VB0. Never write through a guest pointer.
+struct Sprites4 {
+    static bool enabled(const char* name) {
+        const char* s = std::getenv(name);
+        return s && s[0] == '1' && !s[1];
+    }
+    const bool lights = enabled("NFS_REPLAY60_TRAFFIC_GLOW");
+    const bool dust = enabled("NFS_REPLAY60_PARTICLES");
+    enum Kind { None, Glow, Probe, Particle, Layer };
+    struct V {
+        float x,y,z;
+        V operator+(V b) const { return {x+b.x,y+b.y,z+b.z}; }
+        V operator-(V b) const { return {x-b.x,y-b.y,z-b.z}; }
+        V operator*(float k) const { return {x*k,y*k,z*k}; }
+        float dot(V b) const { return x*b.x+y*b.y+z*b.z; }
+        float len2() const { return dot(*this); }
+        V cross(V b) const { return {y*b.z-z*b.y,z*b.x-x*b.z,x*b.y-y*b.x}; }
+    };
+    struct Camera {
+        V row[3], t, inv[3];
+        bool load(const void* p) {
+            float a[12];
+            std::memcpy(a,p,sizeof a);
+            for (float x : a) if (!std::isfinite(x)) return false;
+            for (int i=0;i<3;++i) row[i]={a[4*i],a[4*i+1],a[4*i+2]};
+            t={a[3],a[7],a[11]};
+            float det=row[0].dot(row[1].cross(row[2]));
+            if (!(std::abs(det)>.05f && std::abs(det)<100.f)) return false;
+            for (int i=0;i<3;++i) inv[i]=row[(i+1)%3].cross(row[(i+2)%3])*(1.f/det);
+            return true;
+        }
+        V project(V x) const { return V{row[0].dot(x),row[1].dot(x),row[2].dot(x)}+t; }
+        V world(V x) const {
+            x=x-t;
+            return inv[0]*x.x+inv[1]*x.y+inv[2]*x.z;
+        }
+    };
+    static V xyz(const uint8_t* v) {
+        uint32_t w[3]; std::memcpy(w,v,12);
+        return {std::bit_cast<float>(__builtin_bswap32(w[0])),std::bit_cast<float>(__builtin_bswap32(w[1])),
+                std::bit_cast<float>(__builtin_bswap32(w[2]))};
+    }
+    static void put(uint8_t* dst,V p) {
+        uint32_t w[]={__builtin_bswap32(std::bit_cast<uint32_t>(p.x)),__builtin_bswap32(std::bit_cast<uint32_t>(p.y)),
+                      __builtin_bswap32(std::bit_cast<uint32_t>(p.z))};
+        std::memcpy(dst,w,12);
+    }
+    static unsigned word(const uint8_t* v) { return (unsigned(v[0])<<8)|v[1]; }
+    struct Batch {
+        Kind kind;
+        unsigned draw, stride, base, count, offset;
+        uint64_t vs;
+        uint32_t target;
+        float sx, sy;
+        unsigned output=~0u;
+        float vp[16]{};
+    };
+    struct Frame {
+        uint64_t tick=~uint64_t{0};
+        std::vector<Batch> draws;
+        std::vector<uint8_t> bytes;
+    } frames[2];
+    uint64_t built=~uint64_t{0}, hits[5]{}, samples=0;
+    std::vector<uint8_t> output;
+    Kind classify(uint64_t vs,uint64_t ps,uint32_t target,unsigned stride) const {
+        if (lights && target==0xf4b20000 && stride==28 && vs==0x23defead966fcec4ull && ps==0x4943077eb2dbca71ull) return Glow;
+        if (lights && target==0xf5f68000 && stride==16 && vs==0xb32221b6e0bcba9eull && ps==0x317666b76e8eff8cull) return Probe;
+        if (lights && target==0xf5570000 && stride==28 && vs==0x0ecc97fae0d09012ull && ps==0x112cba32d25f39e9ull) return Layer;
+        if (!dust || (target!=0xf4b20000 && target!=0xf5570000)) return None;
+        if (stride==52 && vs==0xb0311b79c91b0900ull && ps==0x0c7f8b22be5542a1ull) return Particle;
+        if (stride!=44) return None;
+        if ((vs==0x62b06ddb4c9b0b95ull && ps==0x14375b2c1b3bca4eull) ||
+            (vs==0xe903dcbca7096d18ull && ps==0xf583791b87cfa997ull) ||
+            ((vs==0xac6c3453ed67bc9bull || vs==0x59024a4118ad29abull) && ps==0xa49cd0209e67dd09ull)) return Particle;
+        return None;
+    }
+    void record(uint64_t tick,unsigned draw,Kind kind,uint64_t vs,uint32_t target,unsigned stride,
+                unsigned base,unsigned count,const uint8_t* data,const void* regs) {
+        auto& f=frames[tick&1];
+        if (f.tick!=tick) { f.draws.clear(); f.bytes.clear(); f.tick=tick; }
+        if (f.draws.size()>=256 || f.bytes.size()+count*stride>256*1024) return;
+        float sx=1,sy=1;
+        if (kind!=Particle) {
+            float p[16];
+            std::memcpy(p,static_cast<const uint8_t*>(regs)+(kind==Probe?16:32),sizeof p);
+            sx=p[0]; sy=p[5];
+            if (!(sx>.1f && sx<10 && sy>.1f && sy<10 && p[11]==1 && p[15]==0 && p[3]==0 && p[7]==0)) return;
+        }
+        f.draws.push_back({kind,draw,stride,base,count,unsigned(f.bytes.size()),vs,target,sx,sy});
+        if (kind==Particle) {
+            const unsigned first=vs==0x62b06ddb4c9b0b95ull ? 4 : 5;
+            std::memcpy(f.draws.back().vp,static_cast<const uint8_t*>(regs)+first*16,64);
+        }
+        f.bytes.insert(f.bytes.end(),data,data+count*stride);
+    }
+    struct Quad {
+        unsigned batch, first;
+        V center, world, edge, rgb;
+        uint64_t key;
+        int mate=-1;
+        float best=100, second=100;
+        void consider(int i,float d) {
+            if (d<best) {second=best;best=d;mate=i;}
+            else if (d<second) second=d;
+        }
+        bool clear() const { return mate>=0 && second>best*1.18f+.0004f; }
+    };
+    std::vector<Quad> quads[2];
+    struct Lamp { unsigned batch,first; V center,world; bool front; };
+    std::vector<Lamp> layers;
+    // Stopped cars need the camera correction too. Require a pair of -1
+    // sprites and two zero-tagged sprites forming the other end of a car.
+    bool stoppedPair(V pos) const {
+        for (size_t i=1;i<layers.size();++i) {
+            const auto& p=layers[i-1]; const auto& q=layers[i];
+            if (!p.front || !q.front || p.batch!=q.batch || p.first+4!=q.first ||
+                ((p.world-pos).len2()>.000025f && (q.world-pos).len2()>.000025f)) continue;
+            V width=q.world-p.world;
+            if (width.len2()<1.f || width.len2()>4.f || std::abs(width.y)>.15f) continue;
+            for (size_t j=1;j<layers.size();++j) {
+                const auto& r=layers[j-1]; const auto& s=layers[j];
+                if (r.front || s.front || r.batch!=s.batch || r.first+4!=s.first) continue;
+                V side=r.world-p.world;
+                if (side.len2()>=6.25f && side.len2()<=20.f && std::abs(side.y)<=.55f &&
+                    std::abs(side.dot(width))<=.45f && (s.world-r.world-width).len2()<.01f) return true;
+            }
+        }
+        return false;
+    }
+    void collect(Frame& f,const Camera& cam,std::vector<Quad>& out) {
+        out.clear();
+        layers.clear();
+        for (unsigned j=0;j<f.draws.size();++j) {
+            const auto& d=f.draws[j];
+            if (d.kind==Probe) continue;
+            if (d.kind==Particle) {
+                // The same emitter can also be rendered from a different camera.
+                const auto* p=d.vp;
+                if ((V{p[0],p[4],p[8]}-cam.row[0]).len2()!=0 ||
+                    (V{p[1],p[5],p[9]}-cam.row[1]).len2()!=0 ||
+                    (V{p[3],p[7],p[11]}-cam.row[2]).len2()!=0 ||
+                    (V{p[12],p[13],p[15]}-cam.t).len2()!=0) continue;
+            }
+            for (unsigned k=0;k+3<d.count && out.size()<1536;k+=4) {
+                const auto* v=f.bytes.data()+d.offset+k*d.stride;
+                V p=xyz(v),u=xyz(v+d.stride),q=xyz(v+2*d.stride),w=xyz(v+3*d.stride);
+                V center=(p+u+q+w)*.25f, edge=u-p, world=center, rgb{};
+                if (!(center.len2()<1.e9f && edge.len2()>.000001f && edge.len2()<10000 &&
+                      ((p+q)-(u+w)).len2()<.01f)) continue;
+                uint64_t key=d.vs ^ d.target;
+                if (d.kind==Layer) {
+                    if (layers.size()<512 && word(v+14)==0 && (word(v+12)==0xbf80 || !word(v+12)))
+                        layers.push_back({j,k,center,cam.world({center.x*d.sx,center.y*d.sy,center.z}),word(v+12)!=0});
+                    continue;
+                }
+                if (d.kind==Glow) {
+                    if (center.z<1 || center.z>180 || std::abs(p.z-q.z)>.01f) continue;
+                    world=cam.world({center.x*d.sx,center.y*d.sy,center.z});
+                    rgb={float(word(v+12)),float(word(v+14)),float(word(v+16))};
+                    if (!(rgb.len2()>0)) continue;
+                    rgb=rgb*(1.f/std::sqrt(rgb.len2()));
+                } else {
+                    // Match atlas corner and emitter fields across ring rotation.
+                    // +24 is stable on the two-sided sheets, animated on smoke.
+                    for (int off : {20,22,30,34,42}) key=(key^word(v+off))*1099511628211ull;
+                    if (word(v+42)==0xe99a || word(v+42)==0x1666)
+                        key=(key^word(v+24))*1099511628211ull;
+                }
+                out.push_back({j,k,center,world,edge,rgb,key});
+            }
+        }
+    }
+    uint8_t* edit(Frame& f,Batch& d) {
+        if (d.output==~0u) {
+            d.output=unsigned(output.size());
+            auto* v=f.bytes.data()+d.offset;
+            output.insert(output.end(),v,v+d.stride*d.count);
+        }
+        return output.data()+d.output;
+    }
+    void prepare(uint64_t tick,const void* prev,const void* cur) {
+        if (built==tick) return;
+        if (samples && samples%300==0) {
+            std::fprintf(stderr,"nfs: sprites4 traffic %d particles %d planned/300 glows %llu probes %llu particles %llu layers %llu\n",
+                lights,dust,(unsigned long long)hits[Glow],(unsigned long long)hits[Probe],(unsigned long long)hits[Particle],
+                (unsigned long long)hits[Layer]);
+            hits[Glow]=hits[Probe]=hits[Particle]=hits[Layer]=0;
+        }
+        ++samples;
+        built=tick;
+        output.clear();
+        Frame &a=frames[(tick^1)&1], &b=frames[tick&1];
+        if (!tick || a.tick!=tick-1 || b.tick!=tick) return;
+        Camera ca,cb;
+        if (!ca.load(prev) || !cb.load(cur)) return;
+        auto& left=quads[0]; auto& right=quads[1];
+        collect(a,ca,left); collect(b,cb,right);
+        // Bound search including degenerate frames with hundreds of identical keys.
+        std::array<int,1024> head,link;
+        head.fill(-1);
+        auto bucket=[](uint64_t k){return (k^(k>>17)^(k>>31))&1023;};
+        if (left.size()>link.size() || right.size()>link.size()) return;
+        for (unsigned i=0;i<left.size();++i) {
+            auto& h=head[bucket(left[i].key)]; link[i]=h; h=int(i);
+        }
+        for (unsigned j=0;j<right.size();++j) {
+            auto& y=right[j];
+            const auto& db=b.draws[y.batch];
+            for (int i=head[bucket(y.key)];i>=0;i=link[i]) {
+                auto& x=left[i];
+                const auto& da=a.draws[x.batch];
+                if (y.key!=x.key || db.vs!=da.vs || db.target!=da.target) continue;
+                float dist=(y.world-x.world).len2();
+                if (!(dist<6.25f)) continue;
+                if (db.kind==Glow) {
+                    if (dist>.000625f && x.rgb.dot(y.rgb)<.96f) continue;
+                } else {
+                    const auto* vb=b.bytes.data()+db.offset+y.first*db.stride;
+                    const bool sheet=word(vb+42)==0xe99a || word(vb+42)==0x1666;
+                    if (dist>(sheet ? 1.44f : .36f)) continue;
+                    float la=x.edge.len2(),lb=y.edge.len2();
+                    if (la>lb*2.25f || lb>la*2.25f || x.edge.dot(y.edge)<.65f*std::sqrt(la*lb)) continue;
+                }
+                x.consider(int(j),dist); y.consider(i,dist);
+            }
+        }
+        Batch* probe=nullptr;
+        unsigned probes=0;
+        for (auto& d:b.draws) if (d.kind==Probe) {probe=&d;++probes;}
+        for (unsigned j=0;j<right.size();++j) {
+            auto& y=right[j];
+            if (!y.clear()) continue;
+            auto& x=left[y.mate];
+            if (!x.clear() || x.mate!=int(j)) continue;
+            auto& db=b.draws[y.batch];
+            const auto* v=b.bytes.data()+db.offset+y.first*db.stride;
+            V mid=(x.world+y.world)*.5f;
+            V clip=(ca.project(mid)+cb.project(mid))*.5f;
+            if (!(clip.z>.5f && clip.len2()<1.e8f)) continue;
+            V g{};
+            if (db.kind==Glow) {
+                if (probes!=1 || (y.best<.000625f && !stoppedPair(y.world))) continue;
+                // UV selects a visibility texel, not a stable light ID. Cross-check
+                // against the current 3D light and the half-metre depth bias.
+                unsigned u=word(v+24),t=word(v+26);
+                if (u%128!=64 || t%128!=64 || u>=4096 || t>=4096) continue;
+                unsigned slot=(t/128)*32+u/128;
+                if (slot>=probe->count || probe->sx!=db.sx || probe->sy!=db.sy) continue;
+                V old=xyz(b.bytes.data()+probe->offset+slot*16);
+                V expect=y.center*(1.f-.5f/std::sqrt(y.center.len2()));
+                if (!((old-expect).len2()<.0004f)) continue;
+                g={clip.x/db.sx,clip.y/db.sy,clip.z};
+                if (!((g-y.center).len2()<100.f)) continue;
+                put(edit(b,*probe)+slot*16,g*(1.f-.5f/std::sqrt(g.len2())));
+                ++hits[Probe];
+                for (const auto& l:layers) {
+                    auto& d=b.draws[l.batch];
+                    if (!l.front || d.sx!=db.sx || d.sy!=db.sy || !((l.center-y.center).len2()<.000025f)) continue;
+                    const auto* src=b.bytes.data()+d.offset+l.first*d.stride;
+                    auto* dst=edit(b,d)+l.first*d.stride;
+                    for (unsigned k=0;k<4;++k) put(dst+k*d.stride,xyz(src+k*d.stride)+(g-y.center));
+                    ++hits[Layer];
+                }
+            } else {
+                // Particle c4/c5 holds transposed B VP. Express the half-camera
+                // center in that basis. Unpaired births remain byte-identical.
+                g=cb.world(clip);
+                if (!((g-y.center).len2()<100.f)) continue;
+            }
+            V delta=g-y.center;
+            auto* dst=edit(b,db)+y.first*db.stride;
+            for (unsigned k=0;k<4;++k) put(dst+k*db.stride,xyz(v+k*db.stride)+delta);
+            ++hits[db.kind];
+        }
+    }
+};
+
+
 double now_seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -5941,6 +6220,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         id<MTLSamplerState> sampler;
         unsigned binding;
     };
+    Sprites4 sprites4_;
     struct Draw24 {
         id<MTLRenderPipelineState> pipe;
         id<MTLDepthStencilState> depth;
@@ -5950,6 +6230,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         EncoderState state;
         uint32_t instances, count, record;
         bool discard, shadowNear = false;
+        unsigned spriteOffset4=~0u, spriteSize4=0;
         unsigned effect30 = 0;
         uint32_t depthAddr = 0;
         unsigned first, last, tex, endTex, off[2]{}, len[2]{};
@@ -6110,6 +6391,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         Counts30 changes30;
         std::shared_ptr<Probe30> probe30;
         std::vector<uint32_t> tags30;
+        id<MTLBuffer> sprites4 = nil;
         // Only for the six immutable base faces retained from this real tick.
         // Keep the first blit into each cube and all non-base levels. The
         // destination is a sampled cube, never a render attachment. Mip
@@ -6402,6 +6684,7 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
                 lastPipe = nil;
                 lastDepth = nil;
                 bound = {};
+                if (p.sprites4) [e useResource:p.sprites4 usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
                 if (p.heap) [e useResource:p.heap usage:MTLResourceUsageRead
                                       stages:MTLRenderStageVertex | MTLRenderStageFragment];
                 continue;
@@ -6426,6 +6709,13 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
                     b.address_lo = uint32_t(a);
                     b.address_hi = uint32_t(a >> 32);
                     at24(dc,p.uses[j].slot) = b;
+                }
+                if (d.spriteOffset4!=~0u && p.sprites4) {
+                    const uint64_t addr4=p.sprites4.gpuAddress+d.spriteOffset4;
+                    dc.vb[0].address_lo=uint32_t(addr4);
+                    dc.vb[0].address_hi=uint32_t(addr4>>32);
+                    dc.vb[0].size=d.spriteSize4;
+                    dc.base_vertex=0;
                 }
                 [e setVertexBytes:&dc length:sizeof dc atIndex:0];
                 if (!d.discard) [e setFragmentBytes:&dc length:sizeof dc atIndex:0];
@@ -7180,6 +7470,23 @@ private:
             return item.first != Op24::Pass && item.first != Op24::Draw && remove[item.second];
         });
     }
+    void planSprites4(Tape24& p) {
+        sprites4_.prepare(epoch30_,cam_prev_.data(),cam_cur_.data());
+        const auto& bytes=sprites4_.output;
+        if (bytes.empty()) return;
+        // An immutable, tape-owned buffer separate from the guest snapshot.
+        // No aliasing between draws, even for overlapping guest descriptors.
+        auto scratch=[device_ newBufferWithBytes:bytes.data() length:bytes.size() options:MTLResourceStorageModeShared];
+        if (!scratch || !scratch.gpuAddress) return;
+        p.sprites4=scratch;
+        for (const auto& q : sprites4_.frames[epoch30_&1].draws) {
+            if (q.output==~0u || q.draw>=p.draws.size()) continue;
+            auto& d=p.draws[q.draw];
+            d.spriteOffset4=q.output;
+            d.spriteSize4=q.count*q.stride;
+        }
+    }
+
     void prepare24(bool admitted) {
         stage23_ = 2;
         send24_ = false;
@@ -7223,6 +7530,7 @@ private:
         start_blend_replay();
         const double apply = thread_cpu_seconds();
         const bool selected = select24(p);
+        if (selected && (sprites4_.lights || sprites4_.dust) && cam_state_) planSprites4(p);
         if (selected && (mips30_ || filters30_ || mask30_)) reuse30(p);
         if (selected && (stores30_ || transient30_ || blits30_)) optimize30(p);
         report23_.apply += (thread_cpu_seconds()-apply)*1000;
@@ -8576,6 +8884,11 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     }
 
     // Indices, 32-bit host order (and triangles for quads and fans).
+    const bool stream4 = tape24_ && (sprites4_.lights || sprites4_.dust) && !stream_out &&
+        vs && ps && colors[0] && d.count <= 4096 && instances == 1 && dc.vb[0].size == 914432;
+    const auto kind4 = stream4 ? sprites4_.classify(vs->glsl_hash, ps->glsl_hash, colors[0]->address,
+                                             dc.vb[0].stride) : Sprites4::None;
+    bool dense4 = d.source == Draw::kAuto;
     uint32_t index_count = d.count;
     id<MTLBuffer> index_buffer = nil;
     size_t index_offset = 0;
@@ -8627,6 +8940,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             for (uint32_t i = 0; i < index_count; ++i) out[i] = index(i);
             break;
         case Convert::kQuads:
+            if (kind4 != Sprites4::None && !dense4) {
+                dense4 = true;
+                for (uint32_t k=0;k<d.count;++k) if (index(k)!=k) { dense4=false; break; }
+            }
             for (uint32_t q = 0; q < d.count / 4; ++q) {
                 static constexpr uint32_t kOrder[6] = {0, 1, 2, 0, 2, 3};
                 for (int k = 0; k < 6; ++k) out[q * 6 + k] = index(q * 4 + kOrder[k]);
@@ -9169,6 +9486,18 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 p.textures.push_back({ps_textures[k].texture, ps_textures[k].sampler, 32+k});
         }
         b.endTex = unsigned(p.textures.size());
+        if (kind4 != Sprites4::None && dense4 && !rasterizer_discard &&
+            (kind4==Sprites4::Probe ? r(reg::VGT_PRIMITIVE_TYPE)==1 : convert==Convert::kQuads)) {
+            const unsigned count4 = kind4==Sprites4::Probe ? d.count : d.count & ~3u;
+            const auto& vb4=dc.vb[0];
+            const uint64_t offset4=uint64_t{dc.base_vertex}*vb4.stride;
+            const uint64_t start4=uint64_t{r(kResourceBase + resource::kVsAttrib*resource::kWords*4)}+offset4;
+            if (count4 && offset4+count4*vb4.stride<=vb4.size && start4+count4*vb4.stride<=0x100000000ull &&
+                guest_memory_committed(uint32_t(start4),count4*vb4.stride))
+                sprites4_.record(epoch30_,unsigned(p.draws.size()-1),kind4,vs->glsl_hash,colors[0]->address,
+                         vb4.stride,dc.base_vertex,count4,guest_pointer(uint32_t(start4)),
+                         &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2]);
+        }
         for (int k = 0; k < 2; ++k) {
             const auto* s = k ? ps : vs;
             b.shader[k] = s->glsl_hash;
