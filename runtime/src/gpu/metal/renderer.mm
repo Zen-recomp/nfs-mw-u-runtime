@@ -1256,6 +1256,9 @@ public:
                             std::fprintf(stderr, "nfs: player shadow casters moved: %.1f/frame\n", player_shadow_draws_ / f);
                             player_shadow_draws_ = 0;
                         }
+                        std::fprintf(stderr, "nfs: in-between skipped as cut: no camera/not consecutive %llu, big turn %llu, fov jump %llu; fov drift blended %llu\n",
+                                     (unsigned long long)cut_why_[0], (unsigned long long)cut_why_[1], (unsigned long long)cut_why_[2], (unsigned long long)cut_why_[3]);
+                        cut_why_[0] = cut_why_[1] = cut_why_[2] = cut_why_[3] = 0;
                         if (glow_cam_) { std::fprintf(stderr, "nfs: light glow draws on half camera: %.1f/frame\n", sel_glow_ / f); sel_glow_ = 0; }
                     }
                     rb_far_ = 0;
@@ -4415,6 +4418,8 @@ private:
     // Astra (council, 2026-12-14): in the in-between frame the near shadow band redraws the player's casters at
     // tick N while the visible car sits halfway back, so its shadow leads the car. Move only the known player
     // body/wheel caster rows by the matched car's half step; keep their own offset, w, spin and the light matrix.
+    const bool fov_blend_ = [] { const char* v = std::getenv("NFS_REPLAY60_FOV"); return !v || std::atoi(v) != 0; }(); // (default on; =0: old cut rule)
+    uint64_t cut_why_[4] = {};
     const bool car_label_ = replay60_ && position_only_ == 4 && option23("NFS_REPLAY60_CAR_LABEL") == 1;
     const bool glow_cam_ = replay60_ && position_only_ == 4 && option23("NFS_REPLAY60_GLOW_CAM") == 1;
     uint64_t sel_glow_ = 0;
@@ -4984,6 +4989,7 @@ private:
         ++sel_frames_;
         if (prev.frame + 1 != cur.frame || !best_camera(prev, cam_prev_) || !best_camera(cur, cam_cur_)) {
             ++sel_cut_;
+            ++cut_why_[0];
             return;
         }
         const double sharedStart = stats23_ ? thread_cpu_seconds() : 0;
@@ -4996,12 +5002,27 @@ private:
         for (int row = 0; row < 3; ++row) {
             if (!replay::row_blendable(cam_prev_.data() + row * 16, cam_cur_.data() + row * 16, replay::row_cos_max())) {
                 ++sel_cut_; // (a camera cut or a jump: the replay shows this frame's camera)
+                ++cut_why_[1];
                 return;
             }
         }
         if (std::memcmp(cam_prev_.data() + 48, cam_cur_.data() + 48, 16) != 0) { // (depth terms: fov/near/far)
-            ++sel_cut_;
-            return;
+            // NFS widens the field of view with speed and nitro, so these terms drift a little every tick while
+            // accelerating. Treating that as a cut showed a copy (= a 30 fps moment). Small drift: blend it too.
+            bool small = fov_blend_;
+            for (int w = 12; small && w < 16; ++w) {
+                float x, y;
+                std::memcpy(&x, cam_prev_.data() + w * 4, 4);
+                std::memcpy(&y, cam_cur_.data() + w * 4, 4);
+                if (!std::isfinite(x) || !std::isfinite(y) || std::abs(y - x) > 0.05f * std::max(1e-3f, std::abs(x) + std::abs(y)))
+                    small = false;
+            }
+            if (!small) {
+                ++sel_cut_;
+                ++cut_why_[2];
+                return;
+            }
+            ++cut_why_[3];
         }
         cam_state_ = 2;
         const double previousStart = stats23_ ? thread_cpu_seconds() : 0;
@@ -5056,7 +5077,7 @@ private:
             if (at && rc.bytes[0] >= at + 64 && std::memcmp(rc.data[0] + at, cam_cur_.data(), 64) == 0) {
                 std::vector<uint8_t>& o = replay_reg_scratch_[0];
                 o.assign(rc.data[0], rc.data[0] + rc.bytes[0]);
-                for (int w = 0; w < 12; ++w) {
+                for (int w = 0; w < 16; ++w) {
                     float x, y;
                     std::memcpy(&x, cam_prev_.data() + w * 4, 4);
                     std::memcpy(&y, cam_cur_.data() + w * 4, 4);
@@ -5076,7 +5097,7 @@ private:
             const Renderer* r; uint32_t j; uint64_t vs; const char*& what;
             ~Trace() { if (r->trace_replay_frame()) std::fprintf(stderr, "r60sel draw=%u vs=%016llx %s\n", j, (unsigned long long)vs, what); }
         } trace{this, j, rc.shader[0], outcome};
-        for (int w = 0; cam_state_ == 2 && w < 12; ++w) { // (plain halfway: replay::blend's grid rule would hold whole-number terms)
+        for (int w = 0; cam_state_ == 2 && w < 16; ++w) { // (plain halfway: replay::blend's grid rule would hold whole-number terms)
             float x, y;
             std::memcpy(&x, cam_prev_.data() + w * 4, 4);
             std::memcpy(&y, cam_cur_.data() + w * 4, 4);
