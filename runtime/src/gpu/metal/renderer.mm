@@ -926,6 +926,7 @@ public:
         compiler_ = shaderc_compiler_initialize();
         init_guest_memory();
         if (gather30_) initGather30();
+        if (depth_views_) initDepthViews();
         init_presentation();
         warm_shader_cache();
         draws_on_ = std::getenv("NFS_METAL_NO_DRAWS") == nullptr;
@@ -1189,6 +1190,22 @@ public:
                 std::fprintf(stderr, "ttt2: gpu: skipped %.1f cube and %.1f DRC draws/frame, %llu native shader warm hits total\n",
                              cube_skips_ / n, drc_skips_ / n, static_cast<unsigned long long>(warm_hits_));
             cube_skips_ = drc_skips_ = 0;
+            if (depth_views_) {
+                const uint64_t g_stencils = g_stencil_views_ ? g_stencil_views_->exchange(0, std::memory_order_relaxed) : 0;
+                std::fprintf(stderr,
+                             "nfs: depth_views: views_used=%llu (depth=%llu ro_depth=%llu stencil=%llu) "
+                             "fallbacks=%llu (depth=%llu stencil=%llu) g_stencil_views=%llu\n",
+                             static_cast<unsigned long long>(depth_views_used_ + stencil_views_used_),
+                             static_cast<unsigned long long>(depth_views_used_),
+                             static_cast<unsigned long long>(depth_views_ro_used_),
+                             static_cast<unsigned long long>(stencil_views_used_),
+                             static_cast<unsigned long long>(depth_views_fallback_ + stencil_views_fallback_),
+                             static_cast<unsigned long long>(depth_views_fallback_),
+                             static_cast<unsigned long long>(stencil_views_fallback_),
+                             static_cast<unsigned long long>(g_stencils));
+                depth_views_used_ = depth_views_ro_used_ = depth_views_fallback_ = 0;
+                stencil_views_used_ = stencil_views_fallback_ = 0;
+            }
             if (interp_requested_) {
                 std::fprintf(stderr, "ttt2: GPU: native present queued %llu real, %llu generated in %.1f s\n",
                              (unsigned long long)real_presents_, (unsigned long long)extra_presents_, t - window_start_);
@@ -1669,6 +1686,8 @@ private:
             [pass_ endEncoding];
             pass_ = nil;
             atlas_pass_ = false;
+            pass_depth_written_ = false;
+            pass_depth_sampled_ = false;
             pass_targets_ = {};
             last_logical_ = {};
             predicted_prefix_ = false;
@@ -1979,6 +1998,48 @@ private:
     }
     const bool copy_alias_ = option("NFS_METAL_TARGET_COW");
     const bool shadow_atlas_on_ = !option("NFS_METAL_NO_SHADOW_ATLAS"); // (Codex patch 3: -0.3 ms, pixel-clean)
+    const bool depth_views_ = option("NFS_DEPTH_VIEWS");
+    id<MTLComputePipelineState> stencil_view_pso_ = nil;
+    std::shared_ptr<std::atomic<uint64_t>> g_stencil_views_ = std::make_shared<std::atomic<uint64_t>>(0);
+    uint64_t depth_views_used_ = 0, depth_views_ro_used_ = 0, depth_views_fallback_ = 0;
+    uint64_t stencil_views_used_ = 0, stencil_views_fallback_ = 0;
+    bool draw_depth_writes_ = false;
+    bool pass_depth_written_ = false, pass_depth_sampled_ = false;
+    static bool stencil_ops_modify(uint32_t depth_control, uint32_t shift_ops, uint32_t ref) {
+        if (((ref >> 16) & 0xFF) == 0) return false;
+        const uint32_t fail = (depth_control >> shift_ops) & 7;
+        const uint32_t zpass = (depth_control >> (shift_ops + 3)) & 7;
+        const uint32_t zfail = (depth_control >> (shift_ops + 6)) & 7;
+        return fail != 0 || zpass != 0 || zfail != 0;
+    }
+    static bool draw_writes_depth_stencil(const Target* depth, uint32_t depth_control, uint32_t ref, uint32_t ref_bf) {
+        if (!depth) return false;
+        if ((depth_control >> 2) & 1) return true; // Z_WRITE_ENABLE
+        if (has_stencil(depth->texture.pixelFormat) && (depth_control & 1)) {
+            if (stencil_ops_modify(depth_control, 11, ref)) return true;
+            if (((depth_control >> 7) & 1) && stencil_ops_modify(depth_control, 23, ref_bf)) return true;
+        }
+        return false;
+    }
+    void initDepthViews() {
+        static const char* source = R"msl(
+#include <metal_stdlib>
+using namespace metal;
+kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]],
+                                texture2d<float, access::write> dst [[texture(1)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    uint s = (gid.x < src.get_width() && gid.y < src.get_height()) ? src.read(gid).x : 0u;
+    dst.write(float4(float(s) * (1.0f / 255.0f), 0.0f, 0.0f, 1.0f), gid);
+}
+)msl";
+        NSError* err = nil;
+        id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:source] options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"unpack_stencil_view"];
+        if (fn) stencil_view_pso_ = [device_ newComputePipelineStateWithFunction:fn error:&err];
+        std::fprintf(stderr, "nfs: depth_views: NFS_DEPTH_VIEWS=1 active (stencil_pso %s)\n",
+                     stencil_view_pso_ ? "ready" : "unavailable, using staging copy");
+    }
     id<MTLTexture> shadow_atlas_ = nil;
     bool atlas_pass_ = false;
     uint64_t shared_copies_ = 0, preserved_copies_ = 0, band_passes_ = 0, bands_in_ = 0, bands_out_ = 0;
@@ -2555,9 +2616,15 @@ private:
                 // One depth buffer the texture's exact size: sampled in place (Metal samples depth formats as float,
                 // as the copy below holds), unless the draw renders into it.
                 static const bool depth_alias = std::getenv("NFS_METAL_NO_DEPTH_ALIAS") == nullptr;
-                if (shadow_atlas_on_ && depth_alias && bind_shadow_atlas(t, r, stacked, count)) return;
+                if (shadow_atlas_on_ && depth_alias && bind_shadow_atlas(t, r, stacked, count)) {
+                    if (depth_views_) ++depth_views_used_;
+                    return;
+                }
                 for (uint32_t k = 0; k < count; ++k) move_band(*stacked[k], false);
-                if (depth_alias && count == 1 && src != draw_depth_ && r.base_level == 0 && r.last_level == 0 &&
+                const bool can_alias_depth =
+                    (src != draw_depth_ || (depth_views_ && !draw_depth_writes_)) &&
+                    r.base_level == 0 && (r.last_level == 0 || (depth_views_ && src->texture.mipmapLevelCount == 1));
+                if (depth_alias && count == 1 && can_alias_depth &&
                     (r.dim == gx2::kDim2D || r.dim == gx2::kDim2DMsaa) &&
                     scaled(r.width, src->scale_x) == src->texture.width && scaled(r.height, src->scale_y) == src->texture.height) {
                     const vk::FormatInfo cf = vk::color_format(r.format);
@@ -2573,6 +2640,11 @@ private:
                                                                 swizzle:sw];
                     }
                     if (v != nil) {
+                        if (depth_views_) {
+                            ++depth_views_used_;
+                            if (src == draw_depth_) ++depth_views_ro_used_;
+                        }
+                        if (t.alias && t.direct == v && t.source == src && t.loaded >= newest) return;
                         t.direct = v;
                         t.alias = true;
                         t.source = src;
@@ -2589,6 +2661,7 @@ private:
                     t.loaded = 0;
                 }
                 if (t.source == src && t.loaded >= newest && t.direct == nil) return;
+                if (depth_views_) ++depth_views_fallback_;
                 if (t.direct != nil || t.scale_x != src->scale_x || t.scale_y != src->scale_y || t.texture == nil) {
                     t.direct = nil;
                     create_texture_image(t, src->scale_x, src->scale_y);
@@ -2661,7 +2734,8 @@ private:
                                                                                                  width:tw
                                                                                                 height:th
                                                                                              mipmapped:NO];
-                    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+                    d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView |
+                              (depth_views_ ? MTLTextureUsageShaderWrite : 0);
                     d.storageMode = MTLStorageModePrivate;
                     id<MTLTexture> image = [device_ newTextureWithDescriptor:d];
                     t.stack = [image newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm
@@ -2673,31 +2747,70 @@ private:
                                                                                                  MTLTextureSwizzleRed,
                                                                                                  MTLTextureSwizzleRed)];
                 }
-                const size_t bytes = size_t{w} * h;
-                if (stencil_staging_ == nil || stencil_staging_.length < bytes) {
-                    stencil_staging_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+                bool used_stencil_view = false;
+                if (depth_views_ && stencil_view_pso_ != nil && t.stack != nil &&
+                    (t.stack.parentTexture.usage & MTLTextureUsageShaderWrite) &&
+                    src->texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+                    (src != draw_depth_ || !draw_depth_writes_)) {
+                    with_pfv(*src, MTLPixelFormatX32_Stencil8);
+                    id<MTLTexture> sview = nil;
+                    if (src->texture.usage & MTLTextureUsagePixelFormatView) {
+                        auto& sv = src->views[0x30000000u];
+                        if (sv == nil) {
+                            sv = [src->texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
+                                                                 textureType:MTLTextureType2D
+                                                                      levels:NSMakeRange(0, 1)
+                                                                      slices:NSMakeRange(0, 1)];
+                        }
+                        sview = sv;
+                    }
+                    if (sview != nil) {
+                        end_encoders("stencil view");
+                        id<MTLComputeCommandEncoder> ce = [cmd() computeCommandEncoder];
+                        if (ce != nil) {
+                            if (tape24_) {
+                                tape24_->stencilView = stencil_view_pso_;
+                                tape24_->gStencilViews = g_stencil_views_;
+                                tape24_->copy(Op24::StencilView, sview, t.stack.parentTexture, tw, th);
+                            }
+                            [ce setComputePipelineState:stencil_view_pso_];
+                            [ce setTexture:sview atIndex:0];
+                            [ce setTexture:t.stack.parentTexture atIndex:1];
+                            [ce dispatchThreads:MTLSizeMake(tw, th, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                            [ce endEncoding];
+                            ++stencil_views_used_;
+                            used_stencil_view = true;
+                        }
+                    }
                 }
-                id<MTLBlitCommandEncoder> blit = blit_encoder("stencil texture");
-                if (tape24_) tape24_->copy(Op24::Stencil, src->texture, t.stack.parentTexture, w, h, 0, 0, 0, 0, w);
-                [blit copyFromTexture:src->texture
-                                 sourceSlice:0
-                                 sourceLevel:0
-                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                  sourceSize:MTLSizeMake(w, h, 1)
-                                    toBuffer:stencil_staging_
-                           destinationOffset:0
-                      destinationBytesPerRow:w
-                    destinationBytesPerImage:bytes
-                                     options:MTLBlitOptionStencilFromDepthStencil];
-                [blit copyFromBuffer:stencil_staging_
-                           sourceOffset:0
-                      sourceBytesPerRow:w
-                    sourceBytesPerImage:bytes
-                             sourceSize:MTLSizeMake(w, h, 1)
-                              toTexture:t.stack.parentTexture
-                       destinationSlice:0
-                       destinationLevel:0
-                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+                if (!used_stencil_view) {
+                    if (depth_views_) ++stencil_views_fallback_;
+                    const size_t bytes = size_t{w} * h;
+                    if (stencil_staging_ == nil || stencil_staging_.length < bytes) {
+                        stencil_staging_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+                    }
+                    id<MTLBlitCommandEncoder> blit = blit_encoder("stencil texture");
+                    if (tape24_) tape24_->copy(Op24::Stencil, src->texture, t.stack.parentTexture, w, h, 0, 0, 0, 0, w);
+                    [blit copyFromTexture:src->texture
+                                     sourceSlice:0
+                                     sourceLevel:0
+                                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                                      sourceSize:MTLSizeMake(w, h, 1)
+                                        toBuffer:stencil_staging_
+                               destinationOffset:0
+                          destinationBytesPerRow:w
+                        destinationBytesPerImage:bytes
+                                         options:MTLBlitOptionStencilFromDepthStencil];
+                    [blit copyFromBuffer:stencil_staging_
+                               sourceOffset:0
+                          sourceBytesPerRow:w
+                        sourceBytesPerImage:bytes
+                                 sourceSize:MTLSizeMake(w, h, 1)
+                                  toTexture:t.stack.parentTexture
+                           destinationSlice:0
+                           destinationLevel:0
+                          destinationOrigin:MTLOriginMake(0, 0, 0)];
+                }
                 t.direct = t.stack;
                 t.source = src;
                 t.scale_x = src->scale_x;
@@ -5627,7 +5740,7 @@ private:
         uint64_t lo, hi, at;
         unsigned region;
     };
-    enum class Op24 { Pass, Draw, Rect, All, Depth, Stencil, Mips, Scan };
+    enum class Op24 { Pass, Draw, Rect, All, Depth, Stencil, StencilView, Mips, Scan };
     struct Copy24 {
         id<MTLTexture> from, to;
         NSUInteger w, h, sy, dy, slice, level, pitch;
@@ -5763,6 +5876,8 @@ private:
         id<MTLTexture> scan = nil;
         id<MTLComputePipelineState> aa = nil;
         id<MTLSamplerState> aaSampler = nil;
+        id<MTLComputePipelineState> stencilView = nil;
+        std::shared_ptr<std::atomic<uint64_t>> gStencilViews;
         unsigned scans = 0;
         bool cacheState = true;
         bool failed = false;
@@ -6043,7 +6158,7 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
                 [e endEncoding];
                 e = nil;
             }
-            if ((op == Op24::Pass || op == Op24::Scan) && blit) {
+            if ((op == Op24::Pass || op == Op24::Scan || op == Op24::StencilView) && blit) {
                 [blit endEncoding];
                 blit = nil;
             }
@@ -6121,6 +6236,18 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
                 continue;
             }
             const auto& c = p.copies[i];
+            if (op == Op24::StencilView) {
+                if (!p.stencilView || !c.from || !c.to) return false;
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                if (!ce) return false;
+                [ce setComputePipelineState:p.stencilView];
+                [ce setTexture:c.from atIndex:0];
+                [ce setTexture:c.to atIndex:1];
+                [ce dispatchThreads:MTLSizeMake(c.w, c.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [ce endEncoding];
+                if (p.gStencilViews) p.gStencilViews->fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             if (op == Op24::Scan && p.aa) {
                 id<MTLComputeCommandEncoder> aa = [cb computeCommandEncoder];
                 if (!aa) return false;
@@ -7898,12 +8025,18 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                          t->scale_x != 1.0f || t->scale_y != 1.0f, t->alias ? t->source : nullptr};
         }
     };
+    const bool stencil_backface = (depth_control >> 7) & 1;
+    const uint32_t stencil_ref_early = r(reg::DB_STENCILREFMASK);
+    const uint32_t stencil_ref_bf_early = stencil_backface ? r(reg::DB_STENCILREFMASK_BF) : stencil_ref_early;
+    const bool draw_writes_depth = draw_writes_depth_stencil(depth, depth_control, stencil_ref_early, stencil_ref_bf_early);
     std::copy(colors.begin(), colors.end(), draw_colors_.begin());
     draw_depth_ = depth;
+    draw_depth_writes_ = draw_writes_depth;
     bind_textures(vs, resource::kVsTexture, sampler::kVs, reg::TD_VS_SAMPLER_BORDER0_RED, vs_textures);
     bind_textures(ps, resource::kPsTexture, sampler::kPs, reg::TD_PS_SAMPLER_BORDER0_RED, ps_textures);
     draw_colors_.fill(nullptr);
     draw_depth_ = nullptr;
+    draw_depth_writes_ = false;
     if (pre_hud_wanted() && color_count >= 1 && !stream_out && !rasterizer_discard) {
         const bool depth_tested = depth != nullptr && (depth_control & 2);
         if (depth_tested || samples_target) {
@@ -7966,19 +8099,35 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
 
     const bool subset = subset_on_, predict = predict_on_;
     const Attachments logical{colors, depth};
-    const auto samples_attachment = [&](const Attachments& layout) {
+    const auto samples_depth_target = [&](const Target* d) {
+        if (!d) return false;
+        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
+            for (const Bound* b : {&vs_textures[slot], &ps_textures[slot]}) {
+                id<MTLTexture> base = b->texture;
+                if (base == nil) continue;
+                while (id<MTLTexture> parent = base.parentTexture) base = parent;
+                if (d->texture == base) return true;
+            }
+        }
+        return false;
+    };
+    const auto samples_attachment = [&](const Attachments& layout, bool allow_ro_depth) {
         for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
             for (const Bound* b : {&vs_textures[slot], &ps_textures[slot]}) {
                 id<MTLTexture> base = b->texture;
                 if (base == nil) continue;
                 while (id<MTLTexture> parent = base.parentTexture) base = parent;
                 for (const Target* a : layout.colors) if (a && a->texture == base) return true;
-                if (layout.depth && layout.depth->texture == base) return true;
+                if (layout.depth && layout.depth->texture == base) {
+                    if (!allow_ro_depth || pass_depth_written_ || draw_writes_depth) return true;
+                }
             }
         }
         return false;
     };
-    const bool feedback = pass_ != nil && samples_attachment(pass_targets_);
+    const bool depth_war = depth_views_ && pass_ != nil && pass_depth_sampled_ && draw_writes_depth &&
+                           depth != nullptr && depth == pass_targets_.depth;
+    const bool feedback = pass_ != nil && (samples_attachment(pass_targets_, depth_views_) || depth_war);
     const bool eligible = !rasterizer_discard && !stream_out;
     const bool separate = (subset || predict) && pass_ != nil && logical != last_logical_ &&
                           (!eligible || !pass_mergeable_);
@@ -7995,7 +8144,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     const bool needs_encoder = !continuing || baseline_layout != pass_targets_;
     if (predict && eligible && needs_encoder) {
         for (const Growth& g : previous_growth_) {
-            if (g.from == logical && g.to.can_extend(logical) && !samples_attachment(g.to)) {
+            if (g.from == logical && g.to.can_extend(logical) && !samples_attachment(g.to, false)) {
                 physical = g.to;
                 ++prediction_candidates_;
                 break;
@@ -8288,6 +8437,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         for (uint32_t i = 0; i < 8; ++i)
             if (physical.colors[i]) apply_clear(rp, physical.colors[i], i);
+        const bool cleared_depth = !use_band && physical.depth && physical.depth->pending_clear;
         if (use_band) {
             rp.depthAttachment.texture = shadow_atlas_;
             rp.depthAttachment.loadAction = MTLLoadActionLoad;
@@ -8382,6 +8532,8 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                         stages:MTLRenderStageVertex | MTLRenderStageFragment];
         }
         pass_targets_ = physical;
+        pass_depth_written_ = cleared_depth;
+        pass_depth_sampled_ = false;
         predicted_prefix_ = physical != logical;
         if (predicted_prefix_) ++wide_predicted_;
         pass_mergeable_ = true;
@@ -8636,7 +8788,11 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             note_written(colors[i]);
         }
     }
-    if (depth && (((depth_control >> 2) & 1) || (stencil_aspect && (depth_control & 1)))) {
+    if (depth_views_) {
+        if (draw_writes_depth && depth != nullptr && depth == pass_targets_.depth) pass_depth_written_ = true;
+        if (samples_depth_target(pass_targets_.depth)) pass_depth_sampled_ = true;
+    }
+    if (depth && (depth_views_ ? draw_writes_depth : (((depth_control >> 2) & 1) || (stencil_aspect && (depth_control & 1))))) {
         depth->ever_drawn = true;
         depth->written = now;
     }
