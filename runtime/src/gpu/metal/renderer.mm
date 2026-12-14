@@ -688,8 +688,9 @@ id<MTLTexture> make_private_tex(id<MTLDevice> dev, MTLPixelFormat fmt, uint32_t 
     return [dev newTextureWithDescriptor:td];
 }
 
-void blit_copy_2d(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, uint32_t w, uint32_t h) {
+bool blit_copy_2d(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, uint32_t w, uint32_t h) {
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return false;
     [blit copyFromTexture:src
               sourceSlice:0
               sourceLevel:0
@@ -700,6 +701,7 @@ void blit_copy_2d(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> ds
          destinationLevel:0
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
+    return true;
 }
 
 #endif
@@ -930,8 +932,8 @@ public:
         if (async24_) reset24();
         if (async24_) streamEvent24_ = [device_ newEvent];
         if (option23("NFS_REPLAY60_ASYNC") == 1) {
-            std::fprintf(stderr, "nfs: t24 async %d budget %d POSONLY %u spatial %d (requires POSONLY=4 and NFS_METALFX=0)\n",
-                         int(async24_), budget23_, position_only_, int(spatial_requested_));
+            std::fprintf(stderr, "nfs: t24 async %d budget %d POSONLY %u spatial %d async-spatial %d\n",
+                         int(async24_), budget23_, position_only_, int(spatial_requested_), int(asyncSpatial28_));
         }
         replay60_frame_start_ = thread_cpu_seconds();
     }
@@ -3550,9 +3552,52 @@ private:
     bool new_tv_scan_ = false;
     double last_swap_time_ = 0, measured_period_ = 1001.0 / 30000.0;
 #if __has_include(<MetalFX/MetalFX.h>)
-    id<MTLFXSpatialScaler> spatial_ = nil;
-    id<MTLTexture> scaled_scan_ = nil, spatial_input_ = nil;
-    std::array<NSUInteger, 5> spatial_key_{};
+    // One instance per encoding thread. Only the CP chooses output geometry.
+    struct Spatial28 {
+        id<MTLFXSpatialScaler> scaler = nil;
+        id<MTLTexture> stage = nil;
+        std::array<NSUInteger, 5> key{};
+        bool prepare(id<MTLDevice> device, id<MTLTexture> src, uint32_t ow, uint32_t oh) {
+            const std::array<NSUInteger, 5> next{src.width, src.height, ow, oh, src.pixelFormat};
+            if (key == next) return false;
+            key = next;
+            scaler = nil;
+            stage = nil;
+            if (@available(macOS 13.0, *)) {
+                if ([MTLFXSpatialScalerDescriptor supportsDevice:device]) {
+                    MTLFXSpatialScalerDescriptor* d = [MTLFXSpatialScalerDescriptor new];
+                    d.inputWidth = src.width;
+                    d.inputHeight = src.height;
+                    d.outputWidth = ow;
+                    d.outputHeight = oh;
+                    d.colorTextureFormat = d.outputTextureFormat = src.pixelFormat;
+                    d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                    scaler = [d newSpatialScalerWithDevice:device];
+                }
+            }
+            return true;
+        }
+        bool encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst) {
+            if (@available(macOS 13.0, *)) {
+                if (!scaler || !dst || (dst.usage & scaler.outputTextureUsage) != scaler.outputTextureUsage) return false;
+                const uint32_t sw = uint32_t(src.width), sh = uint32_t(src.height);
+                if ((src.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage) {
+                    if (!stage) stage = make_private_tex(src.device, src.pixelFormat, sw, sh,
+                                                        scaler.colorTextureUsage | MTLTextureUsageShaderRead);
+                    if (!stage || !blit_copy_2d(cb, src, stage, sw, sh)) return false;
+                    src = stage;
+                }
+                scaler.colorTexture = src;
+                scaler.outputTexture = dst;
+                scaler.inputContentWidth = sw;
+                scaler.inputContentHeight = sh;
+                [scaler encodeToCommandBuffer:cb];
+                return true;
+            }
+            return false;
+        }
+    } spatial_;
+    id<MTLTexture> scaled_scan_ = nil;
 #endif
 
     id<MTLTexture> upscale(id<MTLTexture> src, uint32_t w, uint32_t h) {
@@ -3573,46 +3618,19 @@ private:
                 else oh = std::max(2u, uint32_t(uint64_t(w) * sh / sw) & ~1u);
             }
             if (ow <= sw || oh <= sh) return src;
-            const std::array<NSUInteger, 5> key{sw, sh, ow, oh, src.pixelFormat};
-            if (key != spatial_key_) {
-                spatial_key_ = key;
-                spatial_ = nil;
-                scaled_scan_ = spatial_input_ = nil;
-                if ([MTLFXSpatialScalerDescriptor supportsDevice:device_]) {
-                    MTLFXSpatialScalerDescriptor* d = [MTLFXSpatialScalerDescriptor new];
-                    d.inputWidth = sw;
-                    d.inputHeight = sh;
-                    d.outputWidth = ow;
-                    d.outputHeight = oh;
-                    d.colorTextureFormat = d.outputTextureFormat = src.pixelFormat;
-                    d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
-                    spatial_ = [d newSpatialScalerWithDevice:device_];
-                }
-                if (spatial_) {
-                    scaled_scan_ = make_private_tex(device_, src.pixelFormat, ow, oh, spatial_.outputTextureUsage | MTLTextureUsageShaderRead);
-                }
-                if (!scaled_scan_) spatial_ = nil;
+            if (spatial_.prepare(device_, src, ow, oh)) {
+                scaled_scan_ = spatial_.scaler ? make_private_tex(device_, src.pixelFormat, ow, oh,
+                    spatial_.scaler.outputTextureUsage | MTLTextureUsageShaderRead) : nil;
                 std::fprintf(stderr, "ttt2: GPU: native MetalFX spatial %s (%ux%u -> %ux%u)\n",
-                             spatial_ ? "active" : "unavailable; using sampler", sw, sh, ow, oh);
+                             scaled_scan_ ? "active" : "unavailable; using sampler", sw, sh, ow, oh);
             }
-            if (!spatial_) return src;
-            if ((src.usage & spatial_.colorTextureUsage) != spatial_.colorTextureUsage) {
-                if (!spatial_input_) spatial_input_ = make_private_tex(device_, src.pixelFormat, sw, sh,
-                                                                        spatial_.colorTextureUsage | MTLTextureUsageShaderRead);
-                if (!spatial_input_) {
-                    spatial_ = nil;
-                    std::fprintf(stderr, "ttt2: GPU: spatial input allocation failed; using sampler\n");
-                    return src;
-                }
-                blit_copy_2d(cmd(), src, spatial_input_, sw, sh);
-                src = spatial_input_;
+            if (!scaled_scan_) return src;
+            end_encoders(); // MetalFX and the optional input blit own their encoders.
+            if (!spatial_.encode(cmd(), src, scaled_scan_)) {
+                scaled_scan_ = nil;
+                std::fprintf(stderr, "ttt2: GPU: spatial encode failed; using sampler\n");
+                return src;
             }
-            spatial_.colorTexture = src;
-            spatial_.outputTexture = scaled_scan_;
-            spatial_.inputContentWidth = sw;
-            spatial_.inputContentHeight = sh;
-            end_encoders(); // (MetalFX encodes its own passes)
-            [spatial_ encodeToCommandBuffer:cmd()];
             return scaled_scan_;
         }
 #endif
@@ -3798,7 +3816,10 @@ private:
         const char* s = std::getenv(key);
         return s ? std::atoi(s) : 0;
     }
-    const bool async24_ = position_only_ == 4 && !spatial_requested_ && option23("NFS_REPLAY60_ASYNC") == 1;
+    const bool asyncSpatial28_ = !std::getenv("NFS_REPLAY60_ASYNC_SPATIAL") || option23("NFS_REPLAY60_ASYNC_SPATIAL") == 1;
+    const bool timeSpatial28_ = option23("NFS_REPLAY60_ASYNC_SPATIAL_TIME") == 1;
+    const bool async24_ = position_only_ == 4 && (!spatial_requested_ || asyncSpatial28_) &&
+                          option23("NFS_REPLAY60_ASYNC") == 1;
     const bool keepSerialLog_ = option23("NFS_REPLAY60_KEEP_PM4") == 1;
     const bool cacheState_ = option23("NFS_REPLAY60_ALWAYS_BIND") != 1;
     const bool pruneCopies_ = option23("NFS_REPLAY60_PRUNE_COPIES") == 1;
@@ -5476,13 +5497,18 @@ private:
     // No Renderer instance on the encoder thread. Commands here are fully
     // resolved and resources stay retained through the completion handler.
     struct Result24 {
+        std::atomic<bool> scaled{false};
         std::atomic<int> encoded{0}; // 0 queued, 1 committed, -1 unusable
     };
     struct Totals24 {
+        std::atomic<uint64_t> scaled{0}, rejected{0};
+        uint64_t timed = 0; // protected with union_->m
+        double seconds = 0;
         std::atomic<uint64_t> cpu{0}, wall{0}, gpu{0}, completed{0}, errors{0};
         std::atomic<bool> busy{false}, disabled{false};
     };
     struct Report24 {
+        uint64_t realFX = 0, realSlots = 0, requestedFX = 0;
         uint64_t sent = 0, invalid = 0, pressure = 0, late = 0, bytes = 0, spans = 0;
         double capture = 0, layout = 0, copy = 0;
     } report24_;
@@ -5641,7 +5667,8 @@ private:
         std::shared_ptr<const Tape24> tape;
         std::shared_ptr<Result24> result;
         std::shared_ptr<Totals24> totals;
-        id<MTLCommandBuffer> cb = nil;
+        id<MTLCommandBuffer> cb = nil, probe = nil;
+        id<MTLTexture> input = nil, output = nil; // strong references, never borrow the slot
     };
     struct Worker24 {
         std::mutex mutex;
@@ -5650,27 +5677,52 @@ private:
         Job24 next;
         bool stopping = false;
         void run() {
+#if __has_include(<MetalFX/MetalFX.h>)
+            Spatial28 spatial;
+#endif
             for (;;) {
                 @autoreleasepool {
                     Job24 j;
                     {
                         std::unique_lock lock(mutex);
                         cv.wait(lock, [&]{ return stopping || next.tape; });
-                        if (!next.tape) return;
+                        if (!next.tape) {
+#if __has_include(<MetalFX/MetalFX.h>)
+                            spatial = {}; // release worker resources inside the pool
+#endif
+                            return;
+                        }
                         j = std::move(next);
                     }
                     const double wall = now_seconds(), cpu = thread_cpu_seconds();
                     const bool ok = emit24(*j.tape, j.cb);
+                    bool ready = ok;
+                    if (ok && j.output) {
+#if __has_include(<MetalFX/MetalFX.h>)
+                        const bool rebuilt = spatial.prepare(j.input.device, j.input, uint32_t(j.output.width), uint32_t(j.output.height));
+                        ready = spatial.encode(j.probe ? j.probe : j.cb, j.input, j.output);
+                        if (rebuilt) std::fprintf(stderr,
+                            "nfs: t28 worker %s %ux%u -> %ux%u format %u slot-bytes %llu stage-bytes %llu\n",
+                            ready ? "active" : "rejected", unsigned(j.input.width), unsigned(j.input.height),
+                            unsigned(j.output.width), unsigned(j.output.height), unsigned(j.output.pixelFormat),
+                            (unsigned long long)j.output.allocatedSize, (unsigned long long)spatial.stage.allocatedSize);
+#else
+                        ready = false;
+#endif
+                        j.result->scaled.store(ready);
+                        if (!ready) ++j.totals->rejected;
+                    }
                     // An enqueued command buffer must always be committed,
                     // even when the image has been superseded or rejected.
                     [j.cb commit];
+                    if (j.probe) [j.probe commit];
                     j.totals->cpu += uint64_t((thread_cpu_seconds()-cpu)*1e9);
                     j.totals->wall += uint64_t((now_seconds()-wall)*1e9);
                     if (!ok) {
                         ++j.totals->errors;
                         j.totals->disabled.store(true);
                     }
-                    j.result->encoded.store(ok ? 1 : -1);
+                    j.result->encoded.store(ready ? 1 : -1);
                     j.result->encoded.notify_all();
                 }
             }
@@ -6073,7 +6125,7 @@ private:
     // Called after the slot's B has been submitted. Only this thread ever
     // changes slots or accesses guest mappings. The final real fence includes
     // the private snapshot, never the optional command buffer.
-    bool submit24(PresentSlot& slot) {
+    bool submit24(PresentSlot& slot, id<MTLTexture> realOutput, bool scaled) {
         const double start = now_seconds();
         auto p = std::move(tape24_);
         if (!p) return false;
@@ -6085,9 +6137,31 @@ private:
             desc.storageMode = MTLStorageModePrivate;
             slot.scan24 = [device_ newTextureWithDescriptor:desc];
             slot.view24 = nil;
+            slot.extra = nil;
         }
         if (!slot.scan24) return false;
         p->scan = slot.scan24;
+        id<MTLTexture> input = display_values(slot.scan24, slot.view24);
+        if (input.pixelFormat != realOutput.pixelFormat) {
+            ++totals24_->rejected;
+            return false;
+        }
+        if (!scaled) {
+            slot.extra = input; // real used the sampler too
+        } else {
+            // Match the CP's actual output (including cap, aspect, rounding and usage).
+            // One private destination per slot, written directly by the worker.
+            ++report24_.requestedFX;
+#if __has_include(<MetalFX/MetalFX.h>)
+            if (!slot.extra || slot.extra.width != realOutput.width || slot.extra.height != realOutput.height ||
+                slot.extra.pixelFormat != realOutput.pixelFormat || slot.extra.usage != realOutput.usage)
+                slot.extra = make_private_tex(device_, realOutput.pixelFormat, uint32_t(realOutput.width),
+                                              uint32_t(realOutput.height), realOutput.usage);
+            if (!slot.extra) { ++totals24_->rejected; return false; }
+#else
+            return false;
+#endif
+        }
         if (bytes24_ && (!slot.heap24 || slot.heap24.length < bytes24_)) {
             const NSUInteger len = (bytes24_ + 0xfffff) & ~NSUInteger(0xfffff);
             slot.heap24 = [device_ newBufferWithLength:len options:MTLResourceStorageModePrivate];
@@ -6121,9 +6195,12 @@ private:
         auto sample = gpu23_;
         auto ub = union_;
         totals->busy.store(true);
-        ++sample->pending;
+        // Optional isolated GPU timing. Reserve both positions before handing off.
+        id<MTLCommandBuffer> probe = scaled && timeSpatial28_ ? [queue_ commandBuffer] : nil;
+        const bool split = probe != nil;
+        sample->pending += split ? 2 : 1;
         sample->replay = true;
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        auto complete = ^(id<MTLCommandBuffer> done, bool last) {
             // Holding the packet pins index allocation leases through GPU use.
             (void)p->leases.size();
             const double s = done.GPUEndTime - done.GPUStartTime;
@@ -6131,6 +6208,10 @@ private:
             if (ok && s > 0 && s < 1) {
                 totals->gpu += uint64_t(s*1e9);
                 std::lock_guard lock(ub->m);
+                if (last && result->scaled.load()) {
+                    ++totals->scaled;
+                    if (split) { ++totals->timed; totals->seconds += s; }
+                }
                 const double a = std::max(done.GPUStartTime, ub->last_end);
                 if (done.GPUEndTime > a) ub->total += done.GPUEndTime-a;
                 ub->last_end = std::max(ub->last_end,done.GPUEndTime);
@@ -6138,16 +6219,20 @@ private:
                 ++totals->errors;
                 if (!ok) totals->disabled.store(true);
             }
-            ++totals->completed;
             sample->finish(1,s,ok);
-            totals->busy.store(false);
-        }];
+            if (last) {
+                ++totals->completed;
+                totals->busy.store(false);
+            }
+        };
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { complete(done, !split); }];
+        if (split) [probe addCompletedHandler:^(id<MTLCommandBuffer> done) { complete(done, true); }];
         slot.ticket24 = result;
-        slot.extra = display_values(slot.scan24,slot.view24);
         // enqueue reserves this position even if another thread commits
         // the next tick first. The CP's submitted_/completed_ stay unchanged.
         [cb enqueue];
-        worker24_.submit({std::move(p), result, totals, cb});
+        if (split) [probe enqueue];
+        worker24_.submit({std::move(p), result, totals, cb, probe, scaled ? input : nil, scaled ? slot.extra : nil});
         ++report24_.sent;
         ++replay60_count_;
         ++extra_presents_;
@@ -6182,6 +6267,18 @@ private:
             totals24_->cpu.exchange(0)*k, totals24_->wall.exchange(0)*k, gpuNs*k,
             s.snapshot/std::max(1u,s.pairs), r.bytes/sent/1.e6, r.spans/sent,
             (unsigned long long)totals24_->errors.exchange(0));
+        if (spatial_requested_) {
+            std::lock_guard lock(union_->m);
+            const auto samples = totals24_->timed;
+            std::fprintf(stderr, "nfs: t28 spatial real-encoded %llu/%llu G-complete %llu/%llu rejected %llu "
+                         "G-FX-GPU-ms %.3f samples %llu\n",
+                         (unsigned long long)r.realFX, (unsigned long long)r.realSlots,
+                         (unsigned long long)totals24_->scaled.exchange(0), (unsigned long long)r.requestedFX,
+                         (unsigned long long)totals24_->rejected.exchange(0),
+                         samples ? totals24_->seconds * 1000 / samples : -1., (unsigned long long)samples);
+            totals24_->timed = 0;
+            totals24_->seconds = 0;
+        }
         report24_ = {};
     }
     std::array<PresentSlot, 3> slots_{};
@@ -6301,7 +6398,10 @@ private:
             d.storageMode = MTLStorageModePrivate;
             keep = [device_ newTextureWithDescriptor:d];
         }
-        [blit_encoder("present slot") copyFromTexture:image toTexture:keep];
+        if (!keep) return nil;
+        auto blit = blit_encoder("present slot");
+        if (!blit) return nil;
+        [blit copyFromTexture:image toTexture:keep];
         return keep;
     }
 
@@ -6352,10 +6452,13 @@ private:
         }
         PresentSlot& slot = slots_[i];
         if (extra) slot.extra = slot_copy(upscale(extra, w, h), slot.extra);
-        else if (!budget23_) slot.extra = nil;
+        else if (!budget23_ && !async24_) slot.extra = nil;
         slot.hasExtra = extra != nil && slot.extra != nil;
         __strong id<MTLTexture>& real_keep = slot.real;
-        slot.real = slot_copy(upscale(display_values(scan_[0], tv_values_), w, h), real_keep);
+        id<MTLTexture> realInput = display_values(scan_[0], tv_values_);
+        id<MTLTexture> realOutput = upscale(realInput, w, h);
+        const bool scaled = realOutput != realInput;
+        slot.real = slot_copy(realOutput, real_keep);
         if (extra) ++extra_presents_;
         ++real_presents_;
         if (pre_hud_scan_valid_) dump_frame(pre_hud_scan_, "prehud");
@@ -6364,7 +6467,17 @@ private:
         last_present_submit_ = flush();
         if (async24_) {
             slot.ticket24.reset();
-            if (send24_) slot.hasExtra = submit24(slot);
+            ++report24_.realSlots;
+            if (!slot.real) {
+                // Never publish a black real image or pair a stale copy with a fresh replay.
+                ++present_dropped_;
+                std::lock_guard lock(present_mutex_);
+                slot.busy = false;
+                present_cv_.notify_all();
+                return true;
+            }
+            if (scaled) ++report24_.realFX;
+            if (send24_) slot.hasExtra = submit24(slot, realOutput, scaled);
         }
         {
             std::lock_guard lock(present_mutex_);
