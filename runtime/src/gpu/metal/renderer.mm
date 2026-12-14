@@ -2806,6 +2806,17 @@ private:
                                  : MTLSamplerMipFilterNearest;
         d.lodMinClamp = (w1 & 0x3FF) / 64.0f;
         d.lodMaxClamp = std::max(d.lodMinClamp, ((w1 >> 10) & 0x3FF) / 64.0f);
+        // NFS_TEX_LOD=N (graphics setting "texture detail"): skip the N largest mip levels of mipmapped textures,
+        // so the GPU reads 1/4 (N=1) or 1/16 (N=2) of the texels. Never touches non-mipmapped or depth-compare samplers.
+        static const float tex_lod = [] {
+            const char* v = std::getenv("NFS_TEX_LOD");
+            const int n = v ? std::atoi(v) : 0;
+            return n >= 1 && n <= 2 ? float(n) : 0.f;
+        }();
+        if (tex_lod > 0 && mip != 0 && !compare) {
+            d.lodMinClamp = std::max(d.lodMinClamp, tex_lod);
+            d.lodMaxClamp = std::max(d.lodMaxClamp, d.lodMinClamp);
+        }
         static const int forced = [] {
             const char* v = std::getenv("NFS_ANISO");
             return v ? std::atoi(v) : (std::getenv("CAFE_RPX") ? 4 : 0);
@@ -3600,7 +3611,8 @@ private:
     id<MTLTexture> scaled_scan_ = nil;
 #endif
 
-    id<MTLTexture> upscale(id<MTLTexture> src, uint32_t w, uint32_t h) {
+    id<MTLTexture> upscale(id<MTLTexture> src, uint32_t w, uint32_t h,
+                           __strong id<MTLTexture>* slot = nullptr) {
         if (!spatial_requested_ || !src || w < 2 || h < 2) return src;
 #if __has_include(<MetalFX/MetalFX.h>)
         if (@available(macOS 13.0, *)) {
@@ -3618,20 +3630,29 @@ private:
                 else oh = std::max(2u, uint32_t(uint64_t(w) * sh / sw) & ~1u);
             }
             if (ow <= sw || oh <= sh) return src;
-            if (spatial_.prepare(device_, src, ow, oh)) {
-                scaled_scan_ = spatial_.scaler ? make_private_tex(device_, src.pixelFormat, ow, oh,
-                    spatial_.scaler.outputTextureUsage | MTLTextureUsageShaderRead) : nil;
-                std::fprintf(stderr, "ttt2: GPU: native MetalFX spatial %s (%ux%u -> %ux%u)\n",
-                             scaled_scan_ ? "active" : "unavailable; using sampler", sw, sh, ow, oh);
+            const bool changed = spatial_.prepare(device_, src, ow, oh);
+            if (changed) scaled_scan_ = nil;
+            if (!spatial_.scaler) {
+                if (changed) std::fprintf(stderr, "ttt2: GPU: native MetalFX spatial unavailable; using sampler (%ux%u -> %ux%u)\n",
+                                          sw, sh, ow, oh);
+                return src;
             }
-            if (!scaled_scan_) return src;
+            // Only the CP touches this acquired slot. Never lend the shared scratch
+            // image to a presenter that can outlive this tick.
+            auto& dst = slot ? *slot : scaled_scan_;
+            const auto usage = spatial_.scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+            if (!dst || dst.width != ow || dst.height != oh || dst.pixelFormat != src.pixelFormat ||
+                (dst.usage & usage) != usage)
+                dst = make_private_tex(device_, src.pixelFormat, ow, oh, usage);
             end_encoders(); // MetalFX and the optional input blit own their encoders.
-            if (!spatial_.encode(cmd(), src, scaled_scan_)) {
-                scaled_scan_ = nil;
+            if (!dst || !spatial_.encode(cmd(), src, dst)) {
+                spatial_.scaler = nil;
                 std::fprintf(stderr, "ttt2: GPU: spatial encode failed; using sampler\n");
                 return src;
             }
-            return scaled_scan_;
+            if (changed) std::fprintf(stderr, "ttt2: GPU: native MetalFX spatial active (%ux%u -> %ux%u)\n",
+                                      sw, sh, ow, oh);
+            return dst;
         }
 #endif
         static bool reported = false;
@@ -3728,6 +3749,158 @@ private:
     // targets, primitive) and copies of their blocks on the CPU; the replay pairs each 3D draw with the previous
     // frame's draw of the same key, in order, blends the blocks that changed into a GPU ring and points the draw
     // at them. Real frames read guest memory as before. Fewer than half the 3D draws paired (a cut): no blending.
+    // Moving props are independent of object-row sharing. Pool 8-row depth and
+    // 9-row colour draws by mesh and exact transform xyz. Keep each draw's own w.
+    struct Props29 {
+        using Mesh = std::array<uint64_t,3>; // VB0, index address, count
+        using P = std::array<float,3>;
+        using Pose = std::array<P,4>;
+        struct Bank { Mesh mesh; Pose pose; unsigned draw,rows; };
+        struct Body {
+            Mesh mesh; Pose pose; unsigned first,end,passes;
+            bool used=false;
+        };
+        struct Track { Mesh mesh; Pose pose; P velocity; };
+        struct Frame {
+            std::vector<Bank> banks;
+            std::vector<Body> bodies;
+            void clear(){ banks.clear(); bodies.clear(); }
+            void add(Mesh mesh,unsigned draw,const uint8_t* data,unsigned n){
+                if(!mesh[0] || !mesh[1] || !mesh[2] || !data || (n!=128 && n!=144))return;
+                Pose pose;
+                for(int i=0;i<4;++i){
+                    float row[4];
+                    std::memcpy(row,data+n-64+16*i,16);
+                    if(row[3]!=1.f)return;
+                    for(int k=0;k<3;++k){
+                        if(!std::isfinite(row[k]))return;
+                        pose[i][k]=row[k];
+                    }
+                }
+                for(int i=0;i<3;++i)for(int j=0;j<=i;++j)
+                    if(!(std::abs(dot(pose[i],pose[j])-(i==j?1.f:0.f))<.002f))return;
+                banks.push_back({mesh,pose,draw,n/16});
+            }
+            void group(){
+                std::sort(banks.begin(),banks.end(),[](const Bank& a,const Bank& b){
+                    return a.mesh!=b.mesh ? a.mesh<b.mesh : a.pose<b.pose;
+                });
+                for(unsigned i=0;i<banks.size();){
+                    const auto& a=banks[i];
+                    unsigned j=i,passes=0;
+                    do { passes|=banks[j++].rows==8?1u:2u; }
+                    while(j<banks.size() && a.mesh==banks[j].mesh && a.pose==banks[j].pose);
+                    bodies.push_back({a.mesh,a.pose,i,j,passes});
+                    i=j;
+                }
+            }
+        } oldFrame,newFrame;
+        std::vector<Track> tracks;
+        uint64_t last=~uint64_t{0};
+        std::unordered_map<unsigned,Pose> output;
+        static P sub(P a,P b){for(int k=0;k<3;++k)a[k]-=b[k];return a;}
+        static float dot(P a,P b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+        static float dist(P a,P b){P d=sub(a,b);return std::sqrt(dot(d,d));}
+        static P cross(P a,P b){return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};}
+        static float trace(const Pose& a,const Pose& b){return dot(a[0],b[0])+dot(a[1],b[1])+dot(a[2],b[2]);}
+        static float hand(const Pose& t){return dot(cross(t[0],t[1]),t[2]);}
+        static Pose half(const Pose& a,const Pose& b){
+            Pose g=b;
+            for(int k=0;k<3;++k)g[3][k]=(a[3][k]+b[3][k])*.5f;
+            if(trace(a,b)<=1.f)return g; // trace = 1 + 2 cos(angle), hold rotation from 90 degrees
+            for(int i=0;i<2;++i){
+                for(int k=0;k<3;++k)g[i][k]+=a[i][k];
+                if(i){
+                    float q=dot(g[0],g[1]);
+                    for(int k=0;k<3;++k)g[1][k]-=q*g[0][k];
+                }
+                float norm=std::sqrt(dot(g[i],g[i]));
+                for(float& x:g[i])x/=norm;
+            }
+            g[2]=cross(g[0],g[1]);
+            if(hand(b)<0)for(float& x:g[2])x=-x;
+            return g;
+        }
+        void build(uint64_t tick,const P* vehicle){
+            output.clear();
+            oldFrame.group(); newFrame.group();
+            auto& a=oldFrame.bodies; auto& b=newFrame.bodies;
+            // Cancel both sides, including partial passes. Never let a stationary
+            // instance become a candidate just because the material or eye changed.
+            size_t j=0;
+            for(auto& x:a){
+                while(j<b.size() && b[j].mesh<x.mesh)++j;
+                for(size_t k=j;k<b.size() && b[k].mesh==x.mesh;++k){
+                    auto& y=b[k];
+                    if(x.pose==y.pose || (dist(x.pose[3],y.pose[3])<.005f && trace(x.pose,y.pose)>2.999f))
+                        x.used=y.used=true;
+                }
+            }
+            auto prune=[](auto& list){
+                list.erase(std::remove_if(list.begin(),list.end(),[](const Body& x){return x.used;}),list.end());
+            };
+            prune(a);prune(b);
+            if(a.size()>64 || b.size()>64){tracks.clear();return;}
+            std::vector<Track> next;
+            // Freeze distances for each pass so accepting one candidate cannot
+            // make its ambiguous neighbour look unique later in the same pass.
+            struct Best {
+                float first=1.e9f,second=1.e9f; int id=-1;
+                void test(int i,float x){
+                    if(x<first){second=first;first=x;id=i;}
+                    else if(x<second)second=x;
+                }
+            };
+            for(bool predict:{true,false}){
+                if(predict && (last+1!=tick || tracks.empty()))continue;
+                Best fwd[64],back[64];
+                for(int i=0;i<int(a.size());++i){
+                    if(a[i].used)continue;
+                    P p=a[i].pose[3];
+                    if(predict){
+                        auto it=std::find_if(tracks.begin(),tracks.end(),[&](const Track& t){
+                            return t.mesh==a[i].mesh && t.pose==a[i].pose;
+                        });
+                        if(it==tracks.end())continue;
+                        for(int k=0;k<3;++k)p[k]+=it->velocity[k];
+                    }
+                    for(int k=0;k<int(b.size());++k)if(!b[k].used && a[i].mesh==b[k].mesh){
+                        float d=dist(p,b[k].pose[3]);
+                        fwd[i].test(k,d); back[k].test(i,d);
+                    }
+                }
+                for(int i=0;i<int(a.size());++i){
+                    int k=fwd[i].id;
+                    if(k<0 || back[k].id!=i || a[i].passes!=3 || b[k].passes!=3)continue;
+                    const Pose& x=a[i].pose; const Pose& y=b[k].pose;
+                    float gap=dist(x[3],y[3]), err=fwd[i].first;
+                    if(!(gap>.02f && gap<3.f) || hand(x)*hand(y)<=0)continue;
+                    float margin=predict?std::max(.05f,2*err):std::max(2.5f*gap,gap+1.5f);
+                    if(std::min(fwd[i].second,back[k].second)<=margin)continue;
+                    if(predict){
+                        if(err>=.60f)continue;
+                    }else{
+                        // Yaw alone is weak evidence on a street full of repeated signs.
+                        bool close=vehicle && dist(*vehicle,y[3])<12.f;
+                        if(!close && !(trace(x,y)<2.998f && dist(x[1],y[1])>.035f))continue;
+                    }
+                    const Pose g=half(x,y);
+                    for(unsigned r=b[k].first;r<b[k].end;++r)output.emplace(newFrame.banks[r].draw,g);
+                    next.push_back({b[k].mesh,y,sub(y[3],x[3])});
+                    a[i].used=b[k].used=true;
+                }
+            }
+            tracks.swap(next);last=tick;
+        }
+        bool apply(unsigned draw,std::vector<uint8_t>& out)const{
+            if(output.empty() || (out.size()!=128 && out.size()!=144))return false;
+            auto it=output.find(draw);
+            if(it==output.end())return false;
+            for(unsigned i=0;i<4;++i)std::memcpy(out.data()+out.size()-64+16*i,it->second[i].data(),12);
+            return true;
+        }
+    };
+    Props29 props29_;
     struct RecSlot {
         uint8_t index; // dc_slot()
         bool swapped;
@@ -3744,6 +3917,7 @@ private:
     };
     struct FrameRec {
         std::vector<RecDraw> draws;
+        std::vector<Props29::Mesh> mesh29;
         std::vector<RecSlot> slots;
         std::vector<uint8_t> data;
         std::unordered_map<uint64_t, RecSnapshot> snapshots; // fnv(device address, size) -> copy in data
@@ -3756,6 +3930,7 @@ private:
         void clear() {
             cams.clear();
             wheels.clear();
+            mesh29.clear();
             draws.clear();
             slots.clear();
             data.clear();
@@ -3817,6 +3992,7 @@ private:
         return s ? std::atoi(s) : 0;
     }
     const bool asyncSpatial28_ = !std::getenv("NFS_REPLAY60_ASYNC_SPATIAL") || option23("NFS_REPLAY60_ASYNC_SPATIAL") == 1;
+    const bool directReal28_ = option23("NFS_REPLAY60_DIRECT_REAL") == 1;
     const bool timeSpatial28_ = option23("NFS_REPLAY60_ASYNC_SPATIAL_TIME") == 1;
     const bool async24_ = position_only_ == 4 && (!spatial_requested_ || asyncSpatial28_) &&
                           option23("NFS_REPLAY60_ASYNC") == 1;
@@ -4077,7 +4253,9 @@ private:
     }
     // Register constants (SQ_ALU_CONSTANT, uniform-register mode) recorded as slots 64 (VS) and 65 (PS);
     // the replay binds a blended copy (replay_vs_regs_/replay_ps_regs_) in place of the register file.
+    const bool propsOn29_ = position_only_==4 && option23("NFS_REPLAY60_PROPS")==1;
     struct RegConstants {
+        Props29::Mesh mesh29{};
         const uint8_t* data[2] = {nullptr, nullptr};
         uint32_t bytes[2] = {0, 0};
         uint64_t shader[2] = {};
@@ -4111,6 +4289,7 @@ private:
     }
     void record_constants(abi::DrawConstants& dc, uint64_t key, bool blend, const RegConstants& rc) {
         FrameRec& f = recs_[rec_cur_];
+        if(propsOn29_)f.mesh29.push_back(rc.mesh29);
         RecDraw rd{key, static_cast<uint32_t>(f.slots.size()), 0, blend};
         if (blend) ++rb_draws3d_;
         for (uint32_t s = 0; blend && !f.overflow && s < 64; ++s) {
@@ -4335,6 +4514,89 @@ private:
             if (!(std::fabs(xyz[j] - ref[j]) <= tolerance)) return false;
         return true;
     }
+    // The headlight cone uses a world-space inverse volume (VS) and a
+    // camera-relative projector (PS). Move both by the same rigid transform.
+    static bool throw29(const uint8_t* av, const uint8_t* ap, const uint8_t* bv, const uint8_t* bp,
+                        std::vector<uint8_t>& vsOut, std::vector<uint8_t>& psOut) {
+        if (!av || !ap || !bv || !bp || vsOut.size()!=128) return false;
+        ResolveCamera a{},b{},g{};
+        if (!decode_camera(av,a) || !decode_camera(bv,b) || !decode_camera(vsOut.data(),g)) return false;
+        for(int i : {0,1,3}) {
+            const int k=i==3?2:i;
+            if(!same_xyz(ap+i*16,a.axis[k],.0002f) || !same_xyz(bp+i*16,b.axis[k],.0002f)) return false;
+        }
+        float p[11][4],q[11][4],v[8][4];
+        std::memcpy(p,ap,sizeof p); std::memcpy(q,bp,sizeof q); std::memcpy(v,bv,sizeof v);
+        using Vec=std::array<double,3>;
+        auto dot=[](Vec x,Vec y){return x[0]*y[0]+x[1]*y[1]+x[2]*y[2];};
+        auto cross=[](Vec x,Vec y)->Vec{return {x[1]*y[2]-x[2]*y[1],x[2]*y[0]-x[0]*y[2],x[0]*y[1]-x[1]*y[0]};};
+        Vec A{},B{},G{},step{},axis{};
+        for(int k=0;k<3;++k){
+            A[k]=double(a.eye[k])+p[4][k]; B[k]=double(b.eye[k])+q[4][k];
+            step[k]=A[k]-B[k]; G[k]=B[k]+.5*step[k];
+        }
+        if(!(dot(step,step)<16)) return false;
+        // Sum cross products of corresponding unit columns = 2 sin(angle) * axis.
+        double trace=0;
+        for(int i : {0,1,3}){
+            Vec x{},y{};
+            for(int k=0;k<3;++k){x[k]=p[7+k][i]; y[k]=q[7+k][i];}
+            double xx=dot(x,x), yy=dot(y,y);
+            if(!(xx>.01 && yy>.01 && std::abs(xx/yy-1)<.02)) return false;
+            double inv=1/std::sqrt(xx*yy);
+            trace+=dot(y,x)*inv;
+            auto z=cross(y,x);
+            for(int k=0;k<3;++k)axis[k]+=z[k]*inv;
+        }
+        if(!(trace>2.7 && trace<3.001))return false;
+        double c=.5*std::sqrt(1+trace);
+        for(double& h:axis)h/=4*c;
+        auto turn=[&](Vec x){
+            Vec y=cross(axis,x),z=cross(axis,y);
+            for(int k=0;k<3;++k)x[k]+=y[k]+z[k]/(1+c);
+            return x;
+        };
+        for(int i=4;i<8;++i){
+            Vec x{};
+            for(int k=0;k<3;++k)x[k]=v[i][k]-B[k]*v[i][3];
+            x=turn(x);
+            for(int k=0;k<3;++k)v[i][k]=float(x[k]+G[k]*v[i][3]);
+        }
+        for(int i=0;i<4;++i){
+            Vec col{q[7][i],q[8][i],q[9][i]}, turned=turn(col);
+            double t=q[10][i];
+            for(int k=0;k<3;++k){
+                t+=col[k]*q[4][k]-turned[k]*(G[k]-g.eye[k]);
+                q[7+k][i]=float(turned[k]);
+            }
+            q[10][i]=float(t);
+        }
+        // Preserve packed c4.w (often a NaN), colour, falloff and clip terms.
+        for(int k=0;k<3;++k)q[4][k]=float(G[k]-g.eye[k]);
+        for(int i=0;i<3;++i)std::memcpy(q[i==2?3:i],g.axis[i],12);
+        std::memcpy(vsOut.data()+64,v+4,64);
+        psOut.resize(sizeof q);
+        std::memcpy(psOut.data(),q,sizeof q);
+        return true;
+    }
+
+    // Projector geometry is streamed. Its VB and IB change on alternate ticks.
+    static const uint8_t* projector29(const auto& f, const auto& camera) {
+        const uint8_t* result=nullptr;
+        for(const auto& d:f.draws){
+            if(!d.blend)continue;
+            uint32_t n=0;
+            const auto* vs=vs_bank(f,d,n);
+            if(!vs || n!=128 || std::memcmp(vs,camera.data(),64))continue;
+            for(uint32_t i=0;i<d.slot_count;++i){
+                const auto& r=f.slots[d.first_slot+i];
+                if(r.index!=65 || r.size!=176)continue;
+                if(result)return nullptr;
+                result=f.data.data()+r.offset;
+            }
+        }
+        return result;
+    }
     uint64_t sel_light_ = 0, sel_prop_ = 0;
     // The three lighting layouts (exact register layouts, never by shader hash: the mirror shares the main VS).
     // vs = this tick's VS bank, out = its copy with the halfway camera already in c0-c2. True when one matched.
@@ -4357,6 +4619,14 @@ private:
         }
         if (!ps) return false;
         std::vector<uint8_t>& pout = replay_reg_scratch_[1];
+        static const bool headThrow = option23("NFS_REPLAY60_HEAD_THROW")==1;
+        if (headThrow && vs_bytes==128 && rc.bytes[1]==176 &&
+            rc.shader[0]==0x83527bd3de4e471full && rc.shader[1]==0x57d3c9ca4a832634ull &&
+            projector29(recs_[rec_cur_],cam_cur_) &&
+            throw29(cam_prev_.data(),projector29(recs_[rec_cur_^1],cam_prev_),vs,ps,out,pout)) {
+            replay_ps_regs_ = pout.data();
+            return true;
+        }
         if ((vs_bytes == 10 * 16 || vs_bytes == 11 * 16) && same_xyz(ps, real.axis[0], 1e-4f) &&
             same_xyz(ps + 16, real.axis[1], 1e-4f) && same_xyz(ps + 3 * 16, real.axis[2], 1e-4f)) { // local light volumes
             float world[3], rel[3];
@@ -5127,6 +5397,10 @@ private:
         }
         replay_vs_regs_ = out.data();
         if (cam_state_ == 2) ++sel_cam_;
+        if (propsOn29_ && found && props29_.apply(j,out)) {
+            outcome = "camera + moving prop";
+            return;
+        }
         struct Share { // (every return below: this draw's object rows agree with the object's other passes)
             Renderer* r; const RegConstants& rc; std::vector<uint8_t>& out; uint32_t index; bool on = true;
             ~Share() {
@@ -5508,7 +5782,7 @@ private:
         std::atomic<bool> busy{false}, disabled{false};
     };
     struct Report24 {
-        uint64_t realFX = 0, realSlots = 0, requestedFX = 0;
+        uint64_t realFX = 0, realSlots = 0, requestedFX = 0, directReal = 0;
         uint64_t sent = 0, invalid = 0, pressure = 0, late = 0, bytes = 0, spans = 0;
         double capture = 0, layout = 0, copy = 0;
     } report24_;
@@ -5765,6 +6039,7 @@ private:
         match_.assign(cur.draws.size(), -1);
         blend_frame_ = false;
         vehicles27_.output.clear();
+        props29_.output.clear();
         if (position_only_ == 4) pick_cameras(prev, cur);
         if (prev.draws.empty() || prev.frame + 1 != cur.frame) return;
         const double pairStart = stats23_ ? thread_cpu_seconds() : 0;
@@ -5820,6 +6095,22 @@ private:
         if (position_only_ == 4) {
             const double t = stats23_ ? thread_cpu_seconds() : 0;
             build_row_cache(prev, cur);
+            if(propsOn29_ && blend_frame_ && cam_state_ && objects_on() && task22_on() && !prev.overflow && !cur.overflow){
+                auto collect29=[&](Props29::Frame& dst,const auto& f,const auto& camera,const auto& keys){
+                    dst.clear();
+                    for(unsigned i=0;i<f.draws.size() && i<keys.size();++i){
+                        if(!f.draws[i].blend || !keys[i][0])continue;
+                        uint32_t n=0;
+                        auto p=vs_bank(f,f.draws[i],n);
+                        if(p && (n==128 || n==144) && !std::memcmp(p,camera.data(),64))dst.add(keys[i],i,p,n);
+                    }
+                };
+                collect29(props29_.oldFrame,prev,cam_prev_,prev.mesh29);
+                collect29(props29_.newFrame,cur,cam_cur_,cur.mesh29);
+                const auto& delta=vehicle_step_;
+                const bool moving=vehicle_step_valid_ && Props29::dot(delta,delta)>.0004f;
+                props29_.build(cur.frame,moving?&vehicle_now_:nullptr);
+            }
             if (vehicles_on27() && blend_frame_ && task22_on() && wheels_on() && objects_on() && cam_state_) {
                 auto banks27=[&](const auto& f, const auto& camera, const auto& tags) {
                     std::vector<Vehicles27::Bank> banks;
@@ -6271,11 +6562,12 @@ private:
             std::lock_guard lock(union_->m);
             const auto samples = totals24_->timed;
             std::fprintf(stderr, "nfs: t28 spatial real-encoded %llu/%llu G-complete %llu/%llu rejected %llu "
-                         "G-FX-GPU-ms %.3f samples %llu\n",
+                         "G-FX-GPU-ms %.3f samples %llu direct-real %llu\n",
                          (unsigned long long)r.realFX, (unsigned long long)r.realSlots,
                          (unsigned long long)totals24_->scaled.exchange(0), (unsigned long long)r.requestedFX,
                          (unsigned long long)totals24_->rejected.exchange(0),
-                         samples ? totals24_->seconds * 1000 / samples : -1., (unsigned long long)samples);
+                         samples ? totals24_->seconds * 1000 / samples : -1., (unsigned long long)samples,
+                         (unsigned long long)r.directReal);
             totals24_->timed = 0;
             totals24_->seconds = 0;
         }
@@ -6456,9 +6748,11 @@ private:
         slot.hasExtra = extra != nil && slot.extra != nil;
         __strong id<MTLTexture>& real_keep = slot.real;
         id<MTLTexture> realInput = display_values(scan_[0], tv_values_);
-        id<MTLTexture> realOutput = upscale(realInput, w, h);
+        const bool direct = async24_ && directReal28_;
+        id<MTLTexture> realOutput = upscale(realInput, w, h, direct ? &real_keep : nullptr);
         const bool scaled = realOutput != realInput;
-        slot.real = slot_copy(realOutput, real_keep);
+        if (direct && scaled) ++report24_.directReal;
+        else slot.real = slot_copy(realOutput, real_keep);
         if (extra) ++extra_presents_;
         ++real_presents_;
         if (pre_hud_scan_valid_) dump_frame(pre_hud_scan_, "prehud");
@@ -7263,6 +7557,8 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                                    reinterpret_cast<uintptr_t>(colors[0]), reinterpret_cast<uintptr_t>(depth),
                                    r(reg::VGT_PRIMITIVE_TYPE),
                                    uint64_t{dc.vb[0].address_hi} << 32 | dc.vb[0].address_lo, d.index_address};
+        if(propsOn29_ && !replaying_ && (rc.bytes[0]==128 || rc.bytes[0]==144))
+            rc.mesh29={parts[6],parts[7],d.count};
         replay_constants(dc, fnv(parts, sizeof(parts)),
                          position_only_ == 3 || ((depth_control & 2) != 0 && depth != nullptr), rc);
     }
