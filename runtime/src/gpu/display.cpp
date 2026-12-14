@@ -141,21 +141,54 @@ void frame_ready() {
             late = total = 0;
         }
     }
+    static const bool n60_pace = [] {
+        const char* v = std::getenv("NFS_N60_PACE");
+        const bool on = v && v[0] == '1';
+        if (on) std::fprintf(stderr, "nfs: n60_pace: NFS_N60_PACE=1 active (adaptive swap-interval-1 flip)\n");
+        return on;
+    }();
+    static uint64_t n60_late = 0, n60_total = 0;
+    if (n60_pace && g_swap_interval == 1) {
+        ++n60_total;
+        if (g_frames_ready > g_flips && g_vsyncs - g_last_flip_vsync >= 1) {
+            ++n60_late;
+            flip(cafe_ppc_timebase());
+        }
+        if (n60_total >= 600) {
+            std::fprintf(stderr, "nfs: n60_pace: adaptive-flip %llu of %llu frames late, flipped at once\n",
+                         static_cast<unsigned long long>(n60_late), static_cast<unsigned long long>(n60_total));
+            n60_late = n60_total = 0;
+        }
+    }
     if (g_swap_interval == 0) flip(cafe_ppc_timebase());
     os::wake(os::kWaitDisplay);
 }
 
 void wait_for_vsync() {
+    const bool timed = n60_times_enabled();
+    const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     os::KernelLock lock(os::kernel_mutex());
     const uint64_t target = g_vsyncs + 1;
     os::wait_until(lock, os::kWaitDisplay, [&] { return g_vsyncs >= target; });
+    if (timed) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (ns > 0) n60_times().vsync_wait_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+    }
 }
 
 void wait_for_flip() {
+    const bool timed = n60_times_enabled();
+    const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     os::KernelLock lock(os::kernel_mutex());
     if (g_flips == g_swaps) return; // nothing pending
     const uint32_t target = g_flips + 1;
     os::wait_until(lock, os::kWaitDisplay, [&] { return g_flips >= target; });
+    if (timed) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (ns > 0) n60_times().flip_wait_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+    }
 }
 
 void set_swap_interval(uint32_t interval) {

@@ -752,7 +752,12 @@ void command_processor_main() {
             if (g_queue.empty()) {
                 const auto begin = std::chrono::steady_clock::now();
                 g_queue_cv.wait(lock, [] { return !g_queue.empty(); });
-                g_idle += std::chrono::steady_clock::now() - begin;
+                const auto dt = std::chrono::steady_clock::now() - begin;
+                g_idle += dt;
+                if (n60_times_enabled()) {
+                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count();
+                    if (ns > 0) n60_times().cp_idle_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                }
             }
             s = g_queue.front();
             g_queue.pop_front();
@@ -777,7 +782,15 @@ void command_processor_main() {
                 ++g_pm4_bulk_submissions;
                 log_pm4_bulk_stats();
             }
+            const bool n60_t = n60_times_enabled();
+            const auto exec_t0 = n60_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             execute(s.buffer, s.words, 0);
+            if (n60_t) {
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - exec_t0).count();
+                if (ns > 0) n60_times().cp_exec_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                n60_times().cp_submits.fetch_add(1, std::memory_order_relaxed);
+            }
             batch_ts.push_back(s.timestamp);
             if (!coalesce || g_saw_swap || g_saw_wait || batch_ts.size() >= 32) break;
             std::unique_lock lock(g_queue_mutex);
@@ -793,7 +806,14 @@ void command_processor_main() {
             s = g_queue.front();
             g_queue.pop_front();
         }
+        const bool n60_t = n60_times_enabled();
+        const auto flush_t0 = n60_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const uint64_t done = g_backend->flush();
+        if (n60_t) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - flush_t0).count();
+            if (ns > 0) n60_times().cp_flush_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+        }
         for (uint64_t ts : batch_ts) retire_later({Retirement::kTimestamp, done, 0, ts});
     }
 }
@@ -846,9 +866,32 @@ uint64_t retired_timestamp() {
     return g_retired;
 }
 
+bool n60_times_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NFS_N60_TIMES");
+        const bool enabled = v != nullptr && v[0] == '1';
+        if (enabled) std::fprintf(stderr, "nfs: n60_times: NFS_N60_TIMES=1 active\n");
+        return enabled;
+    }();
+    return on;
+}
+
+N60Times& n60_times() {
+    static N60Times t;
+    return t;
+}
+
 bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns) {
+    const bool timed = n60_times_enabled();
+    const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     os::KernelLock lock(os::kernel_mutex());
-    return os::wait_until_for(lock, os::kWaitGpu, timeout_ns, [&] { return g_retired >= timestamp; });
+    const bool ok = os::wait_until_for(lock, os::kWaitGpu, timeout_ns, [&] { return g_retired >= timestamp; });
+    if (timed) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (ns > 0) n60_times().gpu_ts_wait_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+    }
+    return ok;
 }
 
 uint64_t clock() { return cafe_ppc_timebase(); }

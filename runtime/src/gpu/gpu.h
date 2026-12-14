@@ -8,9 +8,23 @@
 // Addresses in command buffers are guest (effective) addresses: the title
 // never translates them itself, so the runtime has no physical address map.
 
+#include <atomic>
 #include <cstdint>
 
 namespace cafe::gpu {
+
+// Per-frame native-60 timing counters (NFS_N60_TIMES=1, off by default).
+struct N60Times {
+    std::atomic<uint64_t> cp_exec_ns{0};
+    std::atomic<uint64_t> cp_flush_ns{0};
+    std::atomic<uint64_t> cp_idle_ns{0};
+    std::atomic<uint64_t> cp_submits{0};
+    std::atomic<uint64_t> flip_wait_ns{0};
+    std::atomic<uint64_t> gpu_ts_wait_ns{0};
+    std::atomic<uint64_t> vsync_wait_ns{0};
+};
+bool n60_times_enabled();
+N60Times& n60_times();
 
 // Starts the command processor and the display clock. Idempotent.
 void start();

@@ -179,7 +179,8 @@ bool recording_display_list() { return t_recording; }
 bool display_list_nolock() {
     static const bool on = [] {
         const char* v = std::getenv("NFS_GX2_DL_NOLOCK");
-        const bool b = v && *v && *v != '0';
+        const char* d = std::getenv("NFS_N60_GLOCK_DIRECT");
+        const bool b = (v != nullptr) ? (*v && *v != '0') : (d != nullptr && d[0] == '1');
         if (b) std::fprintf(stderr, "nfs: GX2 display lists recorded without the API lock\n");
         return b;
     }();

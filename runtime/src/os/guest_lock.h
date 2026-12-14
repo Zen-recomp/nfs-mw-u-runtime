@@ -20,6 +20,14 @@
 
 namespace cafe::os::glock {
 
+struct DirectWaiter {
+    std::condition_variable cv;
+    uint64_t ticket = 0;
+    int prio = 16;
+    bool rt = false;
+    bool granted = false;
+};
+
 struct State {
     std::mutex m;
     std::condition_variable cv;
@@ -32,6 +40,8 @@ struct State {
         uint64_t ticket;
     };
     std::vector<PrioWaiter> prio_waiters;
+    std::vector<DirectWaiter*> direct_rt;
+    std::vector<DirectWaiter*> direct_norm;
 };
 // NFS probe experiment: NFS_LOCK_SPLIT=main (Cafe core 1 = the main thread, apart from the others) or =core (one
 // lock per Cafe core, as the console runs one thread per core at a time). Host threads that are not guest
@@ -139,12 +149,66 @@ inline void record_lock_backoff(long delay_us, bool solo) {
     }
 }
 
+inline bool n60_times_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NFS_N60_TIMES");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+struct N60GlockTimes {
+    std::atomic<uint64_t> hold_ns[3]{};
+    std::atomic<uint64_t> wait_ns{0};
+    std::atomic<uint64_t> waits{0};
+};
+inline N60GlockTimes& n60_glock_times() {
+    static N60GlockTimes t;
+    return t;
+}
+
+inline bool n60_glock_direct_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NFS_N60_GLOCK_DIRECT");
+        const bool enabled = v != nullptr && v[0] == '1';
+        if (enabled) {
+            std::fprintf(stderr, "nfs: n60_glock_direct: NFS_N60_GLOCK_DIRECT=1 active (targeted wakeups + lock-free GX2 DL)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+inline void record_n60_direct(bool handoff) {
+    static std::atomic<uint64_t> handoffs{0}, fast_acquires{0};
+    static std::atomic<int64_t> last_log_ms{0};
+    if (handoff) handoffs.fetch_add(1, std::memory_order_relaxed);
+    else fast_acquires.fetch_add(1, std::memory_order_relaxed);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t prev = last_log_ms.load(std::memory_order_relaxed);
+    if ((prev == 0 || now_ms - prev >= 10000) &&
+        last_log_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "nfs: n60_glock_direct: handoffs=%llu fast_acquires=%llu\n",
+                     static_cast<unsigned long long>(handoffs.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(fast_acquires.load(std::memory_order_relaxed)));
+    }
+}
+
+inline DirectWaiter& tls_direct_waiter() {
+    static thread_local DirectWaiter w;
+    return w;
+}
+
 inline bool enabled() {
     static const bool on = [] {
         if (!std::getenv("CAFE_RPX")) return false;
         const char* v = std::getenv("NFS_GUEST_LOCK");
         const bool active = !(v && v[0] == '0');
-        if (active) (void)lock_backoff_enabled();
+        if (active) {
+            (void)lock_backoff_enabled();
+            (void)n60_glock_direct_enabled();
+        }
         return active;
     }();
     return on;
@@ -156,57 +220,141 @@ inline void acquire_n(int depth) {
         t_depth += depth;
         return;
     }
+    const bool timed = n60_times_enabled();
+    const auto wait_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     constexpr uint32_t kMaxRtBurst = 4;
     State& s = state();
-    std::unique_lock<std::mutex> l(s.m);
-    if (t_realtime && rt_enabled()) {
-        const uint64_t ticket = s.rt_next++;
-        s.cv.wait(l, [&] {
-            return !s.busy && s.rt_serving == ticket && (s.rt_streak < kMaxRtBurst || s.serving == s.next);
-        });
-        s.busy = true;
-        ++s.rt_serving;
-        s.rt_streak = (s.serving < s.next) ? (s.rt_streak + 1) : 0;
-    } else if (prio_enabled()) {
-        const uint64_t ticket = s.next++;
-        const int my_prio = t_priority;
-        s.prio_waiters.push_back({my_prio, ticket});
-        const auto is_best = [&] {
-            for (const auto& w : s.prio_waiters) {
-                if (w.prio < my_prio || (w.prio == my_prio && w.ticket < ticket)) return false;
+    bool contended = false;
+    if (n60_glock_direct_enabled()) {
+        std::unique_lock<std::mutex> l(s.m);
+        if (!s.busy && s.direct_rt.empty() && s.direct_norm.empty()) {
+            s.busy = true;
+            if (t_realtime && rt_enabled()) {
+                ++s.rt_next;
+                ++s.rt_serving;
+            } else {
+                ++s.next;
+                ++s.serving;
             }
-            return true;
-        };
-        s.cv.wait(l, [&] {
-            return !s.busy && (s.rt_serving == s.rt_next || s.rt_streak >= kMaxRtBurst) && is_best();
-        });
-        for (auto it = s.prio_waiters.begin(); it != s.prio_waiters.end(); ++it) {
-            if (it->ticket == ticket) {
-                s.prio_waiters.erase(it);
-                break;
+            s.rt_streak = 0;
+            l.unlock();
+            record_n60_direct(false);
+        } else {
+            contended = true;
+            DirectWaiter& w = tls_direct_waiter();
+            w.granted = false;
+            w.rt = t_realtime && rt_enabled();
+            w.prio = t_priority;
+            if (w.rt) {
+                w.ticket = s.rt_next++;
+                s.direct_rt.push_back(&w);
+            } else {
+                w.ticket = s.next++;
+                s.direct_norm.push_back(&w);
             }
+            w.cv.wait(l, [&] { return w.granted; });
         }
-        s.busy = true;
-        ++s.serving;
-        s.rt_streak = 0;
     } else {
-        const uint64_t ticket = s.next++;
-        s.cv.wait(l, [&] {
-            return !s.busy && s.serving == ticket && (s.rt_serving == s.rt_next || s.rt_streak >= kMaxRtBurst);
-        });
-        s.busy = true;
-        ++s.serving;
-        s.rt_streak = 0;
+        std::unique_lock<std::mutex> l(s.m);
+        contended = s.busy;
+        if (t_realtime && rt_enabled()) {
+            const uint64_t ticket = s.rt_next++;
+            s.cv.wait(l, [&] {
+                return !s.busy && s.rt_serving == ticket && (s.rt_streak < kMaxRtBurst || s.serving == s.next);
+            });
+            s.busy = true;
+            ++s.rt_serving;
+            s.rt_streak = (s.serving < s.next) ? (s.rt_streak + 1) : 0;
+        } else if (prio_enabled()) {
+            const uint64_t ticket = s.next++;
+            const int my_prio = t_priority;
+            s.prio_waiters.push_back({my_prio, ticket});
+            const auto is_best = [&] {
+                for (const auto& w : s.prio_waiters) {
+                    if (w.prio < my_prio || (w.prio == my_prio && w.ticket < ticket)) return false;
+                }
+                return true;
+            };
+            s.cv.wait(l, [&] {
+                return !s.busy && (s.rt_serving == s.rt_next || s.rt_streak >= kMaxRtBurst) && is_best();
+            });
+            for (auto it = s.prio_waiters.begin(); it != s.prio_waiters.end(); ++it) {
+                if (it->ticket == ticket) {
+                    s.prio_waiters.erase(it);
+                    break;
+                }
+            }
+            s.busy = true;
+            ++s.serving;
+            s.rt_streak = 0;
+        } else {
+            const uint64_t ticket = s.next++;
+            s.cv.wait(l, [&] {
+                return !s.busy && s.serving == ticket && (s.rt_serving == s.rt_next || s.rt_streak >= kMaxRtBurst);
+            });
+            s.busy = true;
+            ++s.serving;
+            s.rt_streak = 0;
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (timed && contended) {
+        const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_start).count();
+        if (waited > 0) {
+            n60_glock_times().wait_ns.fetch_add(static_cast<uint64_t>(waited), std::memory_order_relaxed);
+            n60_glock_times().waits.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     t_depth = depth;
-    t_since = std::chrono::steady_clock::now();
+    t_since = now;
 }
 inline void acquire() { acquire_n(1); }
 
 inline void release() {
     if (!enabled() || t_depth <= 0) return;
     if (--t_depth > 0) return;
+    if (n60_times_enabled()) {
+        const auto held_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_since).count();
+        if (held_ns > 0 && t_lock >= 0 && t_lock < 3) {
+            n60_glock_times().hold_ns[t_lock].fetch_add(static_cast<uint64_t>(held_ns), std::memory_order_relaxed);
+        }
+    }
     State& s = state();
+    if (n60_glock_direct_enabled()) {
+        constexpr uint32_t kMaxRtBurst = 4;
+        std::unique_lock<std::mutex> l(s.m);
+        DirectWaiter* next = nullptr;
+        if (!s.direct_rt.empty() && (s.rt_streak < kMaxRtBurst || s.direct_norm.empty())) {
+            next = s.direct_rt.front();
+            s.direct_rt.erase(s.direct_rt.begin());
+            ++s.rt_serving;
+            s.rt_streak = !s.direct_norm.empty() ? (s.rt_streak + 1) : 0;
+        } else if (!s.direct_norm.empty()) {
+            size_t best = 0;
+            if (prio_enabled()) {
+                for (size_t i = 1; i < s.direct_norm.size(); ++i) {
+                    const DirectWaiter* a = s.direct_norm[i];
+                    const DirectWaiter* b = s.direct_norm[best];
+                    if (a->prio < b->prio || (a->prio == b->prio && a->ticket < b->ticket)) best = i;
+                }
+            }
+            next = s.direct_norm[best];
+            s.direct_norm.erase(s.direct_norm.begin() + static_cast<std::ptrdiff_t>(best));
+            ++s.serving;
+            s.rt_streak = 0;
+        } else {
+            s.busy = false;
+            return;
+        }
+        // Keep s.busy = true (direct handoff) and notify while holding s.m so
+        // next cannot exit wait() / destroy its thread_local waiter before notify_one returns.
+        next->granted = true;
+        next->cv.notify_one();
+        l.unlock();
+        record_n60_direct(true);
+        return;
+    }
     {
         std::lock_guard<std::mutex> l(s.m);
         s.busy = false;

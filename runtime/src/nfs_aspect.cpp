@@ -330,7 +330,16 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
         // the game at 30 frames/s x 2 steps (seen after 2 minutes on an M1 Air). Rationed, a Mac whose CPU cannot
         // simulate 60 steps a second settles at 45 frames/s x 1.33 steps at full game speed (M1 Air, 2026-12-09:
         // 60 for the first ~2 minutes, then 45 with and without VSync), and goes back to 60 when it can.
+        static const bool n60_pace = [] {
+            const char* e = std::getenv("NFS_N60_PACE");
+            const bool on = e != nullptr && e[0] == '1';
+            if (on) {
+                std::fprintf(stderr, "nfs: n60_pace: NFS_N60_PACE=1 active (anti-spiral catchup: lag>=1.5 steps, refill 1/5)\n");
+            }
+            return on;
+        }();
         static double last = 0, lag = 0, tokens = 0;
+        static uint64_t pace_frames = 0, pace_granted = 0, pace_absorbed = 0;
         std::lock_guard<std::mutex> lock(cm);
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const double step = 1.0 / 60.0;
@@ -338,11 +347,31 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
         if (last > 0) {
             const double dt = now - last;
             lag = dt > 0.25 ? 0 : lag + dt - n * step;
-            tokens = std::min(1.0, tokens + 1.0 / 3.0);
-            if (lag >= step && n < cap && tokens >= 1.0) {
-                ++n;
-                lag -= step;
-                tokens -= 1.0;
+            if (n60_pace) {
+                ++pace_frames;
+                tokens = std::min(1.0, tokens + 1.0 / 5.0);
+                if (lag >= 1.5 * step && n < cap && tokens >= 1.0) {
+                    ++n;
+                    lag -= step;
+                    tokens -= 1.0;
+                    ++pace_granted;
+                } else if (lag >= step && n < cap) {
+                    ++pace_absorbed;
+                }
+                if (pace_frames >= 600) {
+                    std::fprintf(stderr, "nfs: n60_pace: true60 catchup granted=%llu absorbed=%llu frames=%llu\n",
+                                 static_cast<unsigned long long>(pace_granted),
+                                 static_cast<unsigned long long>(pace_absorbed),
+                                 static_cast<unsigned long long>(pace_frames));
+                    pace_frames = pace_granted = pace_absorbed = 0;
+                }
+            } else {
+                tokens = std::min(1.0, tokens + 1.0 / 3.0);
+                if (lag >= step && n < cap && tokens >= 1.0) {
+                    ++n;
+                    lag -= step;
+                    tokens -= 1.0;
+                }
             }
             lag = std::clamp(lag, -0.05, 0.1);
         }

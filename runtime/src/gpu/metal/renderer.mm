@@ -25,6 +25,7 @@
 // it depends on.
 
 #include "gpu/backend.h"
+#include "gpu/gpu.h"
 #include "gpu/latte.h"
 #include "gpu/replay_register_filter.h"
 #include "gpu/tiling.h"
@@ -33,6 +34,7 @@
 #include "latte/program.h"
 #include "latte/shader_abi.h"
 #include "latte/translate.h"
+#include "os/guest_lock.h"
 
 #include "cafe/layout.h"
 #include "cafe/runtime.h"
@@ -899,9 +901,10 @@ struct Texture {
     bool dirty = true;
     const Target* source = nullptr;
     float scale_x = 1, scale_y = 1;
-    id<MTLTexture> direct = nil; // a depth buffer sampled as is
-    id<MTLTexture> stack = nil;  // depth buffers that follow each other in memory, as one image
-    bool alias = false;          // `direct` is a render target sampled in place (no copy)
+    id<MTLTexture> direct = nil;      // a depth buffer sampled as is
+    id<MTLTexture> direct_root = nil; // root parent MTLTexture of `direct` (avoids per-draw parentTexture objc_msgSend)
+    id<MTLTexture> stack = nil;       // depth buffers that follow each other in memory, as one image
+    bool alias = false;               // `direct` is a render target sampled in place (no copy)
 };
 
 struct Shader {
@@ -1264,6 +1267,9 @@ public:
         if (gather30_) initGather30();
         if (depth_views_) initDepthViews();
         if (draw_cache_) std::fprintf(stderr, "nfs: draw_cache: NFS_DRAW_CACHE=1 active\n");
+        if (n60_present_) std::fprintf(stderr, "nfs: n60_present: NFS_N60_PRESENT=1 active\n");
+        if (n60_fast_draw_) std::fprintf(stderr, "nfs: n60_fast_draw: NFS_N60_FAST_DRAW=1 active\n");
+        if (n60_half_world_) std::fprintf(stderr, "nfs: n60_half_world: NFS_N60_HALF_WORLD=1 active\n");
         init_presentation();
         warm_shader_cache();
         draws_on_ = std::getenv("NFS_METAL_NO_DRAWS") == nullptr;
@@ -1306,6 +1312,7 @@ public:
         Target* t = color_target(buffer);
         if (t == nullptr) return;
         if (replaying_ && producer26(t)) return;
+        if (n60_skip_target(t)) { ++n60_half_clears_; return; }
         if (hidden_drc(t) || (t->cube_face && reuse_cube(t))) return;
         if (pass_uses(t)) end_pass("clear");
         t->pending_clear = true;
@@ -1323,6 +1330,7 @@ public:
         const bool d = (flags & 1) != 0, s = (flags & 2) != 0 && has_stencil(t->texture.pixelFormat);
         if (!d && !s) return;
         if (replaying_ && producer26(t)) return;
+        if (n60_skip_target(t)) { ++n60_half_clears_; return; }
         if (t->cube_depth && !t->shared_depth && reuse_cube(t)) return;
         if (trace_replay_frame()) trace_op("depth-clear", 0, t->address, flags);
         if (pass_uses(t)) end_pass();
@@ -1563,6 +1571,63 @@ public:
                 dc_tex_skipped_ = dc_tex_done_ = dc_const_skipped_ = dc_const_done_ = 0;
                 dc_shader_hits_ = dc_shader_misses_ = dc_pipe_hits_ = dc_pipe_misses_ = 0;
                 dc_dss_hits_ = dc_dss_misses_ = dc_bytes_saved_ = 0;
+            }
+            if (n60_present_) {
+                std::fprintf(stderr, "nfs: n60_present: queued=%llu dropped=%llu\n",
+                             static_cast<unsigned long long>(n60_present_queued_),
+                             static_cast<unsigned long long>(n60_present_dropped_));
+                n60_present_queued_ = n60_present_dropped_ = 0;
+            }
+            if (n60_fast_draw_) {
+                std::fprintf(stderr,
+                             "nfs: n60_fast_draw: tex_hits=%llu/%llu samp_hits=%llu/%llu tgt_hits=%llu/%llu "
+                             "dc_slots_skipped=%llu fast_idx=%llu\n",
+                             static_cast<unsigned long long>(n60_tex_hits_),
+                             static_cast<unsigned long long>(n60_tex_hits_ + n60_tex_misses_),
+                             static_cast<unsigned long long>(n60_samp_hits_),
+                             static_cast<unsigned long long>(n60_samp_hits_ + n60_samp_misses_),
+                             static_cast<unsigned long long>(n60_tgt_hits_),
+                             static_cast<unsigned long long>(n60_tgt_hits_ + n60_tgt_misses_),
+                             static_cast<unsigned long long>(n60_dc_slots_skipped_),
+                             static_cast<unsigned long long>(n60_fast_idx_));
+                n60_tex_hits_ = n60_tex_misses_ = n60_samp_hits_ = n60_samp_misses_ = 0;
+                n60_tgt_hits_ = n60_tgt_misses_ = n60_dc_slots_skipped_ = n60_fast_idx_ = 0;
+            }
+            if (n60_half_world_) {
+                std::fprintf(stderr, "nfs: n60_half_world: skipped_draws shadow=%llu probe=%llu skipped_clears=%llu\n",
+                             static_cast<unsigned long long>(n60_half_draws_[1]),
+                             static_cast<unsigned long long>(n60_half_draws_[2]),
+                             static_cast<unsigned long long>(n60_half_clears_));
+                n60_half_draws_[1] = n60_half_draws_[2] = n60_half_clears_ = 0;
+            }
+            if (n60_times_) {
+                auto& gt = gpu::n60_times();
+                auto& lt = os::glock::n60_glock_times();
+                const uint64_t exec_ns = gt.cp_exec_ns.exchange(0, std::memory_order_relaxed);
+                const uint64_t flush_ns = gt.cp_flush_ns.exchange(0, std::memory_order_relaxed);
+                const uint64_t idle_ns = gt.cp_idle_ns.exchange(0, std::memory_order_relaxed);
+                const uint64_t submits = gt.cp_submits.exchange(0, std::memory_order_relaxed);
+                const uint64_t flip_ns = gt.flip_wait_ns.exchange(0, std::memory_order_relaxed);
+                const uint64_t ts_ns = gt.gpu_ts_wait_ns.exchange(0, std::memory_order_relaxed);
+                const uint64_t vsync_ns = gt.vsync_wait_ns.exchange(0, std::memory_order_relaxed);
+                const uint64_t c12_ns = lt.hold_ns[0].exchange(0, std::memory_order_relaxed);
+                const uint64_t c0_ns = lt.hold_ns[1].exchange(0, std::memory_order_relaxed);
+                const uint64_t gwait_ns = lt.wait_ns.exchange(0, std::memory_order_relaxed);
+                const uint64_t draw_ns = n60_draw_ns_;
+                const uint64_t pres_ns = n60_present_ns_;
+                n60_draw_ns_ = n60_present_ns_ = 0;
+                const double to_ms = 1e-6 / n;
+                const double wall_ms = (t - window_start_) * 1000.0 / n;
+                const double fps_w = frames_ / (t - window_start_);
+                const double pm4_ms = exec_ns > draw_ns + pres_ns ? (exec_ns - draw_ns - pres_ns) * to_ms : 0.0;
+                const double cp_ms = (exec_ns + flush_ns) * to_ms;
+                std::fprintf(stderr,
+                             "nfs: n60_times: wall=%.2f ms (%.1f fps) | logic c12=%.2f c0=%.2f | "
+                             "cp=%.2f (pm4=%.2f encode=%.2f flush=%.2f present=%.2f idle=%.2f submits=%.1f) | "
+                             "wait flip=%.2f gpu_ts=%.2f vsync=%.2f glock=%.2f\n",
+                             wall_ms, fps_w, c12_ns * to_ms, c0_ns * to_ms, cp_ms, pm4_ms, draw_ns * to_ms,
+                             flush_ns * to_ms, pres_ns * to_ms, idle_ns * to_ms, submits / n,
+                             flip_ns * to_ms, ts_ns * to_ms, vsync_ns * to_ms, gwait_ns * to_ms);
             }
             if (interp_requested_) {
                 std::fprintf(stderr, "ttt2: GPU: native present queued %llu real, %llu generated in %.1f s\n",
@@ -2270,6 +2335,7 @@ private:
         }
         targets_.push_back(std::move(t));
         targets_by_addr_[address].push_back(targets_.back().get());
+        ++target_epoch_;
         return targets_.back().get();
     }
 
@@ -2402,6 +2468,63 @@ private:
     const bool shadow_atlas_on_ = !option("NFS_METAL_NO_SHADOW_ATLAS"); // (Codex patch 3: -0.3 ms, pixel-clean)
     const bool depth_views_ = option("NFS_DEPTH_VIEWS");
     const bool draw_cache_ = option("NFS_DRAW_CACHE");
+    const bool n60_times_ = gpu::n60_times_enabled();
+    const bool n60_present_ = option("NFS_N60_PRESENT");
+    const bool n60_fast_draw_ = option("NFS_N60_FAST_DRAW");
+    const bool n60_half_world_ = option("NFS_N60_HALF_WORLD");
+    uint64_t target_epoch_ = 0;
+    uint64_t n60_draw_ns_ = 0, n60_present_ns_ = 0;
+    uint64_t n60_present_queued_ = 0, n60_present_dropped_ = 0;
+    uint64_t n60_tex_hits_ = 0, n60_tex_misses_ = 0;
+    uint64_t n60_samp_hits_ = 0, n60_samp_misses_ = 0;
+    uint64_t n60_tgt_hits_ = 0, n60_tgt_misses_ = 0;
+    uint64_t n60_dc_slots_skipped_ = 0, n60_fast_idx_ = 0;
+    uint64_t n60_half_draws_[3]{}, n60_half_clears_ = 0;
+    struct N60ColorTargetMru {
+        uint64_t epoch = UINT64_MAX;
+        uint32_t base = 0, size = 0, info = 0, slice = 0, base_reg = 0;
+        Target* target = nullptr;
+    } n60_ct_mru_[8]{};
+    struct N60DepthTargetMru {
+        uint64_t epoch = UINT64_MAX;
+        uint32_t base = 0, size = 0, info = 0;
+        Target* target = nullptr;
+    } n60_dt_mru_{};
+    struct N60TexSlotMru {
+        uint64_t target_epoch = UINT64_MAX;
+        uint32_t words[7]{};
+        Texture* tex = nullptr;
+    } n60_tex_mru_[2][abi::kTextureSlots]{};
+    struct N60SampSlotMru {
+        uint32_t words[3]{};
+        bool compare = false;
+        id<MTLSamplerState> state = nil;
+    } n60_samp_mru_[2][abi::kTextureSlots]{};
+    unsigned n60_half_target(const Target* t) const {
+        if (!n60_half_world_ || replay60_ || !t) return 0;
+        const uint32_t a = t->address;
+        if (t->depth && t->pitch == 1024 && t->height == 1024 && (t->format & 63) == 5 &&
+            (a == 0xf4720000 || a == 0xf4920000)) {
+            return 1;
+        }
+        if (t->pitch == 256 && t->height == 256) {
+            if (t->depth) return a == 0xf5f6c000 ? 2 : 0;
+            if (a >= 0xf5cc0000 && a <= 0xf5e00000 && !(a & 0x3ffff)) return 2;
+        }
+        return 0;
+    }
+    bool n60_skip_target(const Target* t) const {
+        if (!n60_half_target(t)) return false;
+        return (frame_number_ & 1) != 0 && t->ever_drawn && t->written > t->overwritten && !t->pending_clear;
+    }
+    unsigned n60_skip_pass(const std::array<Target*, 8>& colors, uint32_t color_count, const Target* depth) const {
+        if (!n60_half_world_ || replay60_ || !(frame_number_ & 1)) return 0;
+        if (color_count > 1) return 0;
+        if (color_count == 0) return n60_skip_target(depth) ? n60_half_target(depth) : 0;
+        if (!colors[0]) return 0;
+        if (depth && depth->address != 0xf58e0000 && depth->address != 0xf5f6c000) return 0;
+        return n60_skip_target(colors[0]) ? n60_half_target(colors[0]) : 0;
+    }
     // Per-pass real-frame draw cache (NFS_DRAW_CACHE=1): cleared on end_pass().
     std::array<id<MTLTexture>, abi::kTextureSlots> bound_vs_tex_{}, bound_ps_tex_{};
     std::array<id<MTLSamplerState>, abi::kTextureSlots> bound_vs_samp_{}, bound_ps_samp_{};
@@ -2809,6 +2932,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             if (v != nil) {
                 flush_clear(src);
                 t.direct = v;
+                t.direct_root = src->texture;
                 t.alias = true;
                 t.source = src;
                 t.scale_x = sx;
@@ -2832,6 +2956,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         if (t.alias) {
             t.alias = false;
             t.direct = nil;
+            t.direct_root = nil;
             t.loaded = 0;
         }
         if (t.scale_x != sx || t.scale_y != sy || t.texture == nil) create_texture_image(t, sx, sy);
@@ -3019,6 +3144,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         // heuristic uses events_ as a clock, so a read-only hit must not advance it.
         if (t.alias && t.direct == v && t.source == bands[0] && t.loaded >= newest) return true;
         t.direct = v;
+        t.direct_root = shadow_atlas_;
         t.alias = true;
         t.source = bands[0];
         t.scale_x = t.scale_y = 1;
@@ -3097,6 +3223,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                         }
                         if (t.alias && t.direct == v && t.source == src && t.loaded >= newest) return;
                         t.direct = v;
+                        t.direct_root = src->texture;
                         t.alias = true;
                         t.source = src;
                         t.scale_x = src->scale_x;
@@ -3109,12 +3236,14 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 if (t.alias) {
                     t.alias = false;
                     t.direct = nil;
+                    t.direct_root = nil;
                     t.loaded = 0;
                 }
                 if (t.source == src && t.loaded >= newest && t.direct == nil) return;
                 if (depth_views_) ++depth_views_fallback_;
                 if (t.direct != nil || t.scale_x != src->scale_x || t.scale_y != src->scale_y || t.texture == nil) {
                     t.direct = nil;
+                    t.direct_root = nil;
                     create_texture_image(t, src->scale_x, src->scale_y);
                 }
                 t.source = src;
@@ -3263,6 +3392,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                           destinationOrigin:MTLOriginMake(0, 0, 0)];
                 }
                 t.direct = t.stack;
+                t.direct_root = nil;
                 t.source = src;
                 t.scale_x = src->scale_x;
                 t.scale_y = src->scale_y;
@@ -3278,6 +3408,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         }
         if ((t.direct != nil && !t.alias) || (t.source != nullptr && t.source->depth)) { // (a depth buffer before)
             t.direct = nil;
+            t.direct_root = nil;
             t.source = nullptr;
             t.dirty = true;
             t.scale_x = t.scale_y = 1;
@@ -3287,6 +3418,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         if (t.alias) { // (a target before: the texture's own image again, from memory)
             t.alias = false;
             t.direct = nil;
+            t.direct_root = nil;
             t.source = nullptr;
             t.dirty = true;
             t.hash = 0;
@@ -7159,7 +7291,7 @@ private:
         const bool sync = interp_requested_ || !vsync || *vsync != '0';
         layer_.displaySyncEnabled = sync && !std::getenv("NFS_METAL_NO_VSYNC");
         std::fprintf(stderr, "ttt2: gpu: Metal display sync %s\n", layer_.displaySyncEnabled ? "on" : "off");
-        if (async24_ || stats23_ || (interp_requested_ && present_option("NFS_METALFX_INTERP_TRACE"))) shown_ = std::make_shared<Shown>();
+        if (async24_ || stats23_ || n60_present_ || (interp_requested_ && present_option("NFS_METALFX_INTERP_TRACE"))) shown_ = std::make_shared<Shown>();
         NSError* error = nil;
         id<MTLLibrary> lib = [device_ newLibraryWithSource:[NSString stringWithUTF8String:kPresentSource]
                                                    options:nil
@@ -7887,13 +8019,14 @@ private:
 
     bool present_threaded(double dt, uint64_t after) {
         static const bool on = std::getenv("NFS_METAL_PRESENT_THREAD") != nullptr;
-        if ((!on && !budget23_ && !async24_) || !(interp_requested_ || replay60_)) return false; // (NFS_REPLAY60: its image as the extra one)
+        const bool n60_only = n60_present_ && !(interp_requested_ || replay60_);
+        if (!n60_only && ((!on && !budget23_ && !async24_) || !(interp_requested_ || replay60_))) return false; // (NFS_REPLAY60: its image as the extra one)
         if (!present_thread_.joinable()) present_thread_ = std::thread([this] { present_loop(); });
         // A free slot: wait a little for the presenter, else drop this frame (the title must not stall).
         int i = -1;
         {
             std::unique_lock lock(present_mutex_);
-            if (!budget23_ && !async24_) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
+            if (!budget23_ && !async24_ && !n60_only) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                 for (auto& s : slots_) if (!s.busy) return true;
                 return false;
             });
@@ -7903,15 +8036,17 @@ private:
             }
             // Only discard slots still in the deque. A dequeued slot
             // belongs to the presenter until its last GPU read completes.
-            if (budget23_ && i < 0 && !ready_slots_.empty()) {
+            if ((budget23_ || n60_only) && i < 0 && !ready_slots_.empty()) {
                 i = ready_slots_.front();
                 ready_slots_.pop_front();
                 ++present_dropped_;
+                if (n60_only) ++n60_present_dropped_;
             }
             if (i >= 0) slots_[i].busy = true;
         }
         if (i < 0) {
             ++present_dropped_;
+            if (n60_only) ++n60_present_dropped_;
             flush();
             return true;
         }
@@ -7923,7 +8058,7 @@ private:
         if (replay60_) {
             if (replay_scan_valid_) extra = display_values(replay_scan_, replay_values_);
             replay_scan_valid_ = false;
-        } else {
+        } else if (!n60_only) {
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
             if (@available(macOS 26.0, *)) {
                 if (scan_[0]) extra = interpolate<NfsCameraSnapshot>(display_values(scan_[0], tv_values_), after, dt);
@@ -7934,6 +8069,7 @@ private:
         if (extra) slot.extra = slot_copy(upscale(extra, w, h), slot.extra);
         else if (!budget23_ && !async24_) slot.extra = nil;
         slot.hasExtra = extra != nil && slot.extra != nil;
+        if (n60_only) slot.ticket24.reset();
         __strong id<MTLTexture>& real_keep = slot.real;
         id<MTLTexture> realInput = display_values(scan_[0], tv_values_);
         const bool direct = async24_ && directReal28_;
@@ -7961,6 +8097,7 @@ private:
             if (scaled) ++report24_.realFX;
             if (send24_) slot.hasExtra = submit24(slot, realOutput, scaled);
         }
+        if (n60_only) ++n60_present_queued_;
         {
             std::lock_guard lock(present_mutex_);
             ready_slots_.push_back(i);
@@ -7969,6 +8106,17 @@ private:
     }
 
     void present() {
+        struct PresentTimer {
+            uint64_t* dst;
+            double t0;
+            PresentTimer(bool on, uint64_t* out) : dst(on ? out : nullptr), t0(on ? now_seconds() : 0.0) {}
+            ~PresentTimer() {
+                if (dst) {
+                    const double dt = now_seconds() - t0;
+                    if (dt > 0) *dst += static_cast<uint64_t>(dt * 1e9);
+                }
+            }
+        } n60_present_timer(n60_times_, &n60_present_ns_);
         const double now = now_seconds(), dt = now - last_swap_time_;
         last_swap_time_ = now;
         if (dt > 0.005 && dt < 0.2) measured_period_ = 0.9 * measured_period_ + 0.1 * dt;
@@ -8406,6 +8554,17 @@ private:
 // ------------------------------------------------------------------- draws (gpu/vulkan/draw.cpp's draw())
 
 void Renderer::draw(const Registers& regs, const Draw& d) {
+    struct DrawTimer {
+        uint64_t* dst;
+        double t0;
+        DrawTimer(bool on, uint64_t* out) : dst(on ? out : nullptr), t0(on ? now_seconds() : 0.0) {}
+        ~DrawTimer() {
+            if (dst) {
+                const double dt = now_seconds() - t0;
+                if (dt > 0) *dst += static_cast<uint64_t>(dt * 1e9);
+            }
+        }
+    } n60_draw_timer(n60_times_, &n60_draw_ns_);
     ++draws_;
     if (!draws_on_) return;
     const auto r = [&](uint32_t address) { return regs[address]; };
@@ -8446,16 +8605,50 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         if (((target_mask >> (4 * t)) & 0xF) == 0 || ((info >> 2) & 0x3F) == 0 || base == 0) continue;
         const uint32_t size = r(reg::CB_COLOR0_SIZE + t * 4);
         const uint32_t slice = r(reg::CB_COLOR0_VIEW + t * 4) & 0x7FF;
-        colors[t] = color_target(vk::slice_base(base, size, info, slice), size, info);
+        if (n60_fast_draw_) {
+            auto& m = n60_ct_mru_[t];
+            if (m.target != nullptr && m.epoch == target_epoch_ && m.base == base && m.size == size &&
+                m.info == info && m.slice == slice) {
+                m.target->base_reg = m.base_reg;
+                colors[t] = m.target;
+                ++n60_tgt_hits_;
+            } else {
+                ++n60_tgt_misses_;
+                const uint32_t breg = vk::slice_base(base, size, info, slice);
+                colors[t] = color_target(breg, size, info);
+                m = {target_epoch_, base, size, info, slice, breg, colors[t]};
+            }
+        } else {
+            colors[t] = color_target(vk::slice_base(base, size, info, slice), size, info);
+        }
         if (colors[t]) color_count = t + 1;
     }
     const uint32_t depth_control = r(reg::DB_DEPTH_CONTROL);
     Target* depth = nullptr;
     if ((depth_control & 7) != 0 && (r(reg::DB_DEPTH_INFO) & 7) != 0 && r(reg::DB_DEPTH_BASE) != 0) {
-        depth = depth_target(r(reg::DB_DEPTH_BASE), r(reg::DB_DEPTH_SIZE), r(reg::DB_DEPTH_INFO));
+        const uint32_t db = r(reg::DB_DEPTH_BASE), ds = r(reg::DB_DEPTH_SIZE), di = r(reg::DB_DEPTH_INFO);
+        if (n60_fast_draw_) {
+            if (n60_dt_mru_.target != nullptr && n60_dt_mru_.epoch == target_epoch_ && n60_dt_mru_.base == db &&
+                n60_dt_mru_.size == ds && n60_dt_mru_.info == di) {
+                depth = n60_dt_mru_.target;
+                ++n60_tgt_hits_;
+            } else {
+                ++n60_tgt_misses_;
+                depth = depth_target(db, ds, di);
+                n60_dt_mru_ = {target_epoch_, db, ds, di, depth};
+            }
+        } else {
+            depth = depth_target(db, ds, di);
+        }
     }
     const bool rasterizer_discard = (r(reg::PA_CL_CLIP_CNTL) >> 22) & 1;
     const bool stream_out = r(reg::VGT_STRMOUT_EN) & 1;
+    if (!stream_out && n60_half_world_) {
+        if (const unsigned kind = n60_skip_pass(colors, color_count, depth)) {
+            ++n60_half_draws_[kind];
+            return;
+        }
+    }
     if (stream_out && trace_replay_frame()) {
         for (uint32_t i = 0; i < 4; ++i) {
             const uint32_t base = r(reg::VGT_STRMOUT_BUFFER_BASE_0 + i * 16) << 8;
@@ -8569,22 +8762,71 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         id<MTLSamplerState> sampler;
         bool scaled;
         const Target* alias = nullptr;
+        id<MTLTexture> root = nil;
     };
     Bound vs_textures[abi::kTextureSlots]{}, ps_textures[abi::kTextureSlots]{};
     bool samples_target = false; // a texture whose content came from a render target
-    const auto bind_textures = [&](const Shader* s, uint32_t resource_base, uint32_t sampler_base, uint32_t border_base,
-                                   Bound* out) {
-        for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
-            if (!(s->info.texture_mask & (1u << slot))) continue;
+    const auto bind_textures = [&](const Shader* s, uint32_t stage_idx, uint32_t resource_base, uint32_t sampler_base,
+                                   uint32_t border_base, Bound* out) {
+        uint32_t mask = s->info.texture_mask & ((1u << abi::kTextureSlots) - 1u);
+        while (mask != 0) {
+            const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(mask));
+            mask &= mask - 1;
             uint32_t words[7];
             for (int i = 0; i < 7; ++i) words[i] = r(kResourceBase + ((resource_base + slot) * resource::kWords + i) * 4);
             uint32_t sampler_words[3];
             for (int i = 0; i < 3; ++i) sampler_words[i] = r(kSamplerBase + ((sampler_base + slot) * sampler::kWords + i) * 4);
-            float border[4];
-            for (int i = 0; i < 4; ++i) border[i] = std::bit_cast<float>(r(border_base + slot * 16 + i * 4));
+            float border[4]{};
+            if (!n60_fast_draw_) {
+                for (int i = 0; i < 4; ++i) border[i] = std::bit_cast<float>(r(border_base + slot * 16 + i * 4));
+            }
             const bool compare = (s->info.shadow_mask >> slot) & 1;
             const bool valid = (words[6] >> 30) == (resource::kTypeValidTexture >> 30);
-            const Texture* t = valid ? texture(words) : nullptr;
+            const Texture* t = nullptr;
+            if (valid) {
+                if (n60_fast_draw_) {
+                    auto& tm = n60_tex_mru_[stage_idx][slot];
+                    if (tm.tex != nullptr && tm.target_epoch == target_epoch_ && !tm.tex->dirty &&
+                        tm.tex->source == nullptr && std::memcmp(tm.words, words, sizeof(words)) == 0) {
+                        tm.tex->used_cb = submitted_ + 1;
+                        t = tm.tex;
+                        ++n60_tex_hits_;
+                    } else {
+                        ++n60_tex_misses_;
+                        Texture* resolved = texture(words);
+                        t = resolved;
+                        if (resolved != nullptr && resolved->source == nullptr && !resolved->dirty &&
+                            targets_by_addr_.find(resolved->level_address[0]) == targets_by_addr_.end()) {
+                            tm.target_epoch = target_epoch_;
+                            std::memcpy(tm.words, words, sizeof(words));
+                            tm.tex = resolved;
+                        } else {
+                            tm.tex = nullptr;
+                        }
+                    }
+                } else {
+                    t = texture(words);
+                }
+            }
+            auto get_sampler = [&]() -> id<MTLSamplerState> {
+                if (n60_fast_draw_) {
+                    auto& sm = n60_samp_mru_[stage_idx][slot];
+                    if (sm.state != nil && sm.compare == compare && sm.words[0] == sampler_words[0] &&
+                        sm.words[1] == sampler_words[1] && sm.words[2] == sampler_words[2]) {
+                        ++n60_samp_hits_;
+                        return sm.state;
+                    }
+                    ++n60_samp_misses_;
+                    id<MTLSamplerState> st = sampler(sampler_words, border, compare);
+                    sm.words[0] = sampler_words[0];
+                    sm.words[1] = sampler_words[1];
+                    sm.words[2] = sampler_words[2];
+                    sm.compare = compare;
+                    sm.state = st;
+                    return st;
+                }
+                return sampler(sampler_words, border, compare);
+            };
             if (trace_replay_frame() && t && t->source) {
                 std::fprintf(stderr, "r60read %s %s=%016llx slot=%u src=%08x written=%llu loaded=%llu rt=%08x z=%08x ztest=%u count=%u\n",
                              replaying_ ? "replay" : "real", resource_base == resource::kVsTexture ? "vs" : "ps",
@@ -8607,7 +8849,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 }
             }
             if (t == nullptr || t->view == nil) {
-                out[slot] = {null_texture(), sampler(sampler_words, border, compare), false};
+                out[slot] = {null_texture(), get_sampler(), false, nullptr, nil};
                 continue;
             }
             samples_target = samples_target || t->source != nullptr;
@@ -8617,8 +8859,9 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 if (only_cube) t->source->cube_depth = true;
                 else t->source->shared_depth = true;
             }
-            out[slot] = {t->direct != nil ? t->direct : raw ? t->texture : t->view, sampler(sampler_words, border, compare),
-                         t->scale_x != 1.0f || t->scale_y != 1.0f, t->alias ? t->source : nullptr};
+            out[slot] = {t->direct != nil ? t->direct : raw ? t->texture : t->view, get_sampler(),
+                         t->scale_x != 1.0f || t->scale_y != 1.0f, t->alias ? t->source : nullptr,
+                         t->direct != nil ? t->direct_root : nil};
         }
     };
     const bool stencil_backface = (depth_control >> 7) & 1;
@@ -8628,8 +8871,8 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     std::copy(colors.begin(), colors.end(), draw_colors_.begin());
     draw_depth_ = depth;
     draw_depth_writes_ = draw_writes_depth;
-    bind_textures(vs, resource::kVsTexture, sampler::kVs, reg::TD_VS_SAMPLER_BORDER0_RED, vs_textures);
-    bind_textures(ps, resource::kPsTexture, sampler::kPs, reg::TD_PS_SAMPLER_BORDER0_RED, ps_textures);
+    bind_textures(vs, 0, resource::kVsTexture, sampler::kVs, reg::TD_VS_SAMPLER_BORDER0_RED, vs_textures);
+    bind_textures(ps, 1, resource::kPsTexture, sampler::kPs, reg::TD_PS_SAMPLER_BORDER0_RED, ps_textures);
     draw_colors_.fill(nullptr);
     draw_depth_ = nullptr;
     draw_depth_writes_ = false;
@@ -8697,6 +8940,16 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     const Attachments logical{colors, depth};
     const auto samples_depth_target = [&](const Target* d) {
         if (!d) return false;
+        if (n60_fast_draw_) {
+            const id<MTLTexture> dt = d->texture;
+            for (uint32_t m = vs->info.texture_mask & ((1u << abi::kTextureSlots) - 1u); m; m &= m - 1) {
+                if (vs_textures[__builtin_ctz(m)].root == dt) return true;
+            }
+            for (uint32_t m = ps->info.texture_mask & ((1u << abi::kTextureSlots) - 1u); m; m &= m - 1) {
+                if (ps_textures[__builtin_ctz(m)].root == dt) return true;
+            }
+            return false;
+        }
         for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
             for (const Bound* b : {&vs_textures[slot], &ps_textures[slot]}) {
                 id<MTLTexture> base = b->texture;
@@ -8708,6 +8961,23 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         return false;
     };
     const auto samples_attachment = [&](const Attachments& layout, bool allow_ro_depth) {
+        if (n60_fast_draw_) {
+            const auto check_root = [&](id<MTLTexture> base) {
+                if (base == nil) return false;
+                for (const Target* a : layout.colors) if (a && a->texture == base) return true;
+                if (layout.depth && layout.depth->texture == base) {
+                    if (!allow_ro_depth || pass_depth_written_ || draw_writes_depth) return true;
+                }
+                return false;
+            };
+            for (uint32_t m = vs->info.texture_mask & ((1u << abi::kTextureSlots) - 1u); m; m &= m - 1) {
+                if (check_root(vs_textures[__builtin_ctz(m)].root)) return true;
+            }
+            for (uint32_t m = ps->info.texture_mask & ((1u << abi::kTextureSlots) - 1u); m; m &= m - 1) {
+                if (check_root(ps_textures[__builtin_ctz(m)].root)) return true;
+            }
+            return false;
+        }
         for (uint32_t slot = 0; slot < abi::kTextureSlots; ++slot) {
             for (const Bound* b : {&vs_textures[slot], &ps_textures[slot]}) {
                 id<MTLTexture> base = b->texture;
@@ -8778,21 +9048,60 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
 
     // Per-draw constants.
     abi::DrawConstants dc{};
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_VS_0 + i * 4)) {
-            dc.vs_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_VS_0 + i * 4) << 8, 16);
+    const auto buffer_at = [&](uint32_t slot) {
+        const uint32_t base = kResourceBase + slot * resource::kWords * 4;
+        if ((r(base + 24) >> 30) != (resource::kTypeValidBuffer >> 30)) return abi::Buffer{};
+        return buffer_descriptor(r(base), r(base + 4) + 1, (r(base + 8) >> 8) & 0x7FF);
+    };
+    if (n60_fast_draw_) {
+        uint32_t active_slots = 0;
+        for (uint32_t m = vs->info.constant_bank_mask & 0xFFFFu; m; m &= m - 1) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            ++active_slots;
+            if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_VS_0 + i * 4)) {
+                dc.vs_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_VS_0 + i * 4) << 8, 16);
+            }
         }
-        if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_PS_0 + i * 4)) {
-            dc.ps_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_PS_0 + i * 4) << 8, 16);
+        if (!rasterizer_discard) {
+            for (uint32_t m = ps->info.constant_bank_mask & 0xFFFFu; m; m &= m - 1) {
+                const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+                ++active_slots;
+                if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_PS_0 + i * 4)) {
+                    dc.ps_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_PS_0 + i * 4) << 8, 16);
+                }
+            }
         }
-        const auto buffer = [&](uint32_t slot) {
-            const uint32_t base = kResourceBase + slot * resource::kWords * 4;
-            if ((r(base + 24) >> 30) != (resource::kTypeValidBuffer >> 30)) return abi::Buffer{};
-            return buffer_descriptor(r(base), r(base + 4) + 1, (r(base + 8) >> 8) & 0x7FF);
-        };
-        dc.vs_buf[i] = buffer(resource::kVsBuffer + i);
-        dc.ps_buf[i] = buffer(resource::kPsBuffer + i);
-        dc.vb[i] = buffer(resource::kVsAttrib + i);
+        for (uint32_t m = vs->info.buffer_mask & 0xFFFFu; m; m &= m - 1) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            ++active_slots;
+            dc.vs_buf[i] = buffer_at(resource::kVsBuffer + i);
+        }
+        if (!rasterizer_discard) {
+            for (uint32_t m = ps->info.buffer_mask & 0xFFFFu; m; m &= m - 1) {
+                const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+                ++active_slots;
+                dc.ps_buf[i] = buffer_at(resource::kPsBuffer + i);
+            }
+        }
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (vs->info.vb_extent[i] != 0 || (i == 0 && replay_blend_)) {
+                ++active_slots;
+                dc.vb[i] = buffer_at(resource::kVsAttrib + i);
+            }
+        }
+        if (active_slots < 80) n60_dc_slots_skipped_ += 80 - active_slots;
+    } else {
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_VS_0 + i * 4)) {
+                dc.vs_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_VS_0 + i * 4) << 8, 16);
+            }
+            if (const uint32_t a = r(reg::SQ_ALU_CONST_CACHE_PS_0 + i * 4)) {
+                dc.ps_cb[i] = buffer_descriptor(a << 8, r(reg::SQ_ALU_CONST_BUFFER_SIZE_PS_0 + i * 4) << 8, 16);
+            }
+            dc.vs_buf[i] = buffer_at(resource::kVsBuffer + i);
+            dc.ps_buf[i] = buffer_at(resource::kPsBuffer + i);
+            dc.vb[i] = buffer_at(resource::kVsAttrib + i);
+        }
     }
     if (stream_out) {
         for (uint32_t i = 0; i < 4; ++i) {
@@ -8937,7 +9246,39 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         uint32_t* out = reinterpret_cast<uint32_t*>(upload(size_t{index_count} * 4, 4, index_buffer, index_offset));
         switch (convert) {
         case Convert::kNone:
-            for (uint32_t i = 0; i < index_count; ++i) out[i] = index(i);
+            if (n60_fast_draw_ && d.source == Draw::kIndexBuffer && source != nullptr && !wide && swap != 0) {
+                if (!restart) {
+                    for (uint32_t i = 0; i < index_count; ++i) {
+                        uint16_t h;
+                        std::memcpy(&h, source + i * 2, 2);
+                        out[i] = static_cast<uint16_t>((h >> 8) | (h << 8));
+                    }
+                } else {
+                    for (uint32_t i = 0; i < index_count; ++i) {
+                        uint16_t h;
+                        std::memcpy(&h, source + i * 2, 2);
+                        const uint32_t v = static_cast<uint16_t>((h >> 8) | (h << 8));
+                        out[i] = v == restart_index ? 0xFFFFFFFFu : v;
+                    }
+                }
+                ++n60_fast_idx_;
+            } else if (n60_fast_draw_ && d.source == Draw::kIndexBuffer && source != nullptr && !wide && swap == 0 && !restart) {
+                for (uint32_t i = 0; i < index_count; ++i) {
+                    uint16_t h;
+                    std::memcpy(&h, source + i * 2, 2);
+                    out[i] = h;
+                }
+                ++n60_fast_idx_;
+            } else if (n60_fast_draw_ && d.source == Draw::kIndexBuffer && source != nullptr && wide && swap == 2 && !restart) {
+                for (uint32_t i = 0; i < index_count; ++i) {
+                    uint32_t v;
+                    std::memcpy(&v, source + i * 4, 4);
+                    out[i] = __builtin_bswap32(v);
+                }
+                ++n60_fast_idx_;
+            } else {
+                for (uint32_t i = 0; i < index_count; ++i) out[i] = index(i);
+            }
             break;
         case Convert::kQuads:
             if (kind4 != Sprites4::None && !dense4) {
