@@ -40,6 +40,7 @@
 #include "gx2/types.h"
 #include "host/display_settings.h"
 #include "host/window.h"
+#include "host/thread_name.h"
 #include "nfs_aspect.h"
 #include "nfs_graphics.h"
 
@@ -929,6 +930,7 @@ public:
                              "surface copies, shadows or write-backs yet)\n",
                      device_.name.UTF8String, scaled(1280, scale_x_), scaled(720, scale_y_));
         window_start_ = now_seconds();
+        sampleProcessCpu(window_start_, true);
         if (async24_) reset24();
         if (async24_) streamEvent24_ = [device_ newEvent];
         if (option23("NFS_REPLAY60_ASYNC") == 1) {
@@ -1178,6 +1180,7 @@ public:
         ++frame_number_;
         const double t = now_seconds();
         if (t - window_start_ >= 10.0) {
+            sampleProcessCpu(t, false);
             const double n = std::max<uint64_t>(frames_, 1);
             if (std::getenv("NFS_METAL_PASS_STATS"))
                 std::fprintf(stderr, "ttt2: gpu: skipped %.1f cube and %.1f DRC draws/frame, %llu native shader warm hits total\n",
@@ -1607,6 +1610,7 @@ private:
         bool blit = false;
     };
     uint64_t time_frame_req_ = UINT64_MAX;
+    uint64_t pass_time_at_ = UINT64_MAX;
     id<MTLCounterSampleBuffer> time_buffer_ = nil;
     std::vector<TimedPass> timed_;
     uint64_t time_frame_ = 0;
@@ -4219,6 +4223,16 @@ private:
         auto job = std::make_shared<Index23>();
         job->frame = f->frame;
         index23_ = job;
+        static const bool utility = option23("NFS_REPLAY60_INDEX_UTILITY") == 1;
+        if (utility) {
+            // Optional precomputation only. If the result is late, the CP builds locally.
+            auto work = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,
+                QOS_CLASS_UTILITY, 0, ^{ indexFrame23(*f, *job); });
+            if (work) {
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), work);
+                return;
+            }
+        }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
             indexFrame23(*f, *job);
         });
@@ -5951,6 +5965,7 @@ private:
         Job24 next;
         bool stopping = false;
         void run() {
+            CpuScope cpuScope("nfs replay");
 #if __has_include(<MetalFX/MetalFX.h>)
             Spatial28 spatial;
 #endif
@@ -6602,6 +6617,7 @@ private:
     }
 
     void present_loop() {
+        CpuScope cpuScope("nfs present");
         for (;;) {
             int i;
             {
@@ -7170,6 +7186,43 @@ private:
     }
     double frame_seconds_ = 1.0 / 30;
 
+    static bool reportCpu() {
+        static const bool enabled = option23("NFS_METAL_CPU_REPORT") == 1;
+        return enabled;
+    }
+    struct CpuScope {
+        explicit CpuScope(const char* name) {
+            if (reportCpu()) {
+                cafe_set_thread_name(name);
+                track_thread_cpu(name);
+            }
+        }
+        ~CpuScope() { if (reportCpu()) untrack_thread_cpu(); }
+    };
+    double priorProcessCpu_ = -1, priorWallCpu_ = 0;
+    void sampleProcessCpu(double now, bool prime) {
+        if (!reportCpu()) return;
+        timespec ts{};
+        const double used = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0
+                          ? double(ts.tv_sec) + 1e-9 * ts.tv_nsec : -1.;
+        const double elapsed = now - priorWallCpu_;
+        const double cores = elapsed > 0 && priorProcessCpu_ >= 0 && used >= priorProcessCpu_
+                           ? (used - priorProcessCpu_) / elapsed : -1.;
+        priorWallCpu_ = now;
+        priorProcessCpu_ = used;
+        const auto threads = thread_cpu_report();
+        if (prime) {
+            const char* split = std::getenv("NFS_LOCK_SPLIT");
+            const char* lock = std::getenv("NFS_GUEST_LOCK");
+            std::fprintf(stderr, "nfs: cpu config lock=%s split=%s async=%d index=%d utility-request=%d\n",
+                         lock ? lock : "default", split ? split : "g100(default)", int(async24_),
+                         int(thread23_), int(thread23_ && option23("NFS_REPLAY60_INDEX_UTILITY")==1));
+            return;
+        }
+        // CPU seconds per wall second. The thread breakdown is a subset of the process.
+        std::fprintf(stderr, "nfs: cpu seconds=%.3f process-cores=%.3f tracked %s\n",
+                     elapsed, cores, threads.c_str());
+    }
     double window_start_ = 0;
     uint64_t frames_ = 0, draws_ = 0, skipped_ = 0, clears_ = 0, copies_ = 0, passes_ = 0, dma_clears_ = 0;
     std::atomic<double> gpu_busy_seconds_{0.0};
@@ -7766,8 +7819,13 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         rp.renderTargetWidth = width;
         rp.renderTargetHeight = use_band ? shadow_atlas_.height : height;
         if (!color_count && !depth) rp.defaultRasterSampleCount = 1;
-        if (static const uint64_t when = std::getenv("NFS_METAL_PASS_TIME") ? std::strtoull(std::getenv("NFS_METAL_PASS_TIME"), nullptr, 10) : 0;
-            when != 0) {
+        // NFS_METAL_PASS_TIME_EVERY=N (Task 30a): time one real frame every N frames (first at frame 600, or at
+        // NFS_METAL_PASS_TIME if given). The tape of a timed frame is dropped, so one in-between frame per N is a copy.
+        static const uint64_t every30 = std::getenv("NFS_METAL_PASS_TIME_EVERY") ? std::strtoull(std::getenv("NFS_METAL_PASS_TIME_EVERY"), nullptr, 10) : 0;
+        if (pass_time_at_ == UINT64_MAX)
+            pass_time_at_ = std::getenv("NFS_METAL_PASS_TIME") ? std::strtoull(std::getenv("NFS_METAL_PASS_TIME"), nullptr, 10)
+                            : every30 ? 600 : 0;
+        if (const uint64_t when = pass_time_at_; when != 0) {
             if (time_buffer_ == nil && total_frames_ + 5 >= when) {
                 id<MTLCounterSet> set = nil;
                 for (id<MTLCounterSet> c in device_.counterSets)
@@ -7811,6 +7869,11 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             if (time_buffer_ != nil && !time_reported_ && !timed_.empty() && total_frames_ >= when + 10) {
                 time_reported_ = true;
                 report_pass_times();
+                if (every30 >= 30) { // re-arm for the next sample
+                    pass_time_at_ = when + every30;
+                    timed_.clear();
+                    time_reported_ = false;
+                }
             }
         }
         if (tape24_) {
@@ -7819,6 +7882,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             // capture, including its load clears and private draw payloads.
             // The real pass has already chosen all consumer texture objects.
             omit26_ = pass26(physical);
+            if (omit26_ && timing_pass_ && !timed_.empty()) timed_.back().label += " G:reused";
             if (!omit26_) {
                 if (tileStores_ && tape24_->discardDepthBefore(rp)) ++savedStores_;
                 tape24_->pass(rp);
