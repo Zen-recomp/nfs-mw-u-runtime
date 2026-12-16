@@ -107,7 +107,8 @@ struct Sprites4 {
         const char* s = std::getenv(name);
         return s && s[0] == '1' && !s[1];
     }
-    const bool lights = enabled("NFS_REPLAY60_TRAFFIC_GLOW");
+    const bool extended=enabled("NFS_REPLAY60_T10_LIGHTS");
+    const bool lights = enabled("NFS_REPLAY60_TRAFFIC_GLOW") || extended;
     const bool lamps = enabled("NFS_REPLAY60_T9_LAMPS");
     const bool clouds = enabled("NFS_REPLAY60_T9_DUST");
     unsigned fixed=0, halos=0, large=0, reshaped=0, cameraOnly=0;
@@ -182,7 +183,7 @@ struct Sprites4 {
         if (lights && target==0xf4b20000 && stride==28 && vs==0x23defead966fcec4ull && ps==0x4943077eb2dbca71ull) return Glow;
         if (lights && target==0xf5f68000 && stride==16 && vs==0xb32221b6e0bcba9eull && ps==0x317666b76e8eff8cull) return Probe;
         if (lights && target==0xf5570000 && stride==28 && vs==0x0ecc97fae0d09012ull && ps==0x112cba32d25f39e9ull) return Layer;
-        if (lights && lamps && target==0xf4b20000 && stride==28 &&
+        if (lights && (lamps || extended) && target==0xf4b20000 && stride==28 &&
             vs==0x0ecc97fae0d09012ull && ps==0x1a6170eb2608d643ull) return Layer;
         if (!dust || (target!=0xf4b20000 && target!=0xf5570000)) return None;
         if (stride==52 && vs==0xb0311b79c91b0900ull && ps==0x0c7f8b22be5542a1ull) return Particle;
@@ -4943,6 +4944,88 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             }
             return g;
         }
+        const bool falling=Sprites4::enabled("NFS_REPLAY60_T10_PROPS");
+        unsigned moving33=0,single33=0,changed33=0,refused33=0,absent33=0,over33=0;
+        std::vector<std::pair<Pose,Pose>> links33;
+        void fall33(uint64_t tick){
+            links33.clear();
+            const auto& a=oldFrame.bodies;
+            const auto& b=newFrame.bodies;
+            struct Choice {
+                int id=-1;
+                float best=1e6f,second=1e6f;
+                void add(int i,float v){
+                    if(v<best){second=best;best=v;id=i;}
+                    else second=std::min(second,v);
+                }
+                bool clear()const{return id>=0 && second>best*1.35f+.12f;}
+            };
+            // Stationary instances were removed on both sides. A full mesh ID
+            // may survive a lost depth pass or a different material count.
+            std::vector<Track> next;
+            if(a.size()<=128 && b.size()<=128){
+                Choice left[128],right[128];
+                for(unsigned i=0;i<a.size();++i){
+                    const auto& x=a[i];
+                    P estimate=x.pose[3];
+                    bool prediction=false;
+                    if(last+1==tick)for(const auto& t:tracks)
+                        if(t.mesh==x.mesh && t.pose==x.pose){
+                            for(int k=0;k<3;++k)estimate[k]+=t.velocity[k];
+                            prediction=true;break;
+                        }
+                    for(unsigned j=0;j<b.size();++j){
+                        const auto& y=b[j];
+                        if(x.mesh!=y.mesh || !(x.passes&y.passes))continue;
+                        const float gap=dist(x.pose[3],y.pose[3]), tr=trace(x.pose,y.pose);
+                        if(hand(x.pose)*hand(y.pose)<=0 || !(gap<3.f) || !(tr>0.f)){
+                            ++fast;continue; // reject at 120 degrees, before the half-turn singularity
+                        }
+                        const float err=dist(estimate,y.pose[3]);
+                        // Require separation even when extrapolating a recent track.
+                        if(!prediction && gap>1.5f && tr>2.998f)continue;
+                        float score=gap+.18f*std::sqrt(std::max(0.f,3.f-tr));
+                        if(prediction && err<.55f)score=.35f*score+.65f*err;
+                        left[i].add(j,score);right[j].add(i,score);
+                    }
+                }
+                for(unsigned j=0;j<b.size();++j){
+                    const auto& y=b[j];
+                    int source=-1;
+                    bool conflict=false;
+                    // One decision per exact current pose, including submeshes
+                    // with no surviving draw on A. Reject joins and splits.
+                    for(unsigned k=0;k<b.size();++k)if(b[k].pose==y.pose){
+                        const auto& q=right[k];
+                        if(q.id<0)continue;
+                        if(!q.clear() || !left[q.id].clear() || left[q.id].id!=int(k) ||
+                           (source>=0 && a[source].pose!=a[q.id].pose)){conflict=true;break;}
+                        source=q.id;
+                    }
+                    if(source<0){++absent33;continue;}
+                    const auto& x=a[source];
+                    for(unsigned i=0;i<a.size();++i)if(a[i].pose==x.pose && left[i].id>=0 &&
+                        b[left[i].id].pose!=y.pose)conflict=true;
+                    if(conflict){++refused33;continue;}
+                    const Pose g=rigidHalf(x.pose,y.pose);
+                    if(y.passes!=3 || x.passes!=3)++single33;
+                    if(x.end-x.first!=y.end-y.first || x.passes!=y.passes)++changed33;
+                    ++moving33;
+                    links33.emplace_back(x.pose,y.pose);
+                    next.push_back({y.mesh,y.pose,sub(y.pose[3],x.pose[3])});
+                    for(unsigned k=y.first;k<y.end;++k)output.emplace(newFrame.banks[k].draw,g);
+                }
+            }else ++over33;
+            // Refusals must bypass unrelated generic row sharing as well.
+            for(const auto& y:b)for(unsigned k=y.first;k<y.end;++k)
+                output.try_emplace(newFrame.banks[k].draw,y.pose);
+            tracks.swap(next);last=tick;
+            if(++samples%300==0){
+                std::fprintf(stderr,"nfs: t33 props/300 rigid=%u single=%u changedPass=%u ambiguous=%u noPair=%u limitTests=%u overflow=%u\n",
+                    moving33,single33,changed33,refused33,absent33,fast,over33);
+                moving33=single33=changed33=refused33=absent33=fast=over33=0;
+            }
+        }
         const bool strict=Sprites4::enabled("NFS_REPLAY60_T9_PROPS");
         unsigned samples=0, paired=0, fast=0, held=0, split=0;
         void strictBuild(const P* vehicle){
@@ -5038,6 +5121,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 list.erase(std::remove_if(list.begin(),list.end(),[](const Body& x){return x.used;}),list.end());
             };
             prune(a);prune(b);
+            if(falling){fall33(tick);return;}
             if(a.size()>64 || b.size()>64){tracks.clear();return;}
             if(strict){strictBuild(vehicle);return;}
             std::vector<Track> next;
@@ -5224,8 +5308,10 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     } submitted30_;
     // Replay only. Restrict to the measured NFS 1x guest layout. Keys use
     // deswizzled guest addresses, independent of host texture allocation.
+    const bool contact33_=Sprites4::enabled("NFS_REPLAY60_T10_SHADOWS");
+    unsigned extra33_=0;
     const bool caster32_ = replay60_ && position_only_==4 && vehicles_on27() &&
-                           Sprites4::enabled("NFS_REPLAY60_T9_SHADOWS");
+                           (contact33_ || Sprites4::enabled("NFS_REPLAY60_T9_SHADOWS"));
     const int requested26_ = replay60_ && position_only_ == 4 ? option23("NFS_REPLAY60_REUSE_SHADOWS") : 0;
     // Retain the near map for vehicle casters. Middle is a separate GPU cost.
     const bool midMap32_ = caster32_ && Sprites4::enabled("NFS_REPLAY60_T9_MID_SHADOWS");
@@ -5875,7 +5961,13 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             std::memcpy(world, vs + vs_bytes - 16, 12);
             for (int i = 0; i < 3; ++i) rel[i] = world[i] - real.eye[i];
             if (!same_xyz(vs + 4 * 16, rel, 0.01f)) return false;
-            if (task22_on() && move_light22(vs, vs_bytes, world))
+            Sprites4::V lamp{};
+            if(lights33_ && (rc.shader[0]==0xd1a3d10916eb2b4full || rc.shader[0]==0xfcef80eafd706bb8ull) &&
+               vehicleLight33({world[0],world[1],world[2]},lamp)){
+                std::memcpy(world,&lamp,12);
+                std::memcpy(out.data()+vs_bytes-16,world,12);
+                ++lightVolume33_;
+            }else if (task22_on() && move_light22(vs, vs_bytes, world))
                 std::memcpy(out.data() + vs_bytes - 16, world, 12);
             for (int i = 0; i < 3; ++i) rel[i] = world[i] - half.eye[i];
             std::memcpy(out.data() + 4 * 16, rel, 12);
@@ -5894,6 +5986,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             std::memcpy(out.data() + 7 * 16, half.axis[2], 12);
             pout.assign(ps, ps + rc.bytes[1]);
             std::memcpy(pout.data() + 16 * 16, half.eye, 12);
+            if(contact33_)contactPoint33(rc,pout.data());
             if (same_xyz(ps + 19 * 16, real.axis[2], 1e-4f)) std::memcpy(pout.data() + 19 * 16, half.axis[2], 12);
             replay_ps_regs_ = pout.data();
             return true;
@@ -6081,9 +6174,13 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             std::vector<Corner> wheels;
         };
         struct Change { uint32_t slot; P from, to; };
-        struct Anchor { P from,to; bool wheel; };
+        struct Anchor { P from,to; bool wheel; std::array<P,3> axes{}; };
         std::vector<Anchor> anchors;
-        const bool caster=Sprites4::enabled("NFS_REPLAY60_T9_SHADOWS");
+        const bool trucks=Sprites4::enabled("NFS_REPLAY60_T10_TRUCKS");
+        const bool caster=Sprites4::enabled("NFS_REPLAY60_T9_SHADOWS") ||
+            Sprites4::enabled("NFS_REPLAY60_T10_SHADOWS") || Sprites4::enabled("NFS_REPLAY60_T10_SKIDS") ||
+            Sprites4::enabled("NFS_REPLAY60_T10_LIGHTS");
+        unsigned long33=0,six33=0,turn33=0,failed33=0,frames33=0;
         std::unordered_map<uint32_t,std::vector<Change>> output;
 
         static float dot(const P& a, const P& b) {
@@ -6099,7 +6196,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             return std::abs(sq(x)-1)<.025f && std::abs(sq(y)-1)<.025f && std::abs(sq(z)-1)<.025f &&
                 std::abs(dot(x,y))<.025f && std::abs(dot(x,z))<.025f && std::abs(dot(y,z))<.025f;
         }
-        static std::vector<Car> collect(const std::vector<Bank>& banks) {
+        std::vector<Car> collect(const std::vector<Bank>& banks) const {
             std::vector<Corner> points;
             for (const Bank& b : banks) if (b.slot) {
                 P p=b.pos(b.slot);
@@ -6120,7 +6217,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                     if (!w) continue;
                     P p=b.pos(j);
                     if (std::none_of(points.begin(),points.end(),[&](const Corner& c){
-                            return c.tag==w && dist(c.p,p)<9.f;
+                            return c.tag==w && dist(c.p,p)<(trucks ? 20.25f : 9.f);
                         }) || !rigid(b,j)) continue;
                     auto it=std::find_if(cars.begin(),cars.end(),[&](const Car& car){return car.tag==w && car.p==p;});
                     b.slot=j;
@@ -6153,12 +6250,28 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 for (size_t i=0;i<cars.size();++i) {
                     if (cars[i].tag!=c.tag) continue;
                     const float d=dist(cars[i].p,c.p);
-                    if (d>.36f && d<9.f) best.add(int(i),d);
+                    if (d>.36f && d<(trucks ? 20.25f : 9.f)) best.add(int(i),d);
                 }
                 if (best.clear()) cars[best.index].wheels.push_back(std::move(c));
             }
-            cars.erase(std::remove_if(cars.begin(),cars.end(),[](const Car& c){
-                return c.wheels.size()!=4;
+            cars.erase(std::remove_if(cars.begin(),cars.end(),[this](const Car& c){
+                const auto n=c.wheels.size();
+                if(n==4)return false;
+                if(!trucks || (n!=6 && n!=8))return true;
+                // Reject partial neighbours of the same tag. Each axle must
+                // have a wheel across the vehicle at a similar local depth.
+                const auto& part=c.parts.front();
+                for(const auto& q:c.wheels){
+                    auto v=sub(q.p,c.p);
+                    float lateral=dot(v,part.pos(part.slot-3));
+                    if(!(std::abs(lateral)>.45f && std::abs(lateral)<1.65f &&
+                         std::abs(dot(v,part.pos(part.slot-2)))<1.6f))return true;
+                    if(std::none_of(c.wheels.begin(),c.wheels.end(),[&](const Corner& other){
+                        return std::abs(dot(sub(other.p,c.p),part.pos(part.slot-3))+lateral)<.32f &&
+                            std::abs(dot(sub(other.p,q.p),part.pos(part.slot-1)))<.32f;
+                    }))return true;
+                }
+                return false;
             }),cars.end());
             return cars;
         }
@@ -6245,7 +6358,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             for (size_t j=0;j<cur.size();++j) for (size_t i=0;i<prev.size();++i) {
                 const Car& x=prev[i];
                 const Car& y=cur[j];
-                if (!(dist(x.p,y.p)<16.f)) continue;
+                if (x.wheels.size()!=y.wheels.size() || !(dist(x.p,y.p)<16.f)) continue;
                 bool mesh=false, ordinal=false;
                 for (const auto& q : y.parts) {
                     for (const auto& p : x.parts) if (p.key==q.key && p.slot==q.slot && p.rows==q.rows) {
@@ -6291,32 +6404,50 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                     const P v=sub(c.p,car.p);
                     return P{dot(v,b.pos(b.slot-3)),dot(v,b.pos(b.slot-2)),dot(v,b.pos(b.slot-1))};
                 };
-                std::array<int,4> source{};
+                std::array<int,8> source{};
+                const int corners=int(y.wheels.size());
                 unsigned used=0;
-                for (int k=0;k<4 && ok;++k) {
+                for (int k=0;k<corners && ok;++k) {
                     Best best;
-                    for (int l=0;l<4;++l)
+                    for (int l=0;l<corners;++l)
                         best.add(l,dist(local(x,x.wheels[l]),local(y,y.wheels[k])));
                     ok=best.clear() && best.best<.2025f && !(used & (1u<<best.index));
                     if (ok) used|=1u<<(source[k]=best.index);
                 }
                 if (ok) next.push_back({y.p,sub(y.p,x.p),y.tag,tick});
                 P middle=mix(x.p,y.p,t);
-                if (caster && ok) anchors.push_back({y.p,middle,false});
+                if (caster && ok){
+                    const auto& part=y.parts.front();
+                    anchors.push_back({y.p,middle,false,{part.pos(part.slot-3),part.pos(part.slot-2),part.pos(part.slot-1)}});
+                }
                 for (const auto& q : y.parts) put(q,ok ? middle : q.pos(q.slot));
-                for (int k=0;k<4;++k) {
+                bool large=corners>4;
+                if(trucks)for(const auto& c:y.wheels)if(dist(y.p,c.p)>4.f)large=true;
+                if(trucks && large){
+                    if(!ok)++failed33;
+                    else if(corners>4)++six33;
+                    else ++long33;
+                }
+                for (int k=0;k<corners;++k) {
                     const auto& c=y.wheels[k];
                     const P p=ok ? mix(x.wheels[source[k]].p,c.p,t) : c.p;
                     if (caster && ok) anchors.push_back({c.p,p,true});
                     for (const auto& part : c.parts) put(part,p);
-                    if (slow && ok) {
+                    if ((slow || (trucks && large)) && ok) {
                         float step=std::sqrt(dist(x.p,y.p));
-                        if (step>.01f && step<.20f) {
+                        if(trucks && large && step>.01f && step<.65f){
+                            if(spin(x.wheels[source[k]],c,step))++turn33;
+                        }else if (slow && step>.01f && step<.20f) {
                             if(spin(x.wheels[source[k]],c,step)) ++turn;
                             else ++reject;
                         }
                     }
                 }
+            }
+            if(trucks && ++frames33%300==0){
+                std::fprintf(stderr,"nfs: t33 trucks/300 long=%u multiAxle=%u spinCorners=%u rejected=%u\n",
+                    long33,six33,turn33,failed33);
+                long33=six33=turn33=failed33=0;
             }
             if(slow && ++samples%300==0){
                 std::fprintf(stderr,"nfs: t32 wheels/300 lowSpinCorners=%u rejected=%u\n",turn,reject);
@@ -6680,12 +6811,100 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             std::memcpy(pixels.data() + off, half.eye, 12);
         }
     }
+    const bool wires33_=Sprites4::enabled("NFS_REPLAY60_T10_CABLES");
+    const bool sun33_=Sprites4::enabled("NFS_REPLAY60_T10_FLARE");
+    const bool jump33_=Sprites4::enabled("NFS_REPLAY60_T10_JUMP");
+    unsigned views33_=0,wire33_[3]{},sunDisk33_=0,sky33_=0,hud33_=0,newHud33_=0;
+    unsigned rays33_=0;
+    bool rays33(const RegConstants& rc){
+        if(rc.depth || rc.bytes[0]!=48 ||
+           !((rc.shader[0]==0xa6b8fbc1f0421c22ull && rc.shader[1]==0x0d72b3cabd0047cbull) ||
+             (rc.shader[0]==0xaa189bafdf8a0837ull && rc.shader[1]==0x9e57d23ea2dad530ull)))return false;
+        // c1 is the unit solar vector in view space, without projection
+        // scale. The associated screen dirt and fullscreen fan stay fixed.
+        using V=Sprites4::V;
+        V ray;
+        std::memcpy(&ray,rc.data[0]+16,12);
+        if(!(std::abs(ray.len2()-1.f)<.002f))return false;
+        Sprites4::Camera a,b;
+        if(!a.load(cam_prev_.data()) || !b.load(cam_cur_.data()))return false;
+        V world=b.inv[0]*(ray.x*std::sqrt(b.row[0].len2()))+
+                b.inv[1]*(ray.y*std::sqrt(b.row[1].len2()))+
+                b.inv[2]*(ray.z*std::sqrt(b.row[2].len2()));
+        auto project=[&](int k){return world.dot(a.row[k])/std::sqrt(a.row[k].len2());};
+        V mid=ray+V{project(0),project(1),project(2)};
+        if(!(mid.len2()>3.8f && mid.len2()<4.02f))return false;
+        mid=mid*(1.f/std::sqrt(mid.len2()));
+        auto& out=replay_reg_scratch_[0];
+        out.assign(rc.data[0],rc.data[0]+48);
+        std::memcpy(out.data()+16,&mid,12);
+        replay_vs_regs_=out.data();++rays33_;return true;
+    }
+    bool offsetView33(const RegConstants& rc){
+        unsigned bank=3,off=0,eye=0;
+        const auto vs=rc.shader[0], ps=rc.shader[1];
+        if(rc.depth!=0xf58e0000)return false;
+        if(wires33_){
+            if(vs==0x2926821f598343b8ull && ps==0xc813cdaedcbe4f3dull){bank=0;off=2;eye=6;}
+            if(vs==0x2d45a6b23155e4f4ull && ps==0x38195767804d9a48ull){bank=1;off=1;eye=5;}
+            if(vs==0x84816f0724a084baull && ps==0x58c358115fe70956ull){bank=2;off=2;eye=14;}
+        }
+        const bool disk=sun33_ && vs==0x6cb74c7611a12b54ull && ps==0xe93db4c02238efeaull && rc.bytes[0]==112;
+        const bool sky=sun33_ && vs==0x47e1b162d848483full && ps==0x56d13f4e46f77152ull && rc.bytes[0]==240;
+        if(bank==3 && !sky && !disk)return false;
+        if(disk)off=3;
+        const auto* src=rc.data[0];
+        float g[16],a[16],b[16],m[16];
+        std::memcpy(a,cam_prev_.data(),64);std::memcpy(b,cam_cur_.data(),64);
+        for(int i=0;i<16;++i)g[i]=a[i]+.5f*(b[i]-a[i]);
+        ResolveCamera real{},half{};
+        if(!decode_camera(cam_cur_.data(),real) || !decode_camera(reinterpret_cast<const uint8_t*>(g),half))return false;
+        if(bank<3){
+            if(rc.bytes[0]<(eye+1)*16 || std::memcmp(src+off*16,b,64) ||
+               !same_xyz(src+eye*16,real.eye,.01f))return false;
+            std::memcpy(m,g,64);
+        }else{
+            // Sky dome and solar disc store the full transposed projection.
+            std::memcpy(m,src+off*16,64);
+            for(int i=0;i<4;++i){
+                if(m[i*4]!=b[i] || m[i*4+1]!=b[i+4] || m[i*4+3]!=b[i+8] ||
+                   !(std::abs(m[i*4+2]-(b[i+8]*b[12]+(i==3?b[13]:0.f)))<.003f))return false;
+                m[i*4]=g[i];m[i*4+1]=g[i+4];m[i*4+3]=g[i+8];
+                m[i*4+2]=g[i+8]*g[12]+(i==3?g[13]:0.f);
+            }
+        }
+        auto& out=replay_reg_scratch_[0];
+        out.assign(src,src+rc.bytes[0]);
+        std::memcpy(out.data()+off*16,m,64);
+        if(bank<3){
+            std::memcpy(out.data()+eye*16,half.eye,12);++wire33_[bank];
+        }else if(sky){
+            for(int i:{0,2}){
+                float v;std::memcpy(&v,src+112+4*i,4);
+                if(std::abs(v-real.eye[i])<.01f)std::memcpy(out.data()+112+4*i,&half.eye[i],4);
+            }
+            ++sky33_;
+        }else ++sunDisk33_;
+        replay_vs_regs_=out.data();return true;
+    }
+    const bool strips33_=Sprites4::enabled("NFS_REPLAY60_T10_SKIDS");
+    struct Strip33 { unsigned draw,base; std::vector<uint8_t> bytes; };
+    std::vector<Strip33> strips33data_;
+    uint64_t stripTick33_=~uint64_t{0};
+    unsigned stripFrames33_=0,stripDepth33_=0,stripPairs33_=0,stripTips33_=0;
+    static bool depthStrip33(uint64_t vs,uint64_t ps){
+        return vs==0x9c4d8d2d4ecbf31full && ps==0xfdc18be554b6db3full;
+    }
+    static bool colorStrip33(uint64_t vs,uint64_t ps){
+        return vs==0xb63542613109dac1ull && ps==0x13a60e7461b881dcull;
+    }
     const bool ribbons32_=Sprites4::enabled("NFS_REPLAY60_T9_SKIDS");
     unsigned ribbonFrames32_=0,ribbonSeen32_=0,ribbonFixed32_=0;
     bool skid32(const RegConstants& rc) {
-        if (rc.shader[0]!=0xb63542613109dac1ull || rc.shader[1]!=0x13a60e7461b881dcull ||
+        const bool depth=strips33_ && depthStrip33(rc.shader[0],rc.shader[1]);
+        if ((!depth && !colorStrip33(rc.shader[0],rc.shader[1])) ||
             rc.depth!=0xf58e0000 || rc.bytes[0]!=7*16) return false;
-        ++ribbonSeen32_;
+        if(!depth)++ribbonSeen32_;
         // The streamed strip uses c0.xyz eye and c1..4 transposed VP.
         // Validate against this TV view, including the expanded depth column.
         float a[16], b[16], m[16], g[16];
@@ -6708,7 +6927,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         std::memcpy(out.data(),mid.eye,12);
         std::memcpy(out.data()+16,m,64);
         replay_vs_regs_=out.data();
-        ++ribbonFixed32_;
+        if(depth)++stripDepth33_;else ++ribbonFixed32_;
         return true;
     }
     void select_constants(uint64_t key, const RegConstants& rc) {
@@ -6725,7 +6944,9 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         if (found) replay_draw_ = j + 1;
         else ++rb_mismatch_;
         if (!cam_state_ || !rc.data[0] || rc.bytes[0] < 64 || rc.bytes[0] > 4096) return;
-        if (ribbons32_ && cam_state_==2 && skid32(rc)) return;
+        if(sun33_ && cam_state_==2 && rays33(rc))return;
+        if ((wires33_ || sun33_) && cam_state_==2 && offsetView33(rc))return;
+        if ((ribbons32_ || strips33_) && (cam_state_==2 || strips33_) && skid32(rc)) return;
         if (glow_cam_ && cam_state_ == 2) { // Neon (2026-12-14): light glow/flare + visibility probe keep the TV camera 1-2 rows lower
             const uint32_t at = rc.shader[0] == 0xadc16858b6e7e352ull ? 32u : rc.shader[0] == 0x84d3e5289b35d073ull ? 16u : 0u;
             if (at && rc.bytes[0] >= at + 64 && std::memcmp(rc.data[0] + at, cam_cur_.data(), 64) == 0) {
@@ -6761,8 +6982,29 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         replay_vs_regs_ = out.data();
         if (cam_state_ == 2) ++sel_cam_;
         if (propsOn29_ && found && props29_.apply(j,out)) {
+            if(props29_.falling && out.size()==144 && cam_state_==2){
+                ResolveCamera real{},half{};
+                if(decode_camera(rc.data[0],real) && same_xyz(rc.data[0]+64,real.eye,.01f) &&
+                   decode_camera(out.data(),half))std::memcpy(out.data()+64,half.eye,12);
+            }
             outcome = "camera + moving prop";
             return;
+        }
+        // Traffic's short translucent pass is below the Vehicles27 bank
+        // cutoff. Require its actual c7 to equal a uniquely selected body.
+        if(contact33_ && rc.shader[0]==0x567b712503205689ull && rc.shader[1]==0xc831e0eb3726e312ull && rc.bytes[0]==160){
+            Center p;
+            std::memcpy(p.data(),rc.data[0]+112,12);
+            const Vehicles27::Anchor* one=nullptr;
+            for(const auto& q:vehicles27_.anchors)if(!q.wheel && p==q.from){
+                if(one){one=nullptr;break;}
+                one=&q;
+            }
+            if(one){
+                std::memcpy(out.data()+112,one->to.data(),12);
+                ++extra33_;
+                return;
+            }
         }
         struct Share { // (every return below: this draw's object rows agree with the object's other passes)
             Renderer* r; const RegConstants& rc; std::vector<uint8_t>& out; uint32_t index; bool on = true;
@@ -6773,6 +7015,27 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 if (task22_on()) r->material_eye22(rc, out);
             }
         } share{this, rc, out, found ? j : ~0u};
+        // The HUD text is already rendered at B. Keep its near car-attached
+        // frame and leader at B too, including variants of the label material.
+        if(jump33_ && !rc.depth && cam_state_==2 &&
+           ((rc.bytes[0]==160 && (rc.shader[0]==0xead686d342ec04baull || rc.shader[0]==0x272b958fbc72ad80ull)) ||
+            (rc.bytes[0]==400 && (rc.shader[0]==0xff0313ae979acac8ull || rc.shader[0]==0xc408c93299dc7dd7ull)))){
+            float m[10][4];std::memcpy(m,rc.data[0],sizeof m);
+            Center p{m[7][0],m[7][1],m[7][2]};
+            float z=m[2][3];
+            for(int k=0;k<3;++k)z+=m[2][k]*p[k];
+            if(m[7][3]==1.f && z>.25f && z<17.f && vehicle_step_valid_ && dist2(p,vehicle_now_)<25.f){
+                share.on=false;
+                std::memcpy(out.data(),rc.data[0],out.size());
+                ++hud33_;
+                const float scale2=m[6][0]*m[6][0]+m[6][1]*m[6][1]+m[6][2]*m[6][2];
+                if(rc.bytes[0]!=160 || z>=10.f ||
+                   (rc.shader[0]==0xead686d342ec04baull && (!car_label_ ||
+                    rc.shader[1]!=0x543ae8869197cadbull || std::abs(scale2-.0001f)>=.000005f)))++newHud33_;
+                outcome="attached HUD";
+                return;
+            }
+        }
         // Astra (2026-12-14): the floating car name + underline use another billboard pair, drawn without depth;
         // the same pair also draws distant signs, which keep the half camera (scale check below).
         const bool name_tag = car_label_ && rc.depth == 0 && rc.shader[0] == 0xead686d342ec04baull &&
@@ -6907,7 +7170,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         MTLPrimitiveType topology;
         EncoderState state;
         uint32_t instances, count, record;
-        bool discard, shadowCaster = false;
+        bool discard, shadowCaster = false, strip33=false;
         unsigned spriteOffset4=~0u, spriteSize4=0;
         unsigned effect30 = 0;
         uint32_t depthAddr = 0;
@@ -7262,9 +7525,50 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
         }
         return true;
     }
+    unsigned propFrames33_=0,resolveHits33_=0,resolveMoves33_=0,propDepth33_=0,propExtra33_=0;
+    // PS c21 is measured from reconstructed world position by the deferred
+    // resolve. It follows body position + local up. c2..5 are atlas space.
+    void contactPoint33(const RegConstants& rc,uint8_t* ps){
+        if(!contact33_ || rc.shader[0]!=0x0edf9f9078b9692bull || rc.shader[1]!=0xe41088823c3e3e7dull ||
+           rc.bytes[1]!=352 || rc.bytes[0]!=128 || std::memcmp(rc.data[0],cam_cur_.data(),64))return;
+        Center point;
+        std::memcpy(point.data(),ps+21*16,12);
+        const Vehicles27::Anchor* hit=nullptr;
+        for(const auto& q:vehicles27_.anchors){
+            if(q.wheel || !(dist2(Vehicles27::sub(point,q.from),q.axes[1])<.0001f))continue;
+            if(hit)return;
+            hit=&q;
+        }
+        if(!hit)return;
+        ++resolveHits33_;
+        if(dist2(hit->from,hit->to)>.000001f){
+            for(int k=0;k<3;++k)point[k]+=hit->to[k]-hit->from[k];
+            std::memcpy(ps+21*16,point.data(),12);
+            ++resolveMoves33_;
+        }
+    }
+    void propPass33(const RegConstants& rc,uint8_t* dst){
+        if(!props29_.falling || props29_.links33.empty() || !blend_frame_ ||
+           props29_.last!=recs_[rec_cur_].frame)return;
+        const bool depth=rc.depth==0xf4520000 && rc.bytes[0]==128 &&
+            (rc.shader[0]==0xbbe901548260988bull || rc.shader[0]==0xf10a3fc4ab00da2dull ||
+             rc.shader[0]==0x255a81f9d7f60ad3ull);
+        const bool material=rc.depth==0xf58e0000 && rc.bytes[0]==176 &&
+            rc.shader[0]==0x2926821f598343b8ull;
+        if(!depth && !material)return;
+        auto* rows=dst+rc.bytes[0]-64;
+        Props29::Pose pose;
+        for(int k=0;k<4;++k)std::memcpy(pose[k].data(),rows+16*k,12);
+        for(const auto& link:props29_.links33)if(link.second==pose){
+            auto mid=Props29::rigidHalf(link.first,link.second);
+            for(int k=0;k<4;++k)std::memcpy(rows+16*k,mid[k].data(),12);
+            if(depth)++propDepth33_;else ++propExtra33_;
+            return;
+        }
+    }
     bool select24(Tape24& p) {
         auto& cur = recs_[rec_cur_];
-        for (const auto& d : p.draws) {
+        for (auto& d : p.draws) {
             if (d.record >= cur.draws.size()) return false;
             RegConstants rc;
             for (int i = 0; i < 2; ++i) {
@@ -7277,12 +7581,19 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
             replay_draw_ = d.record;
             replay_vs_regs_ = replay_ps_regs_ = nullptr;
             select_constants(cur.draws[d.record].key, rc);
+            if(strips33_ && replay_vs_regs_ && d.depthAddr==0xf58e0000 && d.len[0]==112 &&
+               (depthStrip33(d.shader[0],d.shader[1]) || colorStrip33(d.shader[0],d.shader[1])))
+                d.strip33=true;
             if (((player_shadow_ && cam_state_==2) || (caster32_ && cam_state_)) && !replay_vs_regs_ && d.shadowCaster && d.len[0] &&
                 player_shadow(d.shader[0], reinterpret_cast<const uint32_t*>(p.regs.data() + d.off[0]), d.len[0],
                               d.depthAddr==0xf4720000))
                 replay_vs_regs_ = player_shadow_regs_.data();
+            const bool propMaterial=props29_.falling && d.len[0]==176 &&
+                d.shader[0]==0x2926821f598343b8ull && !std::memcmp(rc.data[0]+32,cam_cur_.data(),64);
             if (replay_vs_regs_ && d.len[0]) std::memcpy(p.regs.data()+d.off[0], replay_vs_regs_, d.len[0]);
             if (replay_ps_regs_ && d.len[1]) std::memcpy(p.regs.data()+d.off[1], replay_ps_regs_, d.len[1]);
+            if(props29_.falling && cam_state_ && (d.len[0]==128 || propMaterial))
+                propPass33(rc,p.regs.data()+d.off[0]);
         }
         replay_vs_regs_ = replay_ps_regs_ = nullptr;
         return true;
@@ -7603,6 +7914,21 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
         blend_frame_ = false;
         vehicles27_.output.clear();
         vehicles27_.anchors.clear();
+        if(lights33_ && ++lightFrames33_%300==0){
+            std::fprintf(stderr,"nfs: t33 lights/300 vehicle=%u layer=%u volume=%u fixed=%u falling=%u standalone=%u\n",
+                lightCars33_,lightLayers33_,lightVolume33_,lightStatic33_,lightProps33_,orphan33_);
+            lightCars33_=lightLayers33_=lightVolume33_=lightStatic33_=lightProps33_=orphan33_=0;
+        }
+        if((wires33_ || sun33_ || jump33_) && ++views33_%300==0){
+            if(wires33_)std::fprintf(stderr,"nfs: t33 cables/300 2926=%u 2d45=%u 8481=%u\n",wire33_[0],wire33_[1],wire33_[2]);
+            if(sun33_)std::fprintf(stderr,"nfs: t33 flare/300 sky=%u disk=%u ray=%u\n",sky33_,sunDisk33_,rays33_);
+            if(jump33_)std::fprintf(stderr,"nfs: t33 jump/300 attached=%u additional=%u\n",hud33_,newHud33_);
+            wire33_[0]=wire33_[1]=wire33_[2]=sky33_=sunDisk33_=rays33_=hud33_=newHud33_=0;
+        }
+        if(strips33_ && ++stripFrames33_%300==0){
+            std::fprintf(stderr,"nfs: t33 skids/300 depthVP=%u paired=%u zeroAgeVertices=%u\n",stripDepth33_,stripPairs33_,stripTips33_);
+            stripDepth33_=stripPairs33_=stripTips33_=0;
+        }
         if (ribbons32_ && ++ribbonFrames32_%300==0) {
             std::fprintf(stderr,"nfs: t32 skids/300 b635=%u halfVP=%u\n",ribbonSeen32_,ribbonFixed32_);
             ribbonSeen32_=ribbonFixed32_=0;
@@ -7610,10 +7936,20 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
         if (caster32_ && ++casterFrames32_%300==0) {
             std::fprintf(stderr,"nfs: t32 shadows/300 reuse=%d body=%u wheels=%u unmatched=%u midMap=%d middle=%u/%u\n",
                          shadows26_,casterBody32_,casterWheel32_,casterMiss32_,int(midMap32_),casterMid32_,casterMidSeen32_);
+            if(contact33_){
+                std::fprintf(stderr,"nfs: t33 shadows/300 resolvePoint=%u moved=%u extraTV=%u\n",
+                    resolveHits33_,resolveMoves33_,extra33_);
+                resolveHits33_=resolveMoves33_=extra33_=0;
+            }
             casterMid32_=casterMidSeen32_=0;
             casterBody32_=casterWheel32_=casterMiss32_=0;
         }
         props29_.output.clear();
+        props29_.links33.clear();
+        if(props29_.falling && ++propFrames33_%300==0){
+            std::fprintf(stderr,"nfs: t33 propPass/300 nearDepth=%u material=%u\n",propDepth33_,propExtra33_);
+            propDepth33_=propExtra33_=0;
+        }
         if (position_only_ == 4) pick_cameras(prev, cur);
         if (prev.draws.empty() || prev.frame + 1 != cur.frame) return;
         const double pairStart = stats23_ ? thread_cpu_seconds() : 0;
@@ -8166,8 +8502,182 @@ private:
             return item.first != Op24::Pass && item.first != Op24::Draw && remove[item.second];
         });
     }
+    const bool lights33_=Sprites4::enabled("NFS_REPLAY60_T10_LIGHTS");
+    unsigned orphan33_=0;
+    unsigned lightFrames33_=0,lightCars33_=0,lightLayers33_=0,lightVolume33_=0,lightStatic33_=0,lightProps33_=0;
+    // Only an unambiguous emitter within a matched body's oriented bounds.
+    // Do not require the same RGB or an active light at A for a new flash.
+    bool vehicleLight33(Sprites4::V p,Sprites4::V& mid)const{
+        const Vehicles27::Anchor* hit=nullptr;
+        for(const auto& q:vehicles27_.anchors){
+            if(q.wheel)continue;
+            Center delta{p.x-q.from[0],p.y-q.from[1],p.z-q.from[2]};
+            if(!(Vehicles27::sq(delta)<13.f &&
+                 std::abs(Vehicles27::dot(q.axes[0],delta))<1.45f &&
+                 std::abs(Vehicles27::dot(q.axes[1],delta))<2.15f &&
+                 std::abs(Vehicles27::dot(q.axes[2],delta))<3.1f))continue;
+            if(hit)return false;
+            hit=&q;
+        }
+        if(!hit)return false;
+        auto step=Vehicles27::sub(hit->to,hit->from);
+        mid=p+Sprites4::V{step[0],step[1],step[2]};
+        return true;
+    }
+    void planLights33(){
+        using V=Sprites4::V;
+        using Batch=Sprites4::Batch;
+        auto& s=sprites4_;
+        auto& b=s.frames[epoch30_&1];
+        auto& a=s.frames[(epoch30_^1)&1];
+        Sprites4::Camera ca,cb;
+        if(!blend_frame_ || b.tick!=epoch30_ || a.tick+1!=b.tick ||
+           !ca.load(cam_prev_.data()) || !cb.load(cam_cur_.data()))return;
+        Batch* probe=nullptr;
+        for(auto& q:b.draws)if(q.kind==Sprites4::Probe){
+            if(probe)return;
+            probe=&q;
+        }
+        if(!probe)return;
+        auto center=[](const uint8_t* v){
+            return (Sprites4::xyz(v)+Sprites4::xyz(v+28)+Sprites4::xyz(v+56)+Sprites4::xyz(v+84))*.25f;
+        };
+        auto world=[](const auto& cam,const Batch& d,V p){
+            return cam.world({p.x*d.sx,p.y*d.sy,p.z});
+        };
+        std::vector<V> old;
+        for(const auto& q:a.draws)if(q.kind==Sprites4::Glow)
+            for(unsigned k=0;k+3<q.count && old.size()<1024;k+=4)
+                old.push_back(world(ca,q,center(a.bytes.data()+q.offset+28*k)));
+        struct Pair { V from,to; };
+        std::vector<Pair> matched;
+        auto shift=[&](Batch& q,unsigned k,V delta){
+            const auto* src=b.bytes.data()+q.offset+28*k;
+            auto* dst=s.edit(b,q)+28*k;
+            for(unsigned i=0;i<112;i+=28)Sprites4::put(dst+i,Sprites4::xyz(src+i)+delta);
+        };
+        for(auto& q:b.draws)if(q.kind==Sprites4::Glow && q.sx==probe->sx && q.sy==probe->sy){
+            for(unsigned k=0;k+3<q.count && matched.size()<1024;k+=4){
+                const auto* v=b.bytes.data()+q.offset+28*k;
+                const unsigned u=Sprites4::word(v+24),t=Sprites4::word(v+26);
+                if(u%128!=64 || t%128!=64 || u>=4096 || t>=4096)continue;
+                const unsigned slot=t/128*32+u/128;
+                if(slot>=probe->count)continue;
+                V p=center(v);
+                if(!(p.z>1.f && p.z<500.f))continue;
+                const V saved=Sprites4::xyz(b.bytes.data()+probe->offset+16*slot);
+                if(!((p*(1.f-.5f/std::sqrt(p.len2()))-saved).len2()<.0004f))continue;
+                V now=world(cb,q,p),mid{};
+                const bool car=vehicleLight33(now,mid);
+                bool prop=false;
+                if(!car){
+                    const auto nearOld=[&](V pos,float limit){
+                        return std::any_of(old.begin(),old.end(),[&](V x){return (x-pos).len2()<limit;});
+                    };
+                    if(nearOld(now,.0004f))mid=now;
+                    else if(props29_.falling && props29_.last==recs_[rec_cur_].frame){
+                        // Require a real A light at the rigidly back-projected point.
+                        for(const auto& body:props29_.links33){
+                            const auto& y=body.second;
+                            Center d{now.x-y[3][0],now.y-y[3][1],now.z-y[3][2]};
+                            if(!(Props29::dot(d,d)<144.f))continue;
+                            auto map=[&](const auto& pose){
+                                Center pt=pose[3];
+                                for(int j=0;j<3;++j){
+                                    float c=Props29::dot(d,y[j]);
+                                    for(int m=0;m<3;++m)pt[m]+=c*pose[j][m];
+                                }
+                                return V{pt[0],pt[1],pt[2]};
+                            };
+                            if(!nearOld(map(body.first),.01f))continue;
+                            V candidate=map(Props29::rigidHalf(body.first,y));
+                            if(prop && (candidate-mid).len2()>.0004f){prop=false;break;}
+                            prop=true;mid=candidate;
+                        }
+                        if(!prop)continue;
+                    }else continue;
+                }
+                V clip=(ca.project(mid)+cb.project(mid))*.5f;
+                V g{clip.x/q.sx,clip.y/q.sy,clip.z};
+                if(!(g.z>1.f && (g-p).len2()<900.f))continue;
+                Sprites4::put(s.edit(b,*probe)+slot*16,g*(1.f-.5f/std::sqrt(g.len2())));
+                shift(q,k,g-p);
+                matched.push_back({p,g});
+                if(car)++lightCars33_;else if(prop)++lightProps33_;else ++lightStatic33_;
+            }
+        }
+        for(auto& q:b.draws)if(q.kind==Sprites4::Layer && q.sx==probe->sx && q.sy==probe->sy){
+            for(unsigned k=0;k+3<q.count;k+=4){
+                V p=center(b.bytes.data()+q.offset+28*k);
+                auto it=std::find_if(matched.begin(),matched.end(),[&](const Pair& m){
+                    return (m.from-p).len2()<.000025f;
+                });
+                if(it!=matched.end()){
+                    shift(q,k,it->to-it->from);++lightLayers33_;
+                }else if(p.z>1.f && p.z<120.f){
+                    // A flash may only own a halo, without a probe sprite.
+                    // Restrict to flat emitter quads inside a single matched car.
+                    const auto* src=b.bytes.data()+q.offset+28*k;
+                    bool flat=true;
+                    for(unsigned i=0;i<112;i+=28)
+                        if(!(std::abs(Sprites4::xyz(src+i).z-p.z)<.01f))flat=false;
+                    V mid{};
+                    if(!flat || !vehicleLight33(world(cb,q,p),mid))continue;
+                    V clip=(ca.project(mid)+cb.project(mid))*.5f;
+                    V g{clip.x/q.sx,clip.y/q.sy,clip.z};
+                    if(!(g.z>1.f && (g-p).len2()<100.f))continue;
+                    shift(q,k,g-p);++orphan33_;
+                }
+            }
+        }
+    }
+    // Both the colour and depth strip must consume the same edited bytes.
+    // A strip can grow or rotate in the VB ring. Never pair by vertex ordinal across ticks.
+    void planStrips33(Tape24& p){
+        if(stripTick33_!=epoch30_ || !blend_frame_)return;
+        for(auto& a:strips33data_){
+            if(a.draw>=p.draws.size() || !p.draws[a.draw].strip33 ||
+               !colorStrip33(p.draws[a.draw].shader[0],p.draws[a.draw].shader[1]))continue;
+            for(const auto& b:strips33data_){
+                if(b.draw>=p.draws.size() || !p.draws[b.draw].strip33 ||
+                   !depthStrip33(p.draws[b.draw].shader[0],p.draws[b.draw].shader[1]) ||
+                   a.base!=b.base || a.bytes!=b.bytes)continue;
+                ++stripPairs33_;
+                unsigned tips=0;
+                for(size_t at=0;at<a.bytes.size();at+=28){
+                    auto* v=a.bytes.data()+at;
+                    if(Sprites4::word(v+12) || Sprites4::word(v+14))continue; // age zero only
+                    auto pt=Sprites4::xyz(v);
+                    const Vehicles27::Anchor* hit=nullptr;
+                    for(const auto& q:vehicles27_.anchors){
+                        if(!q.wheel)continue;
+                        float x=pt.x-q.from[0],z=pt.z-q.from[2],drop=q.from[1]-pt.y;
+                        if(!(drop>.08f && drop<.95f && x*x+z*z<.04f))continue;
+                        if(hit){hit=nullptr;break;}
+                        hit=&q;
+                    }
+                    if(!hit)continue;
+                    auto step=Vehicles27::sub(hit->to,hit->from);
+                    if(!(Vehicles27::sq(step)>.000001f && Vehicles27::sq(step)<4.f))continue;
+                    Sprites4::put(v,pt+Sprites4::V{step[0],step[1],step[2]});
+                    ++tips;
+                }
+                if(tips){
+                    stripTips33_+=tips;
+                    for(unsigned i:{a.draw,b.draw}){
+                        p.draws[i].spriteOffset4=unsigned(sprites4_.output.size());
+                        p.draws[i].spriteSize4=unsigned(a.bytes.size());
+                    }
+                    sprites4_.output.insert(sprites4_.output.end(),a.bytes.begin(),a.bytes.end());
+                }
+                break;
+            }
+        }
+    }
     void planSprites4(Tape24& p) {
         sprites4_.prepare(epoch30_,cam_prev_.data(),cam_cur_.data());
+        if(lights33_)planLights33();
+        if(strips33_)planStrips33(p);
         const auto& bytes=sprites4_.output;
         if (bytes.empty()) return;
         // An immutable, tape-owned buffer separate from the guest snapshot.
@@ -8226,7 +8736,7 @@ private:
         start_blend_replay();
         const double apply = thread_cpu_seconds();
         const bool selected = select24(p);
-        if (selected && (sprites4_.lights || sprites4_.dust) && cam_state_) planSprites4(p);
+        if (selected && (sprites4_.lights || sprites4_.dust || strips33_) && cam_state_) planSprites4(p);
         if (selected && (mips30_ || filters30_ || mask30_)) reuse30(p);
         if (selected && (stores30_ || transient30_ || blits30_)) optimize30(p);
         report23_.apply += (thread_cpu_seconds()-apply)*1000;
@@ -9730,7 +10240,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                                    r(reg::VGT_PRIMITIVE_TYPE),
                                    uint64_t{dc.vb[0].address_hi} << 32 | dc.vb[0].address_lo, d.index_address};
         if(propsOn29_ && !replaying_ && (rc.bytes[0]==128 || rc.bytes[0]==144))
-            rc.mesh29={parts[6],parts[7],d.count};
+            rc.mesh29={props29_.falling ? uint64_t(r(kResourceBase+resource::kVsAttrib*resource::kWords*4)) : parts[6],parts[7],d.count};
         replay_constants(dc, fnv(parts, sizeof(parts)),
                          position_only_ == 3 || ((depth_control & 2) != 0 && depth != nullptr), rc);
     }
@@ -10431,6 +10941,20 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 p.textures.push_back({ps_textures[k].texture, ps_textures[k].sampler, 32+k});
         }
         b.endTex = unsigned(p.textures.size());
+        if (strips33_ && !stream_out && !rasterizer_discard && depth && depth->address==0xf58e0000 &&
+            instances==1 && d.source==Draw::kAuto && r(reg::VGT_PRIMITIVE_TYPE)==6 &&
+            dc.vb[0].stride==28 && d.count>=4 && d.count<=4096 &&
+            (colorStrip33(vs->glsl_hash,ps->glsl_hash) || depthStrip33(vs->glsl_hash,ps->glsl_hash))){
+            if(stripTick33_!=epoch30_){stripTick33_=epoch30_;strips33data_.clear();}
+            const uint64_t off=uint64_t{dc.base_vertex}*28;
+            const uint64_t addr=uint64_t{r(kResourceBase+resource::kVsAttrib*resource::kWords*4)}+off;
+            const unsigned size=d.count*28;
+            if(strips33data_.size()<32 && off+size<=dc.vb[0].size && addr+size<=0x100000000ull &&
+               guest_memory_committed(uint32_t(addr),size)){
+                const auto* v=reinterpret_cast<const uint8_t*>(guest_pointer(uint32_t(addr)));
+                strips33data_.push_back({unsigned(p.draws.size()-1),uint32_t(addr),std::vector<uint8_t>(v,v+size)});
+            }
+        }
         if (kind4 != Sprites4::None && dense4 && !rasterizer_discard &&
             (kind4==Sprites4::Probe ? r(reg::VGT_PRIMITIVE_TYPE)==1 : convert==Convert::kQuads)) {
             const unsigned count4 = kind4==Sprites4::Probe ? d.count : d.count & ~3u;
