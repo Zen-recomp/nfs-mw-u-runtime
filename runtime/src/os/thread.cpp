@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "jobwait.h"
 #include "host/thread_name.h"
 
 #include "cafe/export.h"
@@ -165,6 +166,46 @@ int apart_lock(uint32_t name_address) {
     return -1;
 }
 
+#ifdef _WIN32
+extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void*, int);
+#endif
+
+// Apple's existing NFS_THREAD_QOS already requests interactive/0 on workers.
+// Leave that class's top level to MAIN and move named job workers down one
+// relative notch. Do the same for audio only if it inherited interactive/0
+// before it named itself. Never promote a default-QoS audio worker.
+void job_priority(std::string_view name) {
+    if (!jobwait::priority_enabled()) return;
+    const bool main = jobwait::main_name(name);
+    const bool worker = name.starts_with("General Job Thread") || name.starts_with("RWAC Job Thread");
+#ifdef __APPLE__
+    const bool audio = name.find("Audio") != std::string_view::npos || name.find("Sound") != std::string_view::npos ||
+                       name.find("Snd") != std::string_view::npos || name.starts_with("AX");
+    if (!main && !worker && !audio) return;
+    if (!main && !cafe_thread_qos_enabled()) return;
+    if (!main) {
+        qos_class_t current{};
+        int relative = 0;
+        if (pthread_get_qos_class_np(pthread_self(), &current, &relative) != 0 ||
+            current != QOS_CLASS_USER_INTERACTIVE || relative < 0) return;
+    }
+    const int rel = main ? 0 : -1;
+    const int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, rel);
+    std::fprintf(stderr, "nfs: n60j prio %.*s interactive rel=%d rc=%d\n",
+                 int(name.size()), name.data(), rel, rc);
+#elif defined(_WIN32)
+    (void)worker;
+    if (main) {
+        const int ok = SetThreadPriority(GetCurrentThread(), 1); // THREAD_PRIORITY_ABOVE_NORMAL
+        std::fprintf(stderr, "nfs: n60j prio MAIN above_normal ok=%d\n", ok);
+    }
+#else
+    (void)worker;
+    if (main) std::fprintf(stderr, "nfs: n60j prio unsupported host\n");
+#endif
+}
+
+
 void* host_main(void* argument) {
     Thread* t = static_cast<Thread*>(argument);
     pin_guest_host_thread(t->core);
@@ -201,6 +242,7 @@ void* host_main(void* argument) {
     std::snprintf(name, sizeof(name), "%08X/%d", t->guest, t->core);
     cafe_set_thread_name(name);
     if (!keep_default_qos) cafe_set_thread_qos(name, CafeThreadQos::kUserInteractive);
+    job_priority(prof_name);
     track_thread_cpu(name, t->guest);
     t_current = t;
     set_current_context(&t->ctx);
@@ -530,6 +572,7 @@ void OSSetThreadName(GuestAddress thread, uint32_t name) {
             char buf[32]{};
             std::snprintf(buf, sizeof(buf), "%.*s", static_cast<int>(std::min<size_t>(sv.size(), 31)), sv.data());
             glock::register_thread(buf, t_current->core);
+            job_priority(sv);
         }
         // A running thread naming itself: move it to its own lock now (host_main covers threads named before they start).
         if (apart >= 0 && glock::t_lock != apart) {
@@ -612,6 +655,7 @@ void OSSleepTicks(uint64_t ticks) {
 }
 
 void OSYieldThread() {
+    if (jobwait::poll_yield && jobwait::poll_yield()) return;
     if (glock::enabled()) glock::yield_spin();
     else std::this_thread::yield();
 }
