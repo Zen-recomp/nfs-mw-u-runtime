@@ -1624,6 +1624,7 @@ public:
         if (replay60_) {
             real23_ = (thread_cpu_seconds() - replay60_frame_start_) * 1000;
             replay60_real_cpu_ += real23_ * .001;
+            if (flare34_ || noStall34_) logFlare34();
             if (measure23_) {
                 replay_scan_valid_ = false;
                 const double t23 = now_seconds();
@@ -5351,10 +5352,17 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     const int budget23_ = async24_ && !std::getenv("NFS_REPLAY60_BUDGET") ? 1 :
         (replay60_ ? option23("NFS_REPLAY60_BUDGET") : 0);
     const bool stats23_ = replay60_ && option23("NFS_REPLAY60_STATS");
-    const bool measure23_ = stats23_ || budget23_ || async24_;
+    const bool flare34_ = position_only_ == 4 && Sprites4::enabled("NFS_REPLAY60_T11_FLARE");
+    const bool noStall34_ = position_only_ == 4 && Sprites4::enabled("NFS_FLARE_NOSTALL");
+    const bool times34_ = position_only_ == 4 && Sprites4::enabled("NFS_FLARE_TIMES");
+    const bool measure23_ = stats23_ || budget23_ || async24_ || times34_;
     const bool fast23_ = position_only_ == 4 && option23("NFS_REPLAY60_FAST");
     const bool thread23_ = position_only_ == 4 && option23("NFS_REPLAY60_THREAD");
     struct Sample23 {
+        // CP only. Read these alongside this same tick's completed GPU timestamps.
+        int sun34 = -1;
+        bool fan34 = false, lit34 = false;
+        double cpu34 = 0, period34 = 0, compile34 = 0;
         std::atomic<unsigned> pending{0};
         std::atomic<uint64_t> ns[4]{};
         std::atomic<bool> bad{false};
@@ -5413,6 +5421,34 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     }
     unsigned why23_[5] = {};
     uint64_t whyAge23_ = 0;
+    struct SunTimes34 {
+        unsigned n=0, pairs=0, slow=0, fan=0, lit=0;
+        double cp=0, real=0, extra=0, peak=0, compile=0;
+    } sunTimes34_[2]{};
+    unsigned timed34_=0;
+    double compileBase34_=0;
+    void retire34(const Sample23& p) {
+        if (p.sun34<0 || !(p.period34>0 && p.period34<1000)) return;
+        auto& g=sunTimes34_[p.sun34];
+        ++g.n;
+        g.fan+=p.fan34;
+        g.lit+=p.lit34;
+        g.cp+=p.cpu34;
+        g.real+=p.ms(0);
+        g.compile+=p.compile34;
+        if (p.replay && p.ms(1)>0) { ++g.pairs; g.extra+=p.ms(1); }
+        g.slow+=p.period34>40;
+        g.peak=std::max(g.peak,p.period34);
+        if (++timed34_!=300) return;
+        for (unsigned i=0;i<2;++i) {
+            auto& x=sunTimes34_[i];
+            if (x.n) std::fprintf(stderr,"nfs: t34 times/300 sun=%s n=%u fan=%u lit=%u CP=%.2f B=%.2f G=%.2f pairs=%u gap40=%u maxGap=%.2f compileTotal=%.2f ms\n",
+                i?"in":"out",x.n,x.fan,x.lit,x.cp/x.n,x.real/x.n,x.pairs?x.extra/x.pairs:0.,
+                x.pairs,x.slow,x.peak,x.compile);
+            x={};
+        }
+        timed34_=0;
+    }
     bool admit23() {
         // A replay may have no TV output or the PM4 log may be incomplete.
         // Retire only completed samples, and refuse stale predictions.
@@ -5425,6 +5461,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 ++report23_.missing;
                 continue;
             }
+            if (times34_) retire34(*p);
             prev = p;
             ++report23_.samples;
             report23_.gpu += p->ms(0);
@@ -5479,6 +5516,12 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
             gate23_.cpuRatio = std::clamp((selection23_ + encode23_ + present) / std::max(1., real23_), .6, 1.5);
         } else ++s.skipped;
         if (history23_.size() >= 8) { history23_.pop_front(); ++s.missing; }
+        if (times34_) {
+            gpu23_->cpu34=lastCpu23_;
+            gpu23_->period34=period23_;
+            gpu23_->compile34=1000.*(compile_seconds_-compileBase34_);
+            compileBase34_=compile_seconds_;
+        }
         history23_.push_back(std::move(gpu23_));
         gpu23_ = std::make_shared<Sample23>();
         stage23_ = 0;
@@ -5582,7 +5625,11 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     // Register constants (SQ_ALU_CONSTANT, uniform-register mode) recorded as slots 64 (VS) and 65 (PS);
     // the replay binds a blended copy (replay_vs_regs_/replay_ps_regs_) in place of the register file.
     const bool propsOn29_ = position_only_==4 && option23("NFS_REPLAY60_PROPS")==1;
+    // Capture on the CP, before Metal tessellates guest quads. These are
+    // vertex programs, independent of the PS, fetch and target specialization.
+    enum Solar34 : uint8_t { Other34, Dome34, Disc34, Fan34, Dirt34 };
     struct RegConstants {
+        Solar34 solar34=Other34;
         Props29::Mesh mesh29{};
         const uint8_t* data[2] = {nullptr, nullptr};
         uint32_t bytes[2] = {0, 0};
@@ -6816,10 +6863,39 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     const bool jump33_=Sprites4::enabled("NFS_REPLAY60_T10_JUMP");
     unsigned views33_=0,wire33_[3]{},sunDisk33_=0,sky33_=0,hud33_=0,newHud33_=0;
     unsigned rays33_=0;
+    struct FlareStats34 {
+        unsigned seen[5]{}, half[5]{}, variant=0, attempts=0, active=0;
+    } stats34_;
+    unsigned bypass34_=0, kept34_=0, ticks34_=0;
+    static bool zeroSun34(const uint32_t* v) {
+        return !(v[8] | v[9] | v[10]); // c2.rgb, positive zeroes only
+    }
+    static int onScreen34(const uint32_t* v) {
+        float m[16], dir[3];
+        std::memcpy(m,v,sizeof m);
+        std::memcpy(dir,v+36,sizeof dir);
+        auto axis=[&](int i){return m[i]*dir[0]+m[i+4]*dir[1]+m[i+8]*dir[2];};
+        const float w=axis(3), x=std::abs(axis(0)), y=std::abs(axis(1));
+        if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(w))) return -1;
+        if (w>0 && x<w && y<w) return 1;
+        return (w<=0 || x>1.25f*w || y>1.25f*w) ? 0 : -1;
+    }
+    void logFlare34() {
+        if (flare34_ && ++stats34_.attempts==300) {
+            auto& f=stats34_;
+            std::fprintf(stderr,"nfs: t34 flare/300 half/seen sky=%u/%u disk=%u/%u fan=%u/%u dirt=%u/%u variants=%u nonzero=%u\n",
+                f.half[Dome34],f.seen[Dome34],f.half[Disc34],f.seen[Disc34],
+                f.half[Fan34],f.seen[Fan34],f.half[Dirt34],f.seen[Dirt34],f.variant,f.active);
+            f={};
+        }
+        if (noStall34_ && ++ticks34_==300) {
+            std::fprintf(stderr,"nfs: t34 nostall/300 visibilityBypass=%u kept=%u\n",bypass34_,kept34_);
+            bypass34_=kept34_=ticks34_=0;
+        }
+    }
     bool rays33(const RegConstants& rc){
-        if(rc.depth || rc.bytes[0]!=48 ||
-           !((rc.shader[0]==0xa6b8fbc1f0421c22ull && rc.shader[1]==0x0d72b3cabd0047cbull) ||
-             (rc.shader[0]==0xaa189bafdf8a0837ull && rc.shader[1]==0x9e57d23ea2dad530ull)))return false;
+        // T11 dispatch has already qualified the guest program and TV pass.
+        if (rc.bytes[0]<48 || rc.bytes[0]>4096) return false;
         // c1 is the unit solar vector in view space, without projection
         // scale. The associated screen dirt and fullscreen fan stay fixed.
         using V=Sprites4::V;
@@ -6836,21 +6912,24 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         if(!(mid.len2()>3.8f && mid.len2()<4.02f))return false;
         mid=mid*(1.f/std::sqrt(mid.len2()));
         auto& out=replay_reg_scratch_[0];
-        out.assign(rc.data[0],rc.data[0]+48);
+        out.assign(rc.data[0],rc.data[0]+rc.bytes[0]);
         std::memcpy(out.data()+16,&mid,12);
-        replay_vs_regs_=out.data();++rays33_;return true;
+        replay_vs_regs_=out.data();return true;
     }
     bool offsetView33(const RegConstants& rc){
         unsigned bank=3,off=0,eye=0;
         const auto vs=rc.shader[0], ps=rc.shader[1];
-        if(rc.depth!=0xf58e0000)return false;
-        if(wires33_){
+        const bool solar=flare34_ && (rc.solar34==Dome34 || rc.solar34==Disc34);
+        if(!solar && rc.depth!=0xf58e0000)return false;
+        if(!solar && wires33_){
             if(vs==0x2926821f598343b8ull && ps==0xc813cdaedcbe4f3dull){bank=0;off=2;eye=6;}
             if(vs==0x2d45a6b23155e4f4ull && ps==0x38195767804d9a48ull){bank=1;off=1;eye=5;}
             if(vs==0x84816f0724a084baull && ps==0x58c358115fe70956ull){bank=2;off=2;eye=14;}
         }
-        const bool disk=sun33_ && vs==0x6cb74c7611a12b54ull && ps==0xe93db4c02238efeaull && rc.bytes[0]==112;
-        const bool sky=sun33_ && vs==0x47e1b162d848483full && ps==0x56d13f4e46f77152ull && rc.bytes[0]==240;
+        const bool disk=solar ? (rc.solar34==Disc34 && rc.bytes[0]>=112) :
+            sun33_ && vs==0x6cb74c7611a12b54ull && ps==0xe93db4c02238efeaull && rc.bytes[0]==112;
+        const bool sky=solar ? (rc.solar34==Dome34 && rc.bytes[0]>=240) :
+            sun33_ && vs==0x47e1b162d848483full && ps==0x56d13f4e46f77152ull && rc.bytes[0]==240;
         if(bank==3 && !sky && !disk)return false;
         if(disk)off=3;
         const auto* src=rc.data[0];
@@ -6883,8 +6962,8 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 float v;std::memcpy(&v,src+112+4*i,4);
                 if(std::abs(v-real.eye[i])<.01f)std::memcpy(out.data()+112+4*i,&half.eye[i],4);
             }
-            ++sky33_;
-        }else ++sunDisk33_;
+            if (sun33_) ++sky33_;
+        }else if (sun33_) ++sunDisk33_;
         replay_vs_regs_=out.data();return true;
     }
     const bool strips33_=Sprites4::enabled("NFS_REPLAY60_T10_SKIDS");
@@ -6943,9 +7022,27 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         }
         if (found) replay_draw_ = j + 1;
         else ++rb_mismatch_;
+        // The fullscreen fan and dirt quads have THREE rows. Dispatch
+        // before the generic four-row camera guard, after advancing the cursor.
+        if (flare34_ && rc.solar34!=Other34) {
+            const auto kind=rc.solar34;
+            ++stats34_.seen[kind];
+            if (!rc.data[0] || rc.bytes[0]>4096) return;
+            const bool ray=kind==Fan34 || kind==Dirt34;
+            if (ray && rc.bytes[0]>=48) {
+                uint32_t gain[3]; std::memcpy(gain,rc.data[0]+32,12);
+                stats34_.active+=bool(gain[0]|gain[1]|gain[2]);
+            }
+            if (cam_state_==2 && (ray ? rays33(rc) : offsetView33(rc))) {
+                ++stats34_.half[kind];
+                if (ray && sun33_) ++rays33_;
+                return;
+            }
+            // A failed shape candidate must not suppress normal selection.
+        }
         if (!cam_state_ || !rc.data[0] || rc.bytes[0] < 64 || rc.bytes[0] > 4096) return;
-        if(sun33_ && cam_state_==2 && rays33(rc))return;
-        if ((wires33_ || sun33_) && cam_state_==2 && offsetView33(rc))return;
+        if ((!flare34_ || rc.solar34==Other34) && (wires33_ || sun33_) &&
+            cam_state_==2 && offsetView33(rc))return;
         if ((ribbons32_ || strips33_) && (cam_state_==2 || strips33_) && skid32(rc)) return;
         if (glow_cam_ && cam_state_ == 2) { // Neon (2026-12-14): light glow/flare + visibility probe keep the TV camera 1-2 rows lower
             const uint32_t at = rc.shader[0] == 0xadc16858b6e7e352ull ? 32u : rc.shader[0] == 0x84d3e5289b35d073ull ? 16u : 0u;
@@ -7171,6 +7268,7 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         EncoderState state;
         uint32_t instances, count, record;
         bool discard, shadowCaster = false, strip33=false;
+        Solar34 solar34=Other34;
         unsigned spriteOffset4=~0u, spriteSize4=0;
         unsigned effect30 = 0;
         uint32_t depthAddr = 0;
@@ -7577,6 +7675,7 @@ kernel void gather30(device const uint* g0 [[buffer(0)]], device const uint* g1 
                 rc.shader[i] = d.shader[i];
             }
             rc.depth = d.depthAddr;
+            rc.solar34 = d.solar34;
             // A scissor/cull return may have recorded a bank without drawing.
             replay_draw_ = d.record;
             replay_vs_regs_ = replay_ps_regs_ = nullptr;
@@ -9862,6 +9961,57 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         const Target* alias = nullptr;
         id<MTLTexture> root = nil;
     };
+    Solar34 solar34=Other34;
+    bool zeroProbe34=false;
+    if ((flare34_ || noStall34_ || times34_) && colors[0] && !rasterizer_discard &&
+        !stream_out && vs->info.uses_registers) {
+        const auto color=colors[0]->address;
+        const auto rows=vs->info.register_count;
+        const auto vert=vs->glsl_hash, frag=ps->glsl_hash;
+        const auto* v=&regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2];
+        const bool scene=color==0xf5570000 || (depth && depth->address==0xf58e0000);
+        const bool overlay=!depth && (rows==3 || !rows);
+        // The guest program survives a different translation or PS. Avoid a
+        // second lookup on the common path and on unrelated material draws.
+        if (scene && rows==15 && vert==0x47e1b162d848483full) solar34=Dome34;
+        else if (scene && vert==0x6cb74c7611a12b54ull) solar34=Disc34;
+        else if (overlay && vert==0xa6b8fbc1f0421c22ull) solar34=Fan34;
+        else if (overlay && vert==0xaa189bafdf8a0837ull) solar34=Dirt34;
+        else if ((scene && (rows==15 || (rows==7 && d.count==4))) ||
+                 (overlay && color==0x1224c000)) {
+            const auto it=programs_.find((uint64_t{vs_addr}<<32)|vs_size);
+            const uint64_t guest=it==programs_.end()?0:it->second.hash;
+            if (scene && rows==15 && guest==0x55eae21b5a610371ull) solar34=Dome34;
+            else if (scene && (guest==0x695362cf18d39621ull ||
+                     (color==0xf5570000 && d.count==4 && rows==7 && !v[0] && !v[1] && !v[4] &&
+                      v[5]==0x3f800000u && !v[6] && !v[7] && !(v[8]|v[9]|v[10]|v[11]))))
+                solar34=Disc34; // still requires the entire TV VP at c3
+            else if (overlay && guest==0xf5386fb7ec9c398aull) solar34=Fan34;
+            else if (overlay && guest==0x2e5db081e6cb3eceull) solar34=Dirt34;
+        }
+        if (solar34!=Other34) {
+            const bool fan=solar34==Fan34, dirt=solar34==Dirt34;
+            const bool fanPair=fan && vert==0xa6b8fbc1f0421c22ull && frag==0x0d72b3cabd0047cbull;
+            const bool dirtPair=dirt && vert==0xaa189bafdf8a0837ull && frag==0x9e57d23ea2dad530ull;
+            if (times34_ && !replaying_ && gpu23_) {
+                if (solar34==Dome34) gpu23_->sun34=onScreen34(v);
+                if (fan) gpu23_->fan34=true;
+                if ((fan || dirt) && !zeroSun34(v)) gpu23_->lit34=true;
+            }
+            if (flare34_ && !replaying_ &&
+                ((solar34==Disc34 && (vert!=0x6cb74c7611a12b54ull || frag!=0xe93db4c02238efeaull ||
+                  rows!=7 || !depth || depth->address!=0xf58e0000)) ||
+                 (fan && !fanPair) || (dirt && !dirtPair))) {
+                if (!stats34_.variant++)
+                    std::fprintf(stderr,"nfs: t34 variant kind=%u vs=%016llx ps=%016llx rows=%u rt=%08x depth=%08x\n",
+                        unsigned(solar34),(unsigned long long)vert,(unsigned long long)frag,rows,
+                        color,depth?depth->address:0u);
+            }
+            // In these exact programs c2=0 forces v1.rgb=0. PS tex1.r
+            // only multiplies v1.rgb. Keep tex0, tex2, blend and alpha.
+            zeroProbe34=noStall34_ && rows==3 && (fanPair || dirtPair) && zeroSun34(v);
+        }
+    }
     Bound vs_textures[abi::kTextureSlots]{}, ps_textures[abi::kTextureSlots]{};
     bool samples_target = false; // a texture whose content came from a render target
     const auto bind_textures = [&](const Shader* s, uint32_t stage_idx, uint32_t resource_base, uint32_t sampler_base,
@@ -9880,8 +10030,13 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             }
             const bool compare = (s->info.shadow_mask >> slot) & 1;
             const bool valid = (words[6] >> 30) == (resource::kTypeValidTexture >> 30);
+            const bool dead34=zeroProbe34 && stage_idx==1 && slot==1 && valid &&
+                !compare && (words[2]<<8)==0xf5f68000 && null_texture()!=nil;
+            if (noStall34_ && stage_idx==1 && slot==1 && (solar34==Fan34 || solar34==Dirt34)) {
+                if (dead34) ++bypass34_; else ++kept34_;
+            }
             const Texture* t = nullptr;
-            if (valid) {
+            if (valid && !dead34) {
                 if (n60_fast_draw_) {
                     auto& tm = n60_tex_mru_[stage_idx][slot];
                     if (tm.tex != nullptr && tm.target_epoch == target_epoch_ && !tm.tex->dirty &&
@@ -10224,6 +10379,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         }
         rc.shader[0] = vs->glsl_hash;
         rc.shader[1] = ps->glsl_hash;
+        rc.solar34 = solar34;
         rc.color = colors[0] ? colors[0]->address : 0;
         rc.depth = depth ? depth->address : 0;
         if (vs->info.uses_registers) {
@@ -10913,6 +11069,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         if (d.count == 4 && colors[0] && !depth && (mips30_ || filters30_ || mask30_))
             b.effect30 = effect30(colors[0]->address, colors[0]->pitch, colors[0]->height);
         b.depthAddr = depth ? depth->address : 0;
+        b.solar34 = solar34;
         b.shadowCaster = !colors[0] && depth && casterMap32(depth->address) && depth->pitch == 1024 && depth->height == 1024;
         std::memcpy(b.tail, &dc.base_vertex, sizeof b.tail);
         if (indexed) {
