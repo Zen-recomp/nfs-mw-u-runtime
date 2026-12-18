@@ -40,7 +40,7 @@ uint64_t cafe_ppc_timebase(void);
 // to replace a guest function; call `name_orig` to reuse the original.
 #ifdef __APPLE__
 // Mach-O has no symbol aliases: `name` is a weak function that tail-calls `name_orig` (NFS probe, macOS port).
-#define PPC_WEAK_ALIAS(name)                                                   \
+#define PPC_WEAK_ALIAS_WEAK(name)                                              \
     extern "C" void name##_orig(::cafe::PPCContext& __restrict ctx,            \
                                 uint8_t* __restrict base);                     \
     extern "C" __attribute__((weak)) void name(::cafe::PPCContext& __restrict ctx, \
@@ -48,11 +48,61 @@ uint64_t cafe_ppc_timebase(void);
         [[clang::musttail]] return name##_orig(ctx, base);                     \
     }                                                                          \
     static_assert(true)
+// Non-weak direct wrapper for unhooked functions (NFS_DIRECT_CALLS=1 on
+// already-generated shards): no `weak` attribute and no `musttail`, so Clang
+// can inline `name_orig` into `name` and `name` into callers (and falls back
+// to a single sibling tail branch when not inlined).
+#define PPC_WEAK_ALIAS_DIRECT(name)                                            \
+    extern "C" void name##_orig(::cafe::PPCContext& __restrict ctx,            \
+                                uint8_t* __restrict base);                     \
+    extern "C" void name(::cafe::PPCContext& __restrict ctx,                   \
+                         uint8_t* __restrict base) {                           \
+        name##_orig(ctx, base);                                                \
+    }                                                                          \
+    static_assert(true)
 #else
-#define PPC_WEAK_ALIAS(name)                                                   \
+#define PPC_WEAK_ALIAS_WEAK(name)                                              \
     extern "C" void name(::cafe::PPCContext& __restrict ctx,                   \
                          uint8_t* __restrict base)                             \
         __attribute__((weak, alias(#name "_orig")))
+#define PPC_WEAK_ALIAS_DIRECT(name)                                            \
+    extern "C" void name(::cafe::PPCContext& __restrict ctx,                   \
+                         uint8_t* __restrict base)                             \
+        __attribute__((alias(#name "_orig")))
+#endif
+
+#if defined(NFS_DIRECT_CALLS) && NFS_DIRECT_CALLS && !defined(PPC_DIRECT_CALLS_GENERATED)
+// Runtime-hooked guest functions in Hawaii.rpx (runtime/src/nfs_*.cpp) that
+// must keep a weak wrapper + `_orig` body. Extra hooks can also be kept weak
+// via `-DPPC_HOOK_TAG_sub_XXXXXXXX=1`. Keep in sync with recomp/src/direct_hooks.h.
+#define PPC_HOOK_TAG_sub_020BDDC4 1
+#define PPC_HOOK_TAG_sub_026D0764 1
+#define PPC_HOOK_TAG_sub_02BB1BA0 1
+#define PPC_HOOK_TAG_sub_02BB3208 1
+#define PPC_HOOK_TAG_sub_02CA0B3C 1
+#define PPC_HOOK_TAG_sub_02CA4430 1
+#define PPC_HOOK_TAG_sub_02CA865C 1
+#define PPC_HOOK_TAG_sub_02CE4B14 1
+#define PPC_HOOK_TAG_sub_02FC884C 1
+#define PPC_HOOK_TAG_sub_0328B27C 1
+#define PPC_HOOK_TAG_sub_0328D158 1
+#define PPC_HOOK_TAG_sub_0328D360 1
+#define PPC_HOOK_TAG_sub_0328D570 1
+
+#define PPC_HOOK_SECOND(a, b, ...) b
+#define PPC_HOOK_SELECT(...) PPC_HOOK_SECOND(__VA_ARGS__)
+#define PPC_HOOK_MARK_1 _, 1,
+#define PPC_HOOK_DISPATCH_2(val) PPC_HOOK_SELECT(PPC_HOOK_MARK_##val 0, 0, 0)
+#define PPC_HOOK_DISPATCH_1(val) PPC_HOOK_DISPATCH_2(val)
+#define PPC_IS_HOOKED(name) PPC_HOOK_DISPATCH_1(PPC_HOOK_TAG_##name)
+
+#define PPC_WEAK_ALIAS_DISPATCH_1(name) PPC_WEAK_ALIAS_WEAK(name)
+#define PPC_WEAK_ALIAS_DISPATCH_0(name) PPC_WEAK_ALIAS_DIRECT(name)
+#define PPC_WEAK_ALIAS_DISPATCH_CAT(flag, name) PPC_WEAK_ALIAS_DISPATCH_##flag(name)
+#define PPC_WEAK_ALIAS_DISPATCH(flag, name) PPC_WEAK_ALIAS_DISPATCH_CAT(flag, name)
+#define PPC_WEAK_ALIAS(name) PPC_WEAK_ALIAS_DISPATCH(PPC_IS_HOOKED(name), name)
+#else
+#define PPC_WEAK_ALIAS(name) PPC_WEAK_ALIAS_WEAK(name)
 #endif
 
 #if defined(__clang__)
@@ -71,6 +121,9 @@ uint64_t cafe_ppc_timebase(void);
 // when the callee returns. That matches the guest only if the callee's blr
 // went to the address the call put in LR; anything else (longjmp-style
 // returns) must stop loudly rather than continue in the wrong place.
+#if defined(NFS_NO_RETCHECK) && NFS_NO_RETCHECK && !defined(PPC_CHECK_RETURNS)
+#define PPC_CHECK_RETURNS 0
+#endif
 #ifndef PPC_CHECK_RETURNS
 #define PPC_CHECK_RETURNS 1
 #endif
@@ -779,6 +832,21 @@ template <bool W>
     }
     ctx.f[frd].ps0 = ps0;
     ctx.f[frd].ps1 = ps1;
+}
+
+// Keep the original generic operations together out of line. Only the
+// format argument is specialized, never the guest memory or FP semantics.
+template <class Region>
+[[gnu::cold, gnu::noinline]] inline void psq_region_generic(Region& body) {
+    body.template operator()<false>();
+}
+
+template <class Region>
+[[gnu::always_inline]] inline void psq_region(uint32_t gqr0, Region body) {
+    if (__builtin_expect((gqr0 & 0x00040004u) == 0, 1))
+        body.template operator()<true>();
+    else
+        psq_region_generic(body);
 }
 
 template <bool W>

@@ -241,6 +241,28 @@ if(TARGET ttt2)
     message(STATUS "NFS build: CPU_TUNE=${NFS_CPU_TUNE} THINLTO=${NFS_THINLTO} ORDER_FILE=${NFS_ORDER_FILE}")
 endif()
 
+# Native 60 recompiler/codegen switches (opt-in, off by default):
+#   NFS_DIRECT_CALLS=ON  non-weak definitions for unhooked guest functions (unlocks inlining on macOS)
+#   NFS_NO_RETCHECK=ON   disable post-call PPC_CHECK_RETURN checks in generated code (PPC_CHECK_RETURNS=0)
+option(NFS_DIRECT_CALLS "Direct (non-weak) definitions for unhooked guest functions" OFF)
+option(NFS_NO_RETCHECK "Disable post-call PPC_CHECK_RETURN checks in generated code" OFF)
+if(TARGET ttt2)
+    if(NFS_DIRECT_CALLS AND NOT NFS_PROBE)
+        message(FATAL_ERROR "NFS_DIRECT_CALLS requires NFS_PROBE=ON (hook allowlist is for Hawaii.rpx)")
+    endif()
+    if(NFS_DIRECT_CALLS)
+        target_compile_definitions(ttt2_generated PRIVATE NFS_DIRECT_CALLS=1)
+        target_compile_definitions(ttt2 PRIVATE NFS_DIRECT_CALLS=1)
+    endif()
+    if(NFS_NO_RETCHECK)
+        target_compile_definitions(ttt2_generated PRIVATE NFS_NO_RETCHECK=1 PPC_CHECK_RETURNS=0)
+        target_compile_definitions(ttt2 PRIVATE NFS_NO_RETCHECK=1)
+    endif()
+    if(NFS_DIRECT_CALLS OR NFS_NO_RETCHECK)
+        message(STATUS "NFS codegen: DIRECT_CALLS=${NFS_DIRECT_CALLS} NO_RETCHECK=${NFS_NO_RETCHECK}")
+    endif()
+endif()
+
 # The players' launcher (launcher/): builds the game program on the player's
 # PC from their .wua, installs it and adds Tekken 7's characters.
 if(NOT APPLE) # (the players' launcher is Linux/Windows; the macOS NFS port runs ttt2 directly)

@@ -5,6 +5,7 @@
 #include "text.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 
@@ -35,25 +36,28 @@ public:
                              function_.size,
                              entry.address != function_.address ? " (alternate entry)"
                                                                  : "");
-        out_ += text::format("PPC_FUNC({}_orig) {{\n", name);
+        const bool direct = options_.direct_calls && !options_.weak_hooks.count(entry.address);
+        out_ += direct ? text::format("PPC_FUNC({}) {{\n", name)
+                       : text::format("PPC_FUNC({}_orig) {{\n", name);
         if (entry.address != function_.address) {
             line(text::format("goto loc_{:08X};", entry.address));
         }
         const uint32_t end = function_.address + function_.size;
-        for (uint32_t a = function_.address; a < end; a += 4) {
-            const uint32_t w = program_.word(a);
-            if (function_.labels.count(a)) {
-                out_ += text::format("loc_{:08X}:\n", a);
+        // Translation-time opt-in only. No environment lookup in the game.
+        static const bool fast = [] {
+            const char* v = std::getenv("NFS_PS_FASTPATH");
+            return v && v[0] == '1' && !v[1];
+        }();
+        for (uint32_t a = function_.address; a < end;) {
+            if (fast) {
+                const uint32_t next = psq_region(a, end);
+                if (next != a) {
+                    a = next;
+                    continue;
+                }
             }
-            if (options_.comments) {
-                out_ += text::format("\t// {:08X} {:08X}  {}\n", a, w,
-                                     ppc::disassemble(w, a));
-            }
-            if (options_.mid_hooks && std::find(std::begin(kMidHooks), std::end(kMidHooks), a) != std::end(kMidHooks)) {
-                referenced_.insert(mid_hook_name(a));
-                line(text::format("{}(ctx, base);", mid_hook_name(a)));
-            }
-            instruction(a, w);
+            emit_one(a);
+            a += 4;
         }
         if (program_.falls_off_end(function_)) {
             if (program_.entries.count(end)) {
@@ -70,6 +74,96 @@ public:
 
 private:
     void line(const std::string& text) { out_ += "\t" + text + "\n"; }
+
+    bool hooked(uint32_t a) const {
+        return options_.mid_hooks &&
+               std::find(std::begin(kMidHooks), std::end(kMidHooks), a) != std::end(kMidHooks);
+    }
+
+    void label(uint32_t a) {
+        if (function_.labels.count(a)) out_ += text::format("loc_{:08X}:\n", a);
+    }
+
+    void comment(uint32_t a, uint32_t w) {
+        if (options_.comments) {
+            out_ += text::format("\t// {:08X} {:08X}  {}\n", a, w, ppc::disassemble(w, a));
+        }
+    }
+
+    void emit_one(uint32_t a) {
+        const uint32_t w = program_.word(a);
+        if (!in_psq_region_) label(a);
+        comment(a, w);
+        if (hooked(a)) {
+            referenced_.insert(mid_hook_name(a));
+            line(text::format("{}(ctx, base);", mid_hook_name(a)));
+        }
+        instruction(a, w);
+    }
+
+    // Only ordinary instructions in these decoder groups. In particular, no
+    // branches, traps, SPR writes, OS calls, atomics, cache ops or barriers.
+    static bool psq_safe(Op op, uint32_t w) {
+        if (op >= Op::fadd && ppc::has_record_form(op) && ppc::rc(w)) return false;
+        return (op >= Op::addi && op <= Op::stswx) || (op >= Op::mcrf && op <= Op::mcrxr) ||
+               (op >= Op::lfs && op <= Op::fcmpo) || (op >= Op::psq_l && op <= Op::ps_cmpo1);
+    }
+
+    static bool pair_zero(Op op, uint32_t w) {
+        if (op == Op::psq_l || op == Op::psq_lu || op == Op::psq_st || op == Op::psq_stu)
+            return !ppc::psq_w(w) && ppc::psq_i(w) == 0;
+        if (op == Op::psq_lx || op == Op::psq_lux || op == Op::psq_stx || op == Op::psq_stux)
+            return !ppc::psqx_w(w) && ppc::psqx_i(w) == 0;
+        return false;
+    }
+
+    // Scan one single-entry block. Labels include switch and alternate
+    // entries. Keep the public label outside the guard. Only a closing bc
+    // back to this exact head can be moved inside the specialization.
+    uint32_t psq_region(uint32_t start, uint32_t end) {
+        uint32_t stop = start, first = end, last = start, pairs = 0;
+        bool loop = false;
+        for (; stop < end; stop += 4) {
+            if (hooked(stop) || (stop != start && function_.labels.count(stop))) break;
+            const uint32_t w = program_.word(stop);
+            const Op op = ppc::decode(w);
+            if (!psq_safe(op, w)) {
+                loop = op == Op::bc && !ppc::lk(w) && stop != start &&
+                       program_.branch_destination(stop, w) == start;
+                break;
+            }
+            if (pair_zero(op, w)) {
+                first = std::min(first, stop);
+                last = stop + 4;
+                ++pairs;
+            }
+        }
+        // Amortize the guard and avoid cloning a large unrelated prefix/suffix.
+        if (pairs < (loop ? 2u : 4u)) {
+            for (uint32_t a = start; a < stop; a += 4) emit_one(a);
+            return stop;
+        }
+        if (loop) {
+            first = start;
+            last = stop;
+        }
+        for (uint32_t a = start; a < first; a += 4) emit_one(a);
+        label(first);
+        line("ppc::psq_region(ctx.gqr[0], [&]<bool fixed_ps>() __attribute__((always_inline)) {");
+        in_psq_region_ = true;
+        if (loop) line("do {");
+        for (uint32_t a = first; a < last; a += 4) emit_one(a);
+        if (loop) {
+            const uint32_t w = program_.word(stop);
+            comment(stop, w);
+            const auto test = condition(ppc::rd(w), ppc::ra(w));
+            line("} while (" + (test.empty() ? "true" : test) + ");");
+        }
+        in_psq_region_ = false;
+        line("});");
+        for (uint32_t a = last; a < stop; a += 4) emit_one(a);
+        return loop ? stop + 4 : stop;
+    }
 
     static std::string r(uint32_t n) { return text::format("ctx.r[{}]", n); }
     static std::string f0(uint32_t n) { return text::format("ctx.f[{}].ps0", n); }
@@ -947,8 +1041,10 @@ private:
     void psq(bool load, bool update, const std::string& ea, uint32_t fr, bool w_bit,
              uint32_t gqr, uint32_t ra) {
         std::string body = text::format("const uint32_t ea = {}; ", ea);
-        body += text::format("ppc::psq_{}<{}>(ctx, base, {}, ea, ctx.gqr[{}]);",
-                             load ? "load" : "store", w_bit, fr, gqr);
+        const auto format = in_psq_region_ && !w_bit && gqr == 0
+            ? "fixed_ps ? 0u : ctx.gqr[0]" : text::format("ctx.gqr[{}]", gqr);
+        body += text::format("ppc::psq_{}<{}>(ctx, base, {}, ea, {});",
+                             load ? "load" : "store", w_bit, fr, format);
         if (update) {
             body += text::format(" {} = ea;", r(ra));
         }
@@ -959,6 +1055,7 @@ private:
     const FunctionInfo& function_;
     const EmitOptions& options_;
     std::set<std::string>& referenced_;
+    bool in_psq_region_ = false;
     std::string out_;
 };
 
