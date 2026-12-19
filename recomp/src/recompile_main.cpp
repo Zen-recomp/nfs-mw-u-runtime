@@ -24,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +113,7 @@ struct Options {
     bool comments = true;
     bool direct_calls = false; // NFS_DIRECT_CALLS=1 or --direct-calls (default off)
     bool no_retcheck = false;  // NFS_NO_RETCHECK=1 or --no-retcheck (default off)
+    bool fp_lean = false;      // NFS_FP_LEAN=1 or --fp-lean (default off)
     std::set<uint32_t> extra_weak_hooks; // NFS_KEEP_WEAK or --keep-weak
     size_t shard_instructions = 24000;
     std::vector<std::pair<uint32_t, uint32_t>> only; // address ranges, for tests
@@ -203,7 +205,11 @@ int run(const Options& options) {
     fs::create_directories(options.output);
     std::vector<std::string> shard_names(shards.size());
     std::vector<int> changed(shards.size());
-    recomp::EmitOptions emit{options.comments, true, options.direct_calls, {}};
+    std::atomic<size_t> fp_lean_hits{0};
+    std::atomic<size_t> fp_lean_total{0};
+    recomp::EmitOptions emit{options.comments, true, options.direct_calls, {}, options.fp_lean,
+                             options.fp_lean ? &fp_lean_hits : nullptr,
+                             options.fp_lean ? &fp_lean_total : nullptr};
     if (options.direct_calls) {
         emit.weak_hooks.insert(std::begin(recomp::kNfsDirectCallHooks),
                                std::end(recomp::kNfsDirectCallHooks));
@@ -235,6 +241,9 @@ int run(const Options& options) {
         }
         if (options.no_retcheck) {
             text += "#ifndef PPC_CHECK_RETURNS\n#define PPC_CHECK_RETURNS 0\n#endif\n";
+        }
+        if (options.fp_lean) {
+            text += "#ifndef NFS_FP_LEAN\n#define NFS_FP_LEAN 1\n#endif\n";
         }
         text += "#include \"cafe/ppc_ops.h\"\n\nnamespace ppc = ::cafe::ppc;\n\n";
         for (const auto& name : defined) {
@@ -368,6 +377,13 @@ int run(const Options& options) {
     if (options.no_retcheck) {
         std::printf("return checks: OFF (NFS_NO_RETCHECK=1 -> PPC_CHECK_RETURNS=0)\n");
     }
+    if (options.fp_lean) {
+        const size_t hits = fp_lean_hits.load(std::memory_order_relaxed);
+        const size_t total = fp_lean_total.load(std::memory_order_relaxed);
+        const double pct = total ? 100.0 * static_cast<double>(hits) / static_cast<double>(total) : 0.0;
+        std::printf("fp lean: ON (%zu/%zu single/ps ops lowered to native f32, %.1f%%)\n",
+                    hits, total, pct);
+    }
     return 0;
 }
 
@@ -377,6 +393,7 @@ int main(int argc, char** argv) {
     Options options;
     options.direct_calls = env_flag_enabled("NFS_DIRECT_CALLS");
     options.no_retcheck = env_flag_enabled("NFS_NO_RETCHECK");
+    options.fp_lean = env_flag_enabled("NFS_FP_LEAN");
     try {
         if (const char* extra = std::getenv("NFS_KEEP_WEAK")) {
             parse_hook_list(extra, options.extra_weak_hooks);
@@ -398,6 +415,8 @@ int main(int argc, char** argv) {
             options.direct_calls = true;
         } else if (arg == "--no-retcheck") {
             options.no_retcheck = true;
+        } else if (arg == "--fp-lean") {
+            options.fp_lean = true;
         } else if (arg == "--keep-weak" && i + 1 < argc) {
             try {
                 parse_hook_list(argv[++i], options.extra_weak_hooks);
@@ -423,7 +442,7 @@ int main(int argc, char** argv) {
     if (positional.size() != 2) {
         std::fprintf(stderr,
                      "usage: %s Tekken.rpx OUTPUT_DIR [--all] [--no-comments] [--any-rpx]\n"
-                     "       [--direct-calls] [--no-retcheck] [--keep-weak ADDR[,ADDR]...]\n"
+                     "       [--direct-calls] [--no-retcheck] [--fp-lean] [--keep-weak ADDR[,ADDR]...]\n"
                      "       [--shard-instructions N] [--only LO-HI]...\n",
                      argv[0]);
         return 2;

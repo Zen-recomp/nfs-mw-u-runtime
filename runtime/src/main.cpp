@@ -163,14 +163,20 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "ttt2: loaded image, entry 0x%08X, %zu/%zu guest entries compiled\n",
                  image.entry_point, cafe_program_info.compiled_entries,
                  cafe_program_info.total_entries);
-#if (defined(NFS_DIRECT_CALLS) && NFS_DIRECT_CALLS) || (defined(NFS_NO_RETCHECK) && NFS_NO_RETCHECK)
-    std::fprintf(stderr, "nfs: build_flags: direct_calls=%d no_retcheck=%d\n",
+#if (defined(NFS_DIRECT_CALLS) && NFS_DIRECT_CALLS) || (defined(NFS_NO_RETCHECK) && NFS_NO_RETCHECK) || \
+    (defined(NFS_FP_LEAN) && NFS_FP_LEAN)
+    std::fprintf(stderr, "nfs: build_flags: direct_calls=%d no_retcheck=%d fp_lean=%d\n",
 #if defined(NFS_DIRECT_CALLS) && NFS_DIRECT_CALLS
                  1,
 #else
                  0,
 #endif
 #if defined(NFS_NO_RETCHECK) && NFS_NO_RETCHECK
+                 1,
+#else
+                 0,
+#endif
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
                  1
 #else
                  0

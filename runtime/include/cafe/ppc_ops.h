@@ -387,6 +387,12 @@ inline void dcbz(uint8_t* base, uint32_t ea) {
     const uint32_t aligned = ea & ~31u;
     uint8_t* line = base + aligned;
     for (int i = 0; i < 32; i += 8) mem::store<mem::u64>(line + i, uint64_t{0});
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
+    // Fast pre-fence check: aligned 32-byte line cannot cross a 4 KiB page boundary;
+    // lwarx marks page_active with SEQ_CST before reserving, so pages that have never
+    // seen lwarx need no full memory barrier or granule walk.
+    if (__builtin_expect(!resv::page_is_active(aligned >> resv::kPageShift), 1)) return;
+#endif
     resv::invalidate_range(aligned, 32);
 }
 
@@ -538,12 +544,18 @@ constexpr uint64_t kFrac = 0x000FFFFFFFFFFFFFull;
 inline double default_nan() { return from_bits(0x7FF8000000000000ull); }
 inline double quiet(double d) { return from_bits(bits(d) | 0x0008000000000000ull); }
 
-[[gnu::cold]] inline double nan_result(double a, double b) {
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
+#define PPC_COLD_HELPER [[gnu::cold, gnu::noinline]]
+#else
+#define PPC_COLD_HELPER [[gnu::cold]]
+#endif
+
+PPC_COLD_HELPER inline double nan_result(double a, double b) {
     if (std::isnan(a)) return quiet(a);
     if (std::isnan(b)) return quiet(b);
     return default_nan();
 }
-[[gnu::cold]] inline double nan_result(double a, double b, double c) {
+PPC_COLD_HELPER inline double nan_result(double a, double b, double c) {
     if (std::isnan(a)) return quiet(a);
     if (std::isnan(b)) return quiet(b);
     if (std::isnan(c)) return quiet(c);
@@ -557,6 +569,23 @@ inline double round_single(double d) {
 // Single-precision multiplies use frC with its significand rounded to 25
 // bits, a half unit rounding up. A denormal double's 25 bits start at its
 // leading one; one with fewer significant bits is used as it is.
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
+[[gnu::cold, gnu::noinline]] inline double round_25bit_subnormal(uint64_t v) {
+    const uint64_t frac = v & kFrac;
+    const int lead = 63 - std::countl_zero(frac);
+    if (lead < 25) return from_bits(v);
+    const uint64_t unit = uint64_t{1} << (lead - 24);
+    const uint64_t kept = v & ~(unit - 1);
+    return from_bits((v & (unit >> 1)) ? kept + unit : kept);
+}
+inline double round_25bit(double d) {
+    const uint64_t v = bits(d);
+    if (__builtin_expect(((v & ~kSign) - 1ull) < kFrac, 0)) {
+        return round_25bit_subnormal(v);
+    }
+    return from_bits((v + 0x08000000ull) & ~0x0FFFFFFFull);
+}
+#else
 inline double round_25bit(double d) {
     const uint64_t v = bits(d);
     const uint64_t frac = v & kFrac;
@@ -568,6 +597,7 @@ inline double round_25bit(double d) {
     const uint64_t kept = v & ~(unit - 1);
     return from_bits((v & (unit >> 1)) ? kept + unit : kept);
 }
+#endif
 
 inline double add(double a, double b) {
     const double r = a + b;
@@ -586,6 +616,19 @@ inline double div(double a, double b) {
     return r == r ? r : nan_result(a, b);
 }
 
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
+[[gnu::cold, gnu::noinline]] inline double madd_halfway_fix(double a, double cr, double addend,
+                                                            double r, uint64_t rb) {
+    const double a1 = addend - r;
+    const double b1 = r + a1;
+    const double err = std::fma(a, cr, a1) + (addend - b1);
+    if (err != 0.0) {
+        return from_bits((err > 0.0) == (r > 0.0) ? rb + 1 : rb - 1);
+    }
+    return r;
+}
+#endif
+
 // fmadd family: a*c + b (or - b), fused, NaN priority a, b, c with the
 // un-negated b. The single-precision form rounds frC to 25 bits and corrects
 // the one case where rounding the fused double result to single would
@@ -601,6 +644,11 @@ inline double madd(double a, double c, double b) {
         const double cr = round_25bit(c);
         r = std::fma(a, cr, addend);
         const uint64_t rb = bits(r);
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
+        if (__builtin_expect((rb & 0x1FFFFFFFull) == 0x10000000ull, 0)) {
+            r = madd_halfway_fix(a, cr, addend, r, rb);
+        }
+#else
         if ((rb & 0x1FFFFFFFull) == 0x10000000ull) {
             const double a1 = addend - r;
             const double b1 = r + a1;
@@ -609,10 +657,43 @@ inline double madd(double a, double c, double b) {
                 r = from_bits((err > 0.0) == (r > 0.0) ? rb + 1 : rb - 1);
             }
         }
+#endif
     }
     return r == r ? r : nan_result(a, b, c);
 }
 inline double negate_unless_nan(double d) { return d == d ? -d : d; }
+
+// Native single-precision helpers for operands provably holding 24-bit floats
+// (emitted only by cafe-recomp --fp-lean): bit-exact with round_single(double op)
+// including PPC NaN priority/payloads, without round_25bit or halfway bit checks.
+inline double add_f32(double a, double b) {
+    const float r = static_cast<float>(a) + static_cast<float>(b);
+    return r == r ? static_cast<double>(r) : nan_result(a, b);
+}
+inline double sub_f32(double a, double b) {
+    const float r = static_cast<float>(a) - static_cast<float>(b);
+    return r == r ? static_cast<double>(r) : nan_result(a, b);
+}
+inline double mul_f32(double a, double c) {
+    const float r = static_cast<float>(a) * static_cast<float>(c);
+    return r == r ? static_cast<double>(r) : nan_result(a, c);
+}
+inline double div_f32(double a, double b) {
+    const float r = static_cast<float>(a) / static_cast<float>(b);
+    return r == r ? static_cast<double>(r) : nan_result(a, b);
+}
+template <bool subtract>
+inline double madd_f32(double a, double c, double b) {
+    const float r = std::fmaf(static_cast<float>(a), static_cast<float>(c),
+                              subtract ? -static_cast<float>(b) : static_cast<float>(b));
+    return r == r ? static_cast<double>(r) : nan_result(a, b, c);
+}
+template <bool subtract>
+inline double nmadd_f32(double a, double c, double b) {
+    const float r = std::fmaf(static_cast<float>(a), static_cast<float>(c),
+                              subtract ? -static_cast<float>(b) : static_cast<float>(b));
+    return r == r ? static_cast<double>(-r) : nan_result(a, b, c);
+}
 
 inline double fsel(double a, double b, double c) { return a >= -0.0 ? c : b; }
 
@@ -650,7 +731,7 @@ inline double fcti(double b, bool toward_zero) {
 }
 
 // Bit-exact single <-> double conversions used by FP loads and stores.
-[[gnu::cold]] inline uint64_t single_nan_to_double(uint32_t x) {
+PPC_COLD_HELPER inline uint64_t single_nan_to_double(uint32_t x) {
     const uint64_t y = (x >> 30) & 1;
     const uint64_t z = (y << 61) | (y << 60) | (y << 59);
     return (uint64_t{x & 0xC0000000u} << 32) | z |
@@ -658,9 +739,15 @@ inline double fcti(double b, bool toward_zero) {
 }
 // lfs keeps signalling NaNs signalling, which a host conversion would not.
 inline double load_single(uint32_t x) {
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
+    if (__builtin_expect((x & 0x7FFFFFFFu) > 0x7F800000u, 0)) {
+        return from_bits(single_nan_to_double(x));
+    }
+#else
     if (__builtin_expect((x & 0x7F800000u) == 0x7F800000u && (x & 0x007FFFFFu) != 0, 0)) {
         return from_bits(single_nan_to_double(x));
     }
+#endif
     return static_cast<double>(std::bit_cast<float>(x));
 }
 // stfs converts without rounding, as the PowerPC architecture defines it
@@ -668,6 +755,28 @@ inline double load_single(uint32_t x) {
 // double whose biased exponent is 874..896, too small for a normal single,
 // is denormalised by shifting its significand right; any other is stored as
 // its sign and top exponent bit followed by bits 5..34.
+#if defined(NFS_FP_LEAN) && NFS_FP_LEAN
+[[gnu::cold, gnu::noinline]] inline uint32_t store_single_denorm(uint64_t frs, uint32_t exponent) {
+    const uint64_t significand = (frs & kFrac) | (uint64_t{1} << 52);
+    return (static_cast<uint32_t>(frs >> 32) & 0x80000000u) |
+           static_cast<uint32_t>(significand >> (926 - exponent));
+}
+inline uint32_t store_single(double d) {
+    const uint64_t frs = bits(d);
+    const uint32_t exponent = static_cast<uint32_t>(frs >> 52) & 0x7FF;
+    if (__builtin_expect(exponent - 874u <= 22u, 0)) {
+        return store_single_denorm(frs, exponent);
+    }
+    return static_cast<uint32_t>(((frs >> 32) & 0xC0000000u) | ((frs >> 29) & 0x3FFFFFFFu));
+}
+// Paired-single stores give a signed zero for what would be a single denormal.
+inline uint32_t store_single_ftz(double d) {
+    const uint64_t frs = bits(d);
+    const uint32_t normal = static_cast<uint32_t>(((frs >> 32) & 0xC0000000u) | ((frs >> 29) & 0x3FFFFFFFu));
+    const uint32_t zero = static_cast<uint32_t>(frs >> 32) & 0x80000000u;
+    return ((frs & ~kSign) - 1ull) < 0x380FFFFFFFFFFFFFull ? zero : normal;
+}
+#else
 inline uint32_t store_single(double d) {
     const uint64_t frs = bits(d);
     const uint32_t exponent = static_cast<uint32_t>(frs >> 52) & 0x7FF;
@@ -687,6 +796,18 @@ inline uint32_t store_single_ftz(double d) {
         return static_cast<uint32_t>(frs >> 32) & 0x80000000u;
     }
     return static_cast<uint32_t>(((frs >> 32) & 0xC0000000u) | ((frs >> 29) & 0x3FFFFFFFu));
+}
+#endif
+#undef PPC_COLD_HELPER
+
+// For values provably produced by single-precision arithmetic (never sNaN,
+// already 24-bit single): bit-exact with store_single / store_single_ftz.
+inline uint32_t store_single_f32(double d) {
+    return std::bit_cast<uint32_t>(static_cast<float>(d));
+}
+inline uint32_t store_single_ftz_f32(double d) {
+    const uint32_t u = std::bit_cast<uint32_t>(static_cast<float>(d));
+    return (u & 0x7F800000u) == 0 ? (u & 0x80000000u) : u;
 }
 
 // fres and frsqrte read the processor's estimate tables: the leading bits
@@ -906,6 +1027,22 @@ template <bool W>
             st32(base, ea, w0);
         } else {
             const uint32_t w1 = store_single_ftz(ctx.f[frs].ps1);
+            st64(base, ea, (uint64_t{w0} << 32) | w1);
+        }
+        return;
+    }
+    psq_store_quantized<W>(ctx, base, frs, ea, gqr);
+}
+
+template <bool W>
+[[gnu::always_inline]] inline void psq_store_f32(const PPCContext& ctx, uint8_t* base, uint32_t frs,
+                                                 uint32_t ea, uint32_t gqr) {
+    if (__builtin_expect((gqr & 4u) == 0, 1)) {
+        const uint32_t w0 = store_single_ftz_f32(ctx.f[frs].ps0);
+        if constexpr (W) {
+            st32(base, ea, w0);
+        } else {
+            const uint32_t w1 = store_single_ftz_f32(ctx.f[frs].ps1);
             st64(base, ea, (uint64_t{w0} << 32) | w1);
         }
         return;

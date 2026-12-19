@@ -2,6 +2,8 @@
 
 #include "program.h"
 
+#include <atomic>
+#include <cstddef>
 #include <set>
 #include <string>
 
@@ -12,6 +14,9 @@ struct EmitOptions {
     bool mid_hooks = true; // calls to the runtime before the instructions of mid_hooks.h
     bool direct_calls = false; // emit strong PPC_FUNC(name) directly unless in weak_hooks
     std::set<uint32_t> weak_hooks; // entries that keep PPC_WEAK_ALIAS + `_orig`
+    bool fp_lean = false; // lower provably 24-bit single/ps ops to native float helpers
+    std::atomic<size_t>* fp_lean_hits = nullptr;
+    std::atomic<size_t>* fp_lean_total = nullptr;
 };
 
 // The name of the runtime function called before the instruction at `address`.

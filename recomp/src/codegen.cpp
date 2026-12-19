@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <iterator>
 #include <stdexcept>
+#include <unordered_map>
+#include <vector>
 
 namespace cafe::recomp {
 namespace {
@@ -42,6 +44,10 @@ public:
         if (entry.address != function_.address) {
             line(text::format("goto loc_{:08X};", entry.address));
         }
+        if (options_.fp_lean) {
+            analyze_fp_dataflow(entry.address);
+            fp_ = lookup_in_state(function_.address);
+        }
         const uint32_t end = function_.address + function_.size;
         // Translation-time opt-in only. No environment lookup in the game.
         static const bool fast = [] {
@@ -69,10 +75,405 @@ public:
             }
         }
         out_ += "}\n\n";
+        if (options_.fp_lean_hits) {
+            options_.fp_lean_hits->fetch_add(fp_lean_hits_, std::memory_order_relaxed);
+        }
+        if (options_.fp_lean_total) {
+            options_.fp_lean_total->fetch_add(fp_lean_total_, std::memory_order_relaxed);
+        }
         return std::move(out_);
     }
 
 private:
+    // Per-function forward dataflow state for 24-bit single-precision tracking
+    // (active only when options_.fp_lean is true):
+    //   s0/s1: lane holds a 24-bit float widened to double (may still be sNaN from load_single).
+    //   q0/q1: subset of s0/s1 provably not an sNaN (safe for store_single_f32 / round_single elision).
+    struct FpState {
+        uint32_t s0 = 0;
+        uint32_t s1 = 0;
+        uint32_t q0 = 0;
+        uint32_t q1 = 0;
+
+        bool operator==(const FpState&) const = default;
+        static FpState top() { return {~0u, ~0u, ~0u, ~0u}; }
+        void meet(const FpState& o) {
+            s0 &= o.s0;
+            s1 &= o.s1;
+            q0 &= o.q0;
+            q1 &= o.q1;
+        }
+        static uint32_t bit(uint32_t fr) { return uint32_t{1} << fr; }
+        bool has_s0(uint32_t fr) const { return (s0 & bit(fr)) != 0; }
+        bool has_s1(uint32_t fr) const { return (s1 & bit(fr)) != 0; }
+        bool has_q0(uint32_t fr) const { return (q0 & bit(fr)) != 0; }
+        bool has_q1(uint32_t fr) const { return (q1 & bit(fr)) != 0; }
+        static void set_bit(uint32_t& mask, uint32_t fr, bool v) {
+            if (v) mask |= bit(fr);
+            else mask &= ~bit(fr);
+        }
+        void clear_lane0(uint32_t fr) {
+            const uint32_t m = bit(fr);
+            s0 &= ~m;
+            q0 &= ~m;
+        }
+        void set_both_qsingle(uint32_t fr) {
+            const uint32_t m = bit(fr);
+            s0 |= m;
+            s1 |= m;
+            q0 |= m;
+            q1 |= m;
+        }
+        void set_both_single_load(uint32_t fr, bool q1_known = false) {
+            const uint32_t m = bit(fr);
+            s0 |= m;
+            s1 |= m;
+            q0 &= ~m;
+            set_bit(q1, fr, q1_known);
+        }
+        void assign_lane0(uint32_t fr, bool sv, bool qv) {
+            set_bit(s0, fr, sv);
+            set_bit(q0, fr, qv);
+        }
+        void copy_lane0(uint32_t dst, uint32_t src) {
+            assign_lane0(dst, has_s0(src), has_q0(src));
+        }
+        void copy_both(uint32_t dst, uint32_t src) {
+            merge_lanes(dst, has_s0(src), has_q0(src), has_s1(src), has_q1(src));
+        }
+        void merge_lanes(uint32_t dst, bool sv0, bool qv0, bool sv1, bool qv1) {
+            set_bit(s0, dst, sv0);
+            set_bit(q0, dst, qv0);
+            set_bit(s1, dst, sv1);
+            set_bit(q1, dst, qv1);
+        }
+    };
+
+    bool s0(uint32_t fr) const { return fp_.has_s0(fr); }
+    bool s1(uint32_t fr) const { return fp_.has_s1(fr); }
+    bool q0(uint32_t fr) const { return fp_.has_q0(fr); }
+    bool q1(uint32_t fr) const { return fp_.has_q1(fr); }
+
+    FpState lookup_in_state(uint32_t a) const {
+        const auto it = fp_in_state_.find(a);
+        return it != fp_in_state_.end() ? it->second : FpState{};
+    }
+
+    void transfer_fp_op(FpState& st, uint32_t a, uint32_t w) const {
+        const Op op = ppc::decode(w);
+        const uint32_t d = ppc::rd(w);
+        const uint32_t ra = ppc::ra(w);
+        const uint32_t rb = ppc::rb(w);
+        const uint32_t rc = ppc::frc(w);
+        if (ppc::has_record_form(op) && ppc::rc(w) && op >= Op::fadd) {
+            st = {};
+            return;
+        }
+        switch (op) {
+        case Op::b:
+        case Op::bc: {
+            const bool link = ppc::lk(w);
+            const uint32_t target = program_.branch_destination(a, w);
+            if (link && target != a + 4) st = {};
+            return;
+        }
+        case Op::bclr:
+        case Op::bcctr: {
+            const uint32_t bo = ppc::rd(w);
+            if (ppc::lk(w) || (op == Op::bcctr && !(bo & 4))) st = {};
+            return;
+        }
+        case Op::lfs:
+        case Op::lfsu:
+        case Op::lfsx:
+        case Op::lfsux:
+            st.set_both_single_load(d, false);
+            return;
+        case Op::lfd:
+        case Op::lfdu:
+        case Op::lfdx:
+        case Op::lfdux:
+        case Op::fadd:
+        case Op::fsub:
+        case Op::fmul:
+        case Op::fdiv:
+        case Op::fmadd:
+        case Op::fmsub:
+        case Op::fnmadd:
+        case Op::fnmsub:
+        case Op::fsqrt:
+        case Op::frsqrte:
+        case Op::fctiw:
+        case Op::fctiwz:
+            st.clear_lane0(d);
+            return;
+        case Op::fadds:
+        case Op::fsubs:
+        case Op::fmuls:
+        case Op::fdivs:
+        case Op::fmadds:
+        case Op::fmsubs:
+        case Op::fnmadds:
+        case Op::fnmsubs:
+        case Op::fsqrts:
+        case Op::fres:
+        case Op::frsp:
+        case Op::ps_add:
+        case Op::ps_sub:
+        case Op::ps_div:
+        case Op::ps_mul:
+        case Op::ps_madd:
+        case Op::ps_msub:
+        case Op::ps_nmadd:
+        case Op::ps_nmsub:
+        case Op::ps_madds0:
+        case Op::ps_madds1:
+        case Op::ps_muls0:
+        case Op::ps_muls1:
+        case Op::ps_sum0:
+        case Op::ps_sum1:
+        case Op::ps_res:
+        case Op::ps_rsqrte:
+            st.set_both_qsingle(d);
+            return;
+        case Op::fsel:
+            st.assign_lane0(d, st.has_s0(rb) && st.has_s0(rc), st.has_q0(rb) && st.has_q0(rc));
+            return;
+        case Op::fmr:
+        case Op::fneg:
+        case Op::fabs:
+        case Op::fnabs:
+            st.copy_lane0(d, rb);
+            return;
+        case Op::psq_l:
+        case Op::psq_lu:
+            st.set_both_single_load(d, ppc::psq_w(w));
+            return;
+        case Op::psq_lx:
+        case Op::psq_lux:
+            st.set_both_single_load(d, ppc::psqx_w(w));
+            return;
+        case Op::ps_sel:
+            st.merge_lanes(d, st.has_s0(rb) && st.has_s0(rc), st.has_q0(rb) && st.has_q0(rc),
+                           st.has_s1(rb) && st.has_s1(rc), st.has_q1(rb) && st.has_q1(rc));
+            return;
+        case Op::ps_mr:
+        case Op::ps_neg:
+        case Op::ps_abs:
+        case Op::ps_nabs:
+            st.copy_both(d, rb);
+            return;
+        case Op::ps_merge00:
+            st.merge_lanes(d, st.has_s0(ra), st.has_q0(ra), st.has_s0(rb), st.has_q0(rb));
+            return;
+        case Op::ps_merge01:
+            st.merge_lanes(d, st.has_s0(ra), st.has_q0(ra), st.has_s1(rb), st.has_q1(rb));
+            return;
+        case Op::ps_merge10:
+            st.merge_lanes(d, st.has_s1(ra), st.has_q1(ra), st.has_s0(rb), st.has_q0(rb));
+            return;
+        case Op::ps_merge11:
+            st.merge_lanes(d, st.has_s1(ra), st.has_q1(ra), st.has_s1(rb), st.has_q1(rb));
+            return;
+        case Op::sc:
+        case Op::rfi:
+        case Op::tdi:
+        case Op::mfmsr:
+        case Op::mtmsr:
+        case Op::mfsr:
+        case Op::mtsr:
+        case Op::mfsrin:
+        case Op::mtsrin:
+        case Op::tlbie:
+        case Op::tlbsync:
+        case Op::eciwx:
+        case Op::ecowx:
+        case Op::mffs:
+        case Op::mtfsf:
+        case Op::mtfsfi:
+        case Op::mtfsb0:
+        case Op::mtfsb1:
+        case Op::mcrfs:
+        case Op::invalid:
+        case Op::count:
+            st = {};
+            return;
+        default:
+            return;
+        }
+    }
+
+    void analyze_fp_dataflow(uint32_t entry_addr) {
+        const uint32_t start = function_.address;
+        const uint32_t end = start + function_.size;
+        if (start >= end) return;
+
+        std::vector<uint32_t> starts;
+        starts.push_back(start);
+        auto add_start = [&](uint32_t a) {
+            if (a >= start && a < end) starts.push_back(a);
+        };
+        add_start(entry_addr);
+        for (uint32_t a : function_.labels) add_start(a);
+        for (uint32_t a : function_.alternate_entries) add_start(a);
+        for (uint32_t a : function_.switch_targets) add_start(a);
+        for (uint32_t a = start; a < end; a += 4) {
+            const uint32_t w = program_.word(a);
+            const Op op = ppc::decode(w);
+            if (op == Op::b || op == Op::bc) {
+                if (!ppc::lk(w)) add_start(program_.branch_destination(a, w));
+                add_start(a + 4);
+            } else if (op == Op::bclr || op == Op::bcctr) {
+                add_start(a + 4);
+            }
+        }
+        std::sort(starts.begin(), starts.end());
+        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+
+        const size_t n = starts.size();
+        auto block_of = [&](uint32_t a) -> size_t {
+            const auto it = std::lower_bound(starts.begin(), starts.end(), a);
+            return (it != starts.end() && *it == a) ? static_cast<size_t>(it - starts.begin()) : n;
+        };
+
+        std::vector<std::vector<size_t>> succ(n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t hi = (i + 1 < n) ? starts[i + 1] : end;
+            const uint32_t last = hi - 4;
+            const uint32_t w = program_.word(last);
+            const Op op = ppc::decode(w);
+            auto add_edge = [&](uint32_t target) {
+                const size_t dst = block_of(target);
+                if (dst < n) succ[i].push_back(dst);
+            };
+            if (op == Op::b || op == Op::bc) {
+                const uint32_t bo = op == Op::b ? 0x14 : ppc::rd(w);
+                const bool uncond = (bo & 4) != 0 && (bo & 0x10) != 0;
+                const bool link = ppc::lk(w);
+                const uint32_t target = program_.branch_destination(last, w);
+                const bool local = target >= start && target < end;
+                if (!link && local) {
+                    add_edge(target);
+                    if (!uncond && hi < end) add_edge(hi);
+                } else if (link || !uncond) {
+                    if (hi < end) add_edge(hi);
+                }
+            } else if (op == Op::bclr) {
+                const uint32_t bo = ppc::rd(w);
+                const bool uncond = (bo & 4) != 0 && (bo & 0x10) != 0;
+                if ((ppc::lk(w) || !uncond) && hi < end) add_edge(hi);
+            } else if (op == Op::bcctr) {
+                const uint32_t bo = ppc::rd(w);
+                const bool uncond = (bo & 4) != 0 && (bo & 0x10) != 0;
+                if (!ppc::lk(w)) {
+                    for (uint32_t t : function_.switch_targets) add_edge(t);
+                }
+                if ((ppc::lk(w) || !uncond) && hi < end) add_edge(hi);
+            } else if (hi < end) {
+                add_edge(hi);
+            }
+        }
+
+        std::vector<FpState> in(n, FpState::top());
+        std::vector<uint8_t> reached(n, 0);
+        auto seed_entry = [&](uint32_t a) {
+            const size_t idx = block_of(a);
+            if (idx < n) {
+                in[idx] = {};
+                reached[idx] = 1;
+            }
+        };
+        seed_entry(start);
+        seed_entry(entry_addr);
+        for (uint32_t a : function_.alternate_entries) seed_entry(a);
+
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 0; i < n; ++i) {
+                if (!reached[i]) continue;
+                const uint32_t lo = starts[i];
+                const uint32_t hi = (i + 1 < n) ? starts[i + 1] : end;
+                FpState st = in[i];
+                for (uint32_t a = lo; a < hi; a += 4) {
+                    if (hooked(a)) st = {};
+                    transfer_fp_op(st, a, program_.word(a));
+                }
+                for (size_t s : succ[i]) {
+                    if (!reached[s]) {
+                        reached[s] = 1;
+                        in[s] = st;
+                        changed = true;
+                    } else {
+                        FpState merged = in[s];
+                        merged.meet(st);
+                        if (merged != in[s]) {
+                            in[s] = merged;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        fp_in_state_.clear();
+        fp_in_state_.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            fp_in_state_[starts[i]] = reached[i] ? in[i] : FpState{};
+        }
+    }
+
+    std::string lean_bin(const char* op_name, const std::string& a, const std::string& b,
+                         bool known_a, bool known_b) {
+        if (options_.fp_lean) {
+            ++fp_lean_total_;
+            if (known_a && known_b) {
+                ++fp_lean_hits_;
+                return text::format("ppc::{}_f32({}, {})", op_name, a, b);
+            }
+        }
+        return text::format("ppc::round_single(ppc::{}({}, {}))", op_name, a, b);
+    }
+    std::string lean_mul(const std::string& a, const std::string& c,
+                         bool known_a, bool known_c) {
+        if (options_.fp_lean) {
+            ++fp_lean_total_;
+            if (known_a && known_c) {
+                ++fp_lean_hits_;
+                return text::format("ppc::mul_f32({}, {})", a, c);
+            }
+            if (known_c) {
+                ++fp_lean_hits_;
+                return text::format("ppc::round_single(ppc::mul({}, {}))", a, c);
+            }
+        }
+        return text::format("ppc::round_single(ppc::mul({}, ppc::round_25bit({})))", a, c);
+    }
+    std::string lean_madd(bool subtract, bool negate, const std::string& a,
+                          const std::string& c, const std::string& b,
+                          bool known_a, bool known_c, bool known_b) {
+        if (options_.fp_lean) {
+            ++fp_lean_total_;
+            if (known_a && known_c && known_b) {
+                ++fp_lean_hits_;
+                return text::format("ppc::{}<{}>({}, {}, {})",
+                                    negate ? "nmadd_f32" : "madd_f32", subtract, a, c, b);
+            }
+        }
+        const std::string core = "ppc::round_single(" + madd(true, subtract, a, c, b) + ")";
+        return negate ? "ppc::negate_unless_nan(" + core + ")" : core;
+    }
+    std::string lean_round_single(const std::string& x, bool known_q) {
+        if (options_.fp_lean) {
+            ++fp_lean_total_;
+            if (known_q) {
+                ++fp_lean_hits_;
+                return x;
+            }
+        }
+        return text::format("ppc::round_single({})", x);
+    }
+
     void line(const std::string& text) { out_ += "\t" + text + "\n"; }
 
     bool hooked(uint32_t a) const {
@@ -81,7 +482,9 @@ private:
     }
 
     void label(uint32_t a) {
-        if (function_.labels.count(a)) out_ += text::format("loc_{:08X}:\n", a);
+        if (function_.labels.count(a)) {
+            out_ += text::format("loc_{:08X}:\n", a);
+        }
     }
 
     void comment(uint32_t a, uint32_t w) {
@@ -92,13 +495,21 @@ private:
 
     void emit_one(uint32_t a) {
         const uint32_t w = program_.word(a);
-        if (!in_psq_region_) label(a);
+        if (!in_psq_region_) {
+            label(a);
+            if (options_.fp_lean) {
+                const auto it = fp_in_state_.find(a);
+                if (it != fp_in_state_.end()) fp_ = it->second;
+            }
+        }
         comment(a, w);
         if (hooked(a)) {
             referenced_.insert(mid_hook_name(a));
             line(text::format("{}(ctx, base);", mid_hook_name(a)));
+            fp_ = {};
         }
         instruction(a, w);
+        if (options_.fp_lean) transfer_fp_op(fp_, a, w);
     }
 
     // Only ordinary instructions in these decoder groups. In particular, no
@@ -149,9 +560,15 @@ private:
         }
         for (uint32_t a = start; a < first; a += 4) emit_one(a);
         label(first);
+        if (options_.fp_lean) {
+            const auto it = fp_in_state_.find(first);
+            if (it != fp_in_state_.end()) fp_ = it->second;
+        }
         line("ppc::psq_region(ctx.gqr[0], [&]<bool fixed_ps>() __attribute__((always_inline)) {");
         in_psq_region_ = true;
-        if (loop) line("do {");
+        if (loop) {
+            line("do {");
+        }
         for (uint32_t a = first; a < last; a += 4) emit_one(a);
         if (loop) {
             const uint32_t w = program_.word(stop);
@@ -766,10 +1183,10 @@ private:
         case Op::lfdu: fload(w, false, true, false); return;
         case Op::lfdx: fload(w, false, false, true); return;
         case Op::lfdux: fload(w, false, true, true); return;
-        case Op::stfs: fstore(w, "PPC_STORE_U32({}, ppc::store_single({}));", false, false); return;
-        case Op::stfsu: fstore(w, "PPC_STORE_U32({}, ppc::store_single({}));", true, false); return;
-        case Op::stfsx: fstore(w, "PPC_STORE_U32({}, ppc::store_single({}));", false, true); return;
-        case Op::stfsux: fstore(w, "PPC_STORE_U32({}, ppc::store_single({}));", true, true); return;
+        case Op::stfs: fstore_single(w, false, false); return;
+        case Op::stfsu: fstore_single(w, true, false); return;
+        case Op::stfsx: fstore_single(w, false, true); return;
+        case Op::stfsux: fstore_single(w, true, true); return;
         case Op::stfd: fstore(w, "PPC_STORE_U64({}, ppc::bits({}));", false, false); return;
         case Op::stfdu: fstore(w, "PPC_STORE_U64({}, ppc::bits({}));", true, false); return;
         case Op::stfdx: fstore(w, "PPC_STORE_U64({}, ppc::bits({}));", false, true); return;
@@ -783,12 +1200,10 @@ private:
         case Op::fsub: line(text::format("{} = ppc::sub({}, {});", f0(d), f0(ra), f0(rb))); return;
         case Op::fmul: line(text::format("{} = ppc::mul({}, {});", f0(d), f0(ra), f0(rc))); return;
         case Op::fdiv: line(text::format("{} = ppc::div({}, {});", f0(d), f0(ra), f0(rb))); return;
-        case Op::fadds: fill(d, text::format("ppc::round_single(ppc::add({}, {}))", f0(ra), f0(rb))); return;
-        case Op::fsubs: fill(d, text::format("ppc::round_single(ppc::sub({}, {}))", f0(ra), f0(rb))); return;
-        case Op::fmuls:
-            fill(d, text::format("ppc::round_single(ppc::mul({}, ppc::round_25bit({})))", f0(ra), f0(rc)));
-            return;
-        case Op::fdivs: fill(d, text::format("ppc::round_single(ppc::div({}, {}))", f0(ra), f0(rb))); return;
+        case Op::fadds: fill(d, lean_bin("add", f0(ra), f0(rb), s0(ra), s0(rb))); return;
+        case Op::fsubs: fill(d, lean_bin("sub", f0(ra), f0(rb), s0(ra), s0(rb))); return;
+        case Op::fmuls: fill(d, lean_mul(f0(ra), f0(rc), s0(ra), s0(rc))); return;
+        case Op::fdivs: fill(d, lean_bin("div", f0(ra), f0(rb), s0(ra), s0(rb))); return;
         case Op::fmadd: line(text::format("{} = {};", f0(d), madd(false, false, f0(ra), f0(rc), f0(rb)))); return;
         case Op::fmsub: line(text::format("{} = {};", f0(d), madd(false, true, f0(ra), f0(rc), f0(rb)))); return;
         case Op::fnmadd:
@@ -797,13 +1212,17 @@ private:
         case Op::fnmsub:
             line(text::format("{} = ppc::negate_unless_nan({});", f0(d), madd(false, true, f0(ra), f0(rc), f0(rb))));
             return;
-        case Op::fmadds: fill(d, "ppc::round_single(" + madd(true, false, f0(ra), f0(rc), f0(rb)) + ")"); return;
-        case Op::fmsubs: fill(d, "ppc::round_single(" + madd(true, true, f0(ra), f0(rc), f0(rb)) + ")"); return;
+        case Op::fmadds:
+            fill(d, lean_madd(false, false, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)));
+            return;
+        case Op::fmsubs:
+            fill(d, lean_madd(true, false, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)));
+            return;
         case Op::fnmadds:
-            fill(d, "ppc::negate_unless_nan(ppc::round_single(" + madd(true, false, f0(ra), f0(rc), f0(rb)) + "))");
+            fill(d, lean_madd(false, true, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)));
             return;
         case Op::fnmsubs:
-            fill(d, "ppc::negate_unless_nan(ppc::round_single(" + madd(true, true, f0(ra), f0(rc), f0(rb)) + "))");
+            fill(d, lean_madd(true, true, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)));
             return;
         case Op::fsqrt: line(text::format("{} = std::sqrt({});", f0(d), f0(rb))); return;
         case Op::fsqrts: fill(d, text::format("ppc::round_single(std::sqrt({}))", f0(rb))); return;
@@ -812,7 +1231,7 @@ private:
         case Op::fsel:
             line(text::format("{} = ppc::fsel({}, {}, {});", f0(d), f0(ra), f0(rb), f0(rc)));
             return;
-        case Op::frsp: fill(d, text::format("ppc::round_single({})", f0(rb))); return;
+        case Op::frsp: fill(d, lean_round_single(f0(rb), q0(rb))); return;
         case Op::fctiw: line(text::format("{} = ppc::fcti({}, false);", f0(d), f0(rb))); return;
         case Op::fctiwz: line(text::format("{} = ppc::fcti({}, true);", f0(d), f0(rb))); return;
         case Op::fmr: line(text::format("{} = {};", f0(d), f0(rb))); return;
@@ -845,49 +1264,61 @@ private:
         case Op::psq_stux:
             psq(false, op == Op::psq_stux, ea_x(ra, rb), d, ppc::psqx_w(w), ppc::psqx_i(w), ra);
             return;
-        case Op::ps_add: ps2(d, "ppc::round_single(ppc::add({0}, {1}))", ra, rb); return;
-        case Op::ps_sub: ps2(d, "ppc::round_single(ppc::sub({0}, {1}))", ra, rb); return;
-        case Op::ps_div: ps2(d, "ppc::round_single(ppc::div({0}, {1}))", ra, rb); return;
-        case Op::ps_mul: ps2(d, "ppc::round_single(ppc::mul({0}, ppc::round_25bit({1})))", ra, rc); return;
+        case Op::ps_add:
+            pair(d, lean_bin("add", f0(ra), f0(rb), s0(ra), s0(rb)),
+                 lean_bin("add", f1(ra), f1(rb), s1(ra), s1(rb)));
+            return;
+        case Op::ps_sub:
+            pair(d, lean_bin("sub", f0(ra), f0(rb), s0(ra), s0(rb)),
+                 lean_bin("sub", f1(ra), f1(rb), s1(ra), s1(rb)));
+            return;
+        case Op::ps_div:
+            pair(d, lean_bin("div", f0(ra), f0(rb), s0(ra), s0(rb)),
+                 lean_bin("div", f1(ra), f1(rb), s1(ra), s1(rb)));
+            return;
+        case Op::ps_mul:
+            pair(d, lean_mul(f0(ra), f0(rc), s0(ra), s0(rc)),
+                 lean_mul(f1(ra), f1(rc), s1(ra), s1(rc)));
+            return;
         case Op::ps_madd:
-            pair(d, "ppc::round_single(" + madd(true, false, f0(ra), f0(rc), f0(rb)) + ")",
-                 "ppc::round_single(" + madd(true, false, f1(ra), f1(rc), f1(rb)) + ")");
+            pair(d, lean_madd(false, false, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)),
+                 lean_madd(false, false, f1(ra), f1(rc), f1(rb), s1(ra), s1(rc), s1(rb)));
             return;
         case Op::ps_msub:
-            pair(d, "ppc::round_single(" + madd(true, true, f0(ra), f0(rc), f0(rb)) + ")",
-                 "ppc::round_single(" + madd(true, true, f1(ra), f1(rc), f1(rb)) + ")");
+            pair(d, lean_madd(true, false, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)),
+                 lean_madd(true, false, f1(ra), f1(rc), f1(rb), s1(ra), s1(rc), s1(rb)));
             return;
         case Op::ps_nmadd:
-            pair(d, "ppc::negate_unless_nan(ppc::round_single(" + madd(true, false, f0(ra), f0(rc), f0(rb)) + "))",
-                 "ppc::negate_unless_nan(ppc::round_single(" + madd(true, false, f1(ra), f1(rc), f1(rb)) + "))");
+            pair(d, lean_madd(false, true, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)),
+                 lean_madd(false, true, f1(ra), f1(rc), f1(rb), s1(ra), s1(rc), s1(rb)));
             return;
         case Op::ps_nmsub:
-            pair(d, "ppc::negate_unless_nan(ppc::round_single(" + madd(true, true, f0(ra), f0(rc), f0(rb)) + "))",
-                 "ppc::negate_unless_nan(ppc::round_single(" + madd(true, true, f1(ra), f1(rc), f1(rb)) + "))");
+            pair(d, lean_madd(true, true, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)),
+                 lean_madd(true, true, f1(ra), f1(rc), f1(rb), s1(ra), s1(rc), s1(rb)));
             return;
         case Op::ps_madds0:
-            pair(d, "ppc::round_single(" + madd(true, false, f0(ra), f0(rc), f0(rb)) + ")",
-                 "ppc::round_single(" + madd(true, false, f1(ra), f0(rc), f1(rb)) + ")");
+            pair(d, lean_madd(false, false, f0(ra), f0(rc), f0(rb), s0(ra), s0(rc), s0(rb)),
+                 lean_madd(false, false, f1(ra), f0(rc), f1(rb), s1(ra), s0(rc), s1(rb)));
             return;
         case Op::ps_madds1:
-            pair(d, "ppc::round_single(" + madd(true, false, f0(ra), f1(rc), f0(rb)) + ")",
-                 "ppc::round_single(" + madd(true, false, f1(ra), f1(rc), f1(rb)) + ")");
+            pair(d, lean_madd(false, false, f0(ra), f1(rc), f0(rb), s0(ra), s1(rc), s0(rb)),
+                 lean_madd(false, false, f1(ra), f1(rc), f1(rb), s1(ra), s1(rc), s1(rb)));
             return;
         case Op::ps_muls0:
-            pair(d, text::format("ppc::round_single(ppc::mul({}, ppc::round_25bit({})))", f0(ra), f0(rc)),
-                 text::format("ppc::round_single(ppc::mul({}, ppc::round_25bit({})))", f1(ra), f0(rc)));
+            pair(d, lean_mul(f0(ra), f0(rc), s0(ra), s0(rc)),
+                 lean_mul(f1(ra), f0(rc), s1(ra), s0(rc)));
             return;
         case Op::ps_muls1:
-            pair(d, text::format("ppc::round_single(ppc::mul({}, ppc::round_25bit({})))", f0(ra), f1(rc)),
-                 text::format("ppc::round_single(ppc::mul({}, ppc::round_25bit({})))", f1(ra), f1(rc)));
+            pair(d, lean_mul(f0(ra), f1(rc), s0(ra), s1(rc)),
+                 lean_mul(f1(ra), f1(rc), s1(ra), s1(rc)));
             return;
         case Op::ps_sum0:
-            pair(d, text::format("ppc::round_single(ppc::add({}, {}))", f0(ra), f1(rb)),
-                 text::format("ppc::round_single({})", f1(rc)));
+            pair(d, lean_bin("add", f0(ra), f1(rb), s0(ra), s1(rb)),
+                 lean_round_single(f1(rc), q1(rc)));
             return;
         case Op::ps_sum1:
-            pair(d, text::format("ppc::round_single({})", f0(rc)),
-                 text::format("ppc::round_single(ppc::add({}, {}))", f0(ra), f1(rb)));
+            pair(d, lean_round_single(f0(rc), q0(rc)),
+                 lean_bin("add", f0(ra), f1(rb), s0(ra), s1(rb)));
             return;
         case Op::ps_sel:
             pair(d, text::format("ppc::fsel({}, {}, {})", f0(ra), f0(rb), f0(rc)),
@@ -1008,6 +1439,21 @@ private:
         line("{ " + body + " }");
     }
 
+    void fstore_single(uint32_t w, bool update, bool indexed) {
+        const uint32_t s = ppc::rd(w);
+        bool lean = false;
+        if (options_.fp_lean) {
+            ++fp_lean_total_;
+            if (q0(s)) {
+                ++fp_lean_hits_;
+                lean = true;
+            }
+        }
+        fstore(w, lean ? "PPC_STORE_U32({}, ppc::store_single_f32({}));"
+                       : "PPC_STORE_U32({}, ppc::store_single({}));",
+               update, indexed);
+    }
+
     void fstore(uint32_t w, const char* pattern, bool update, bool indexed) {
         const uint32_t s = ppc::rd(w);
         const uint32_t ra = ppc::ra(w);
@@ -1027,12 +1473,6 @@ private:
         return text::format("ppc::madd<{}, {}>({}, {}, {})", single, subtract, a, c, b);
     }
 
-    void ps2(uint32_t d, const char* pattern, uint32_t x, uint32_t y) {
-        const std::string x0 = f0(x), y0 = f0(y), x1 = f1(x), y1 = f1(y);
-        pair(d, text::format(pattern, x0, y0),
-             text::format(pattern, x1, y1));
-    }
-
     void ps_bits(uint32_t d, uint32_t b, const char* op) {
         pair(d, text::format("ppc::from_bits(ppc::bits({}) {})", f0(b), op),
              text::format("ppc::from_bits(ppc::bits({}) {})", f1(b), op));
@@ -1043,8 +1483,20 @@ private:
         std::string body = text::format("const uint32_t ea = {}; ", ea);
         const auto format = in_psq_region_ && !w_bit && gqr == 0
             ? "fixed_ps ? 0u : ctx.gqr[0]" : text::format("ctx.gqr[{}]", gqr);
+        const char* fn = "load";
+        if (!load) {
+            bool lean = false;
+            if (options_.fp_lean) {
+                ++fp_lean_total_;
+                if (q0(fr) && (w_bit || q1(fr))) {
+                    ++fp_lean_hits_;
+                    lean = true;
+                }
+            }
+            fn = lean ? "store_f32" : "store";
+        }
         body += text::format("ppc::psq_{}<{}>(ctx, base, {}, ea, {});",
-                             load ? "load" : "store", w_bit, fr, format);
+                             fn, w_bit, fr, format);
         if (update) {
             body += text::format(" {} = ea;", r(ra));
         }
@@ -1056,6 +1508,10 @@ private:
     const EmitOptions& options_;
     std::set<std::string>& referenced_;
     bool in_psq_region_ = false;
+    FpState fp_;
+    std::unordered_map<uint32_t, FpState> fp_in_state_;
+    size_t fp_lean_hits_ = 0;
+    size_t fp_lean_total_ = 0;
     std::string out_;
 };
 
