@@ -1376,7 +1376,7 @@ public:
         if (pres_ded_queue_) {
             present_queue_ = [device_ newCommandQueue];
             present_queue_.label = @"ttt2 present";
-            present_event_ = [device_ newEvent];
+            present_event_ = [device_ newSharedEvent];
             std::fprintf(stderr, "nfs: pres_ded_queue: NFS_PRES_DEDICATED_QUEUE=1 active (dedicated present queue + MTLEvent)\n");
         }
         if (pres_pacing_) {
@@ -2796,13 +2796,14 @@ private:
         return std::clamp(std::atoi(v), 0, 2);
     }();
     id<MTLCommandQueue> present_queue_ = nil;
-    id<MTLEvent> present_event_ = nil;
+    id<MTLSharedEvent> present_event_ = nil;
     uint64_t present_event_val_ = 0;
     std::atomic<uint64_t> pres_ded_queue_submitted_{0};
     std::atomic<uint64_t> pres_gpu_ns_{0}, pres_gpu_samples_{0};
     std::atomic<uint64_t> pres_drawable_wait_ns_{0}, pres_drawable_calls_{0};
     uint64_t pres_pace_wait_ns_ = 0, pres_pace_waits_ = 0, pres_pace_timeouts_ = 0;
     double pres_pace_paused_until_ = 0.0;
+    uint64_t pres_pace_healed_ = 0; int pres_pace_consec_ = 0;
     uint64_t n60_present_dropped_busy_ = 0, n60_present_dropped_evict_ = 0;
     uint64_t prev_present_dropped_ = 0;
     uint64_t gpu1080_half_fx_scaled_ = 0, gpu1080_half_fx_kept_1x_ = 0;
@@ -9705,7 +9706,7 @@ private:
                 // turn into slow motion.
                 const double pnow = now_seconds();
                 if (pnow >= pres_pace_paused_until_ && busy_count() > pres_max_inflight_) {
-                    const bool ok = present_cv_.wait_for(lock, std::chrono::milliseconds(20), [&] {
+                    const bool ok = present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                         return present_stop_ || busy_count() <= pres_max_inflight_;
                     });
                     const double wdt = now_seconds() - pnow;
@@ -9713,8 +9714,22 @@ private:
                     ++pres_pace_waits_;
                     if (!ok) {
                         ++pres_pace_timeouts_;
-                        pres_pace_paused_until_ = now_seconds() + 2.0;
-                    }
+                        // Heal: a present CB stuck waiting on the ready event (window hidden,
+                        // boot race) is released by signalling the latest value from the CPU.
+                        int stuck = 0, queued = int(ready_slots_.size());
+                        for (const auto& s : slots_) if (s.busy) ++stuck;
+                        if (present_event_ != nil && present_event_.signaledValue < present_event_val_) {
+                            present_event_.signaledValue = present_event_val_;
+                            ++pres_pace_healed_;
+                        }
+                        if (++pres_pace_consec_ >= 3) {
+                            pres_pace_paused_until_ = now_seconds() + 2.0;
+                            pres_pace_consec_ = 0;
+                        }
+                        if (pres_pace_timeouts_ <= 20)
+                            std::fprintf(stderr, "nfs: pres_pacing: timeout busy=%d queued=%d healed=%llu\n",
+                                         stuck, queued, (unsigned long long)pres_pace_healed_);
+                    } else pres_pace_consec_ = 0;
                 }
             } else if (!budget23_ && !async24_ && !n60_only) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                 for (auto& s : slots_) if (!s.busy) return true;
