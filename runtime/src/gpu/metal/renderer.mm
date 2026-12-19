@@ -1376,7 +1376,7 @@ public:
         if (pres_ded_queue_) {
             present_queue_ = [device_ newCommandQueue];
             present_queue_.label = @"ttt2 present";
-            present_event_ = [device_ newSharedEvent];
+            present_event_ = [device_ newEvent];
             std::fprintf(stderr, "nfs: pres_ded_queue: NFS_PRES_DEDICATED_QUEUE=1 active (dedicated present queue + MTLEvent)\n");
         }
         if (pres_pacing_) {
@@ -1753,7 +1753,7 @@ public:
                 std::fprintf(stderr,
                              "nfs: n60_present: made=%llu (%.1f/s) shown=%llu (%.1f/s) queued=%llu dropped=%llu "
                              "(busy=%llu evict=%llu) | pres_gpu=%.2f ms drawable_wait=%.2f ms pace_wait=%.2f ms "
-                             "(waits=%llu timeouts=%llu)\n",
+                             "(waits=%llu timeouts=%llu reclaimed=%llu)\n",
                              static_cast<unsigned long long>(frames_), frames_ / win_sec,
                              static_cast<unsigned long long>(shown_real), shown_real / win_sec,
                              static_cast<unsigned long long>(win_n60_queued),
@@ -1762,10 +1762,11 @@ public:
                              static_cast<unsigned long long>(win_n60_drop_evict),
                              pres_gpu_ms, draw_wait_ms, (pres_pace_wait_ns_ * 1e-6) / n,
                              static_cast<unsigned long long>(pres_pace_waits_),
-                             static_cast<unsigned long long>(pres_pace_timeouts_));
+                             static_cast<unsigned long long>(pres_pace_timeouts_),
+                             static_cast<unsigned long long>(pres_pace_reclaimed_));
                 n60_present_queued_ = n60_present_dropped_ = 0;
                 n60_present_dropped_busy_ = n60_present_dropped_evict_ = 0;
-                pres_pace_wait_ns_ = pres_pace_waits_ = pres_pace_timeouts_ = 0;
+                pres_pace_wait_ns_ = pres_pace_waits_ = pres_pace_timeouts_ = pres_pace_reclaimed_ = 0;
             }
             if (pres_ded_queue_) {
                 std::fprintf(stderr, "nfs: pres_ded_queue: submitted=%llu\n",
@@ -2796,14 +2797,12 @@ private:
         return std::clamp(std::atoi(v), 0, 2);
     }();
     id<MTLCommandQueue> present_queue_ = nil;
-    id<MTLSharedEvent> present_event_ = nil;
+    id<MTLEvent> present_event_ = nil;
     uint64_t present_event_val_ = 0;
     std::atomic<uint64_t> pres_ded_queue_submitted_{0};
     std::atomic<uint64_t> pres_gpu_ns_{0}, pres_gpu_samples_{0};
     std::atomic<uint64_t> pres_drawable_wait_ns_{0}, pres_drawable_calls_{0};
-    uint64_t pres_pace_wait_ns_ = 0, pres_pace_waits_ = 0, pres_pace_timeouts_ = 0;
-    double pres_pace_paused_until_ = 0.0;
-    uint64_t pres_pace_healed_ = 0; int pres_pace_consec_ = 0;
+    uint64_t pres_pace_wait_ns_ = 0, pres_pace_waits_ = 0, pres_pace_timeouts_ = 0, pres_pace_reclaimed_ = 0;
     uint64_t n60_present_dropped_busy_ = 0, n60_present_dropped_evict_ = 0;
     uint64_t prev_present_dropped_ = 0;
     uint64_t gpu1080_half_fx_scaled_ = 0, gpu1080_half_fx_kept_1x_ = 0;
@@ -8756,8 +8755,13 @@ private:
     struct PresentSlot {
         id<MTLTexture> real = nil, extra = nil;
         bool busy = false, hasExtra = false;
+        bool cb_committed = false;
         uint32_t panel_w = 0, panel_h = 0; // nonzero only for immutable, unscaled input
         uint64_t ready_event = 0; // MTLEvent value on queue_ before present_queue_ reads slot
+        uint64_t gen = 0;         // monotonic generation; prevents stale callbacks clearing a reused slot
+        uint64_t render_submit = 0; // queue_ submission stamp for idle-GPU watchdog
+        double busy_since = 0.0;
+        id<MTLCommandBuffer> pres_cb = nil;
         id<MTLTexture> scan24 = nil, view24 = nil;
         id<MTLBuffer> heap24 = nil, scratch24 = nil;
         std::shared_ptr<Result24> ticket24;
@@ -9538,110 +9542,172 @@ private:
     uint64_t panel_probe_ = 0;
     uint64_t panel_shown_ = 0, panel_hits_ = 0, panel_deferred_ = 0, panel_sampler_ = 0;
 
+    // Self-healing watchdog (caller holds present_mutex_): if a committed present CB already
+    // finished (or the GPU is idle >250 ms after commit), reclaim the slot so pacing can never stall.
+    // Never touches a slot still queued in ready_slots_ or legitimately blocked in nextDrawable().
+    bool reclaim_stale_slots_locked() {
+        const double now = now_seconds();
+        const uint64_t done_submit = completed_.load();
+        bool reclaimed = false;
+        for (int k = 0; k < 3; ++k) {
+            PresentSlot& s = slots_[k];
+            if (!s.busy || !s.cb_committed) continue;
+            if (std::find(ready_slots_.begin(), ready_slots_.end(), k) != ready_slots_.end()) continue;
+            const bool cb_done = s.pres_cb != nil &&
+                (s.pres_cb.status == MTLCommandBufferStatusCompleted || s.pres_cb.status == MTLCommandBufferStatusError);
+            const bool idle_stuck = s.render_submit != 0 && done_submit >= s.render_submit && (now - s.busy_since) > 0.25;
+            if (!cb_done && !idle_stuck) continue;
+            const double age_ms = (now - s.busy_since) * 1000.0;
+            ++s.gen;
+            s.busy = false;
+            s.cb_committed = false;
+            s.pres_cb = nil;
+            ++pres_pace_reclaimed_;
+            reclaimed = true;
+            static double last_warn = 0.0;
+            if (now - last_warn >= 5.0) {
+                last_warn = now;
+                std::fprintf(stderr, "nfs: pres_pacing: reclaimed stale slot %d (cb_done=%d idle_stuck=%d age=%.0f ms)\n",
+                             k, int(cb_done), int(idle_stuck), age_ms);
+            }
+        }
+        return reclaimed;
+    }
+
     void present_loop() {
         CpuScope cpuScope("nfs present");
         cafe_set_thread_qos("nfs present", CafeThreadQos::kUserInteractive);
+        // Capture ONLY `this`: every per-frame value (`slot_idx`, `slot_gen`, `counts`) MUST be passed
+        // by value so Objective-C blocks inside `show` never capture stack references from `for (;;)`
+        // that get overwritten by the next loop iteration (which leaked `slots_[i].busy = true` forever).
+        const auto show = [this](int slot_idx, uint64_t slot_gen, id<MTLTexture> image, bool generated, bool last,
+                                 std::shared_ptr<Shown> counts) {
+            PresentSlot& slot = slots_[slot_idx];
+            const bool time_acq = stats23_ || n60_present_;
+            const double acquireStart = time_acq ? now_seconds() : 0;
+            id<CAMetalDrawable> d = [layer_ nextDrawable];
+            if (time_acq) {
+                const double acqDt = now_seconds() - acquireStart;
+                if (stats23_) {
+                    drawableWait24_.add(acqDt);
+                    if (!d) ++drawableWait24_.missing;
+                }
+                if (n60_present_) {
+                    if (acqDt > 0.0) pres_drawable_wait_ns_.fetch_add(static_cast<uint64_t>(acqDt * 1e9), std::memory_order_relaxed);
+                    pres_drawable_calls_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            // If nextDrawable blocked and another tick arrived, spend
+            // this drawable on the real image and retire this slot.
+            if ((budget23_ || async24_) && generated && d) {
+                std::lock_guard lock(present_mutex_);
+                if (!ready_slots_.empty()) {
+                    image = slot.real;
+                    generated = false;
+                    last = true;
+                    ++late23_;
+                }
+            }
+            const bool use_ded_queue = pres_ded_queue_ && present_queue_ != nil && present_event_ != nil && slot.ready_event != 0;
+            id<MTLCommandBuffer> cb = [use_ded_queue ? present_queue_ : queue_ commandBuffer];
+            if (cb == nil) {
+                if (last) {
+                    std::lock_guard lock(present_mutex_);
+                    if (slots_[slot_idx].gen == slot_gen) {
+                        slots_[slot_idx].busy = false;
+                        slots_[slot_idx].cb_committed = false;
+                        slots_[slot_idx].pres_cb = nil;
+                    }
+                    present_cv_.notify_all();
+                }
+                return last;
+            }
+            if (use_ded_queue) {
+                [cb encodeWaitForEvent:present_event_ value:slot.ready_event];
+                pres_ded_queue_submitted_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (d) {
+                bool direct_panel = false;
+#if __has_include(<MetalFX/MetalFX.h>)
+                if (slot.panel_w && !generated) {
+                    ++panel_deferred_;
+                    direct_panel = panel_encode(cb, d, slot);
+                } else
+#endif
+                {
+                    show_on_drawable(cb, d, image);
+                }
+                if (panel_times_ && n60_present_ && !replay60_ && !interp_requested_ && ++panel_probe_ % 90 == 1)
+                    timeOutput30(cb, direct_panel ? "panel-direct-FX" :
+                                     (slot.panel_w ? "panel-fallback" : "panel-present"));
+                if (panel_enabled()) {
+                    panel_hits_ += direct_panel;
+                    if (slot.panel_w) {
+                        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                            if (done.status == MTLCommandBufferStatusError)
+                                std::fprintf(stderr, "nfs: n60_panel: GPU error %s\n",
+                                             done.error.localizedDescription.UTF8String);
+                        }];
+                    }
+                    if (++panel_shown_ % 300 == 1)
+                        std::fprintf(stderr, "nfs: n60_panel: drawable=%ux%u input=%ux%u encoded=%llu "
+                                     "deferred=%llu direct=%llu samplerFallback=%llu\n",
+                                     unsigned(d.texture.width), unsigned(d.texture.height),
+                                     unsigned(image.width), unsigned(image.height),
+                                     (unsigned long long)panel_shown_, (unsigned long long)panel_deferred_,
+                                     (unsigned long long)panel_hits_, (unsigned long long)panel_sampler_);
+                }
+                if (output30_ && ++shows30_[generated ? 1 : 0] % 90 == 1)
+                    timeOutput30(cb, generated ? "G-present" : "B-present");
+                if (counts) {
+                    [d addPresentedHandler:^(id<MTLDrawable> x) {
+                        if (x.presentedTime > 0) {
+                            (generated ? counts->generated : counts->real).fetch_add(1);
+                            counts->presented(x.presentedTime);
+                        }
+                    }];
+                }
+                [cb presentDrawable:d];
+            }
+            if (last) {
+                {
+                    std::lock_guard lock(present_mutex_);
+                    if (slots_[slot_idx].gen == slot_gen) {
+                        slots_[slot_idx].pres_cb = cb;
+                        slots_[slot_idx].cb_committed = true;
+                    }
+                }
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    const double s = done.GPUEndTime - done.GPUStartTime;
+                    if (s > 0.0 && s < 1.0) {
+                        pres_gpu_ns_.fetch_add(static_cast<uint64_t>(s * 1e9), std::memory_order_relaxed);
+                        pres_gpu_samples_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    std::lock_guard lock(present_mutex_);
+                    if (slots_[slot_idx].gen == slot_gen) {
+                        slots_[slot_idx].busy = false;
+                        slots_[slot_idx].cb_committed = false;
+                        slots_[slot_idx].pres_cb = nil;
+                    }
+                    present_cv_.notify_all();
+                }];
+            }
+            [cb commit];
+            return last;
+        };
         for (;;) {
             int i;
+            uint64_t gen;
             {
                 std::unique_lock lock(present_mutex_);
                 present_cv_.wait(lock, [&] { return present_stop_ || !ready_slots_.empty(); });
                 if (present_stop_) return;
                 i = ready_slots_.front();
                 ready_slots_.pop_front();
+                gen = slots_[i].gen;
             }
             PresentSlot& slot = slots_[i];
             auto counts = shown_;
-            const auto show = [&](id<MTLTexture> image, bool generated, bool last) {
-                const bool time_acq = stats23_ || n60_present_;
-                const double acquireStart = time_acq ? now_seconds() : 0;
-                id<CAMetalDrawable> d = [layer_ nextDrawable];
-                if (time_acq) {
-                    const double acqDt = now_seconds() - acquireStart;
-                    if (stats23_) {
-                        drawableWait24_.add(acqDt);
-                        if (!d) ++drawableWait24_.missing;
-                    }
-                    if (n60_present_) {
-                        if (acqDt > 0.0) pres_drawable_wait_ns_.fetch_add(static_cast<uint64_t>(acqDt * 1e9), std::memory_order_relaxed);
-                        pres_drawable_calls_.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-                // If nextDrawable blocked and another tick arrived, spend
-                // this drawable on the real image and retire this slot.
-                if ((budget23_ || async24_) && generated && d) {
-                    std::lock_guard lock(present_mutex_);
-                    if (!ready_slots_.empty()) {
-                        image = slot.real;
-                        generated = false;
-                        last = true;
-                        ++late23_;
-                    }
-                }
-                const bool use_ded_queue = pres_ded_queue_ && present_queue_ != nil && present_event_ != nil && slot.ready_event != 0;
-                id<MTLCommandBuffer> cb = [use_ded_queue ? present_queue_ : queue_ commandBuffer];
-                if (use_ded_queue) {
-                    [cb encodeWaitForEvent:present_event_ value:slot.ready_event];
-                    pres_ded_queue_submitted_.fetch_add(1, std::memory_order_relaxed);
-                }
-                if (d) {
-                    bool direct_panel = false;
-#if __has_include(<MetalFX/MetalFX.h>)
-                    if (slot.panel_w && !generated) {
-                        ++panel_deferred_;
-                        direct_panel = panel_encode(cb, d, slot);
-                    } else
-#endif
-                    {
-                        show_on_drawable(cb, d, image);
-                    }
-                    if (panel_times_ && n60_present_ && !replay60_ && !interp_requested_ && ++panel_probe_ % 90 == 1)
-                        timeOutput30(cb, direct_panel ? "panel-direct-FX" :
-                                         (slot.panel_w ? "panel-fallback" : "panel-present"));
-                    if (panel_enabled()) {
-                        panel_hits_ += direct_panel;
-                        if (slot.panel_w) {
-                            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                if (done.status == MTLCommandBufferStatusError)
-                                    std::fprintf(stderr, "nfs: n60_panel: GPU error %s\n",
-                                                 done.error.localizedDescription.UTF8String);
-                            }];
-                        }
-                        if (++panel_shown_ % 300 == 1)
-                            std::fprintf(stderr, "nfs: n60_panel: drawable=%ux%u input=%ux%u encoded=%llu "
-                                         "deferred=%llu direct=%llu samplerFallback=%llu\n",
-                                         unsigned(d.texture.width), unsigned(d.texture.height),
-                                         unsigned(image.width), unsigned(image.height),
-                                         (unsigned long long)panel_shown_, (unsigned long long)panel_deferred_,
-                                         (unsigned long long)panel_hits_, (unsigned long long)panel_sampler_);
-                    }
-                    if (output30_ && ++shows30_[generated ? 1 : 0] % 90 == 1)
-                        timeOutput30(cb, generated ? "G-present" : "B-present");
-                    if (counts) {
-                        [d addPresentedHandler:^(id<MTLDrawable> x) {
-                            if (x.presentedTime > 0) {
-                                (generated ? counts->generated : counts->real).fetch_add(1);
-                                counts->presented(x.presentedTime);
-                            }
-                        }];
-                    }
-                    [cb presentDrawable:d];
-                }
-                if (last) {
-                    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                        const double s = done.GPUEndTime - done.GPUStartTime;
-                        if (s > 0.0 && s < 1.0) {
-                            pres_gpu_ns_.fetch_add(static_cast<uint64_t>(s * 1e9), std::memory_order_relaxed);
-                            pres_gpu_samples_.fetch_add(1, std::memory_order_relaxed);
-                        }
-                        std::lock_guard lock(present_mutex_);
-                        slots_[i].busy = false;
-                        present_cv_.notify_all();
-                    }];
-                }
-                [cb commit];
-                return last;
-            };
             bool showExtra = slot.hasExtra;
             if (showExtra && slot.ticket24) {
                 // Presenter only. Never hold the slot mutex waiting for encoding.
@@ -9658,10 +9724,10 @@ private:
             // Drain temporaries before requesting another display drawable.
             bool retired = false;
             if (showExtra) {
-                @autoreleasepool { retired = show(slot.extra, true, false); }
+                @autoreleasepool { retired = show(i, gen, slot.extra, true, false, counts); }
             }
             if (!retired) {
-                @autoreleasepool { show(slot.real, false, true); }
+                @autoreleasepool { show(i, gen, slot.real, false, true, counts); }
             }
         }
     }
@@ -9701,35 +9767,21 @@ private:
                     for (const auto& s : slots_) if (s.busy) ++b;
                     return b;
                 };
-                // Self-healing: short wait; after a timeout, pacing pauses for 2 s (old drop
-                // behaviour) so a stuck presenter (window hidden/occluded, boot race) can never
-                // turn into slow motion.
-                const double pnow = now_seconds();
-                if (pnow >= pres_pace_paused_until_ && busy_count() > pres_max_inflight_) {
-                    const bool ok = present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
+                if (busy_count() > pres_max_inflight_) {
+                    reclaim_stale_slots_locked();
+                }
+                if (busy_count() > pres_max_inflight_) {
+                    const double wt0 = now_seconds();
+                    const bool ok = present_cv_.wait_for(lock, std::chrono::milliseconds(50), [&] {
                         return present_stop_ || busy_count() <= pres_max_inflight_;
                     });
-                    const double wdt = now_seconds() - pnow;
+                    const double wdt = now_seconds() - wt0;
                     if (wdt > 0.0) pres_pace_wait_ns_ += static_cast<uint64_t>(wdt * 1e9);
                     ++pres_pace_waits_;
                     if (!ok) {
-                        ++pres_pace_timeouts_;
-                        // Heal: a present CB stuck waiting on the ready event (window hidden,
-                        // boot race) is released by signalling the latest value from the CPU.
-                        int stuck = 0, queued = int(ready_slots_.size());
-                        for (const auto& s : slots_) if (s.busy) ++stuck;
-                        if (present_event_ != nil && present_event_.signaledValue < present_event_val_) {
-                            present_event_.signaledValue = present_event_val_;
-                            ++pres_pace_healed_;
-                        }
-                        if (++pres_pace_consec_ >= 3) {
-                            pres_pace_paused_until_ = now_seconds() + 2.0;
-                            pres_pace_consec_ = 0;
-                        }
-                        if (pres_pace_timeouts_ <= 20)
-                            std::fprintf(stderr, "nfs: pres_pacing: timeout busy=%d queued=%d healed=%llu\n",
-                                         stuck, queued, (unsigned long long)pres_pace_healed_);
-                    } else pres_pace_consec_ = 0;
+                        reclaim_stale_slots_locked();
+                        if (busy_count() > pres_max_inflight_) ++pres_pace_timeouts_;
+                    }
                 }
             } else if (!budget23_ && !async24_ && !n60_only) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                 for (auto& s : slots_) if (!s.busy) return true;
@@ -9738,6 +9790,12 @@ private:
             for (int k = 0; k < 3 && i < 0; ++k) {
                 const int c = (present_slot_next_ + k) % 3;
                 if (!slots_[c].busy) i = c;
+            }
+            if (i < 0 && reclaim_stale_slots_locked()) {
+                for (int k = 0; k < 3 && i < 0; ++k) {
+                    const int c = (present_slot_next_ + k) % 3;
+                    if (!slots_[c].busy) i = c;
+                }
             }
             // Only discard slots still in the deque. A dequeued slot
             // belongs to the presenter until its last GPU read completes.
@@ -9750,7 +9808,14 @@ private:
                     ++n60_present_dropped_evict_;
                 }
             }
-            if (i >= 0) slots_[i].busy = true;
+            if (i >= 0) {
+                slots_[i].busy = true;
+                ++slots_[i].gen;
+                slots_[i].busy_since = now_seconds();
+                slots_[i].cb_committed = false;
+                slots_[i].pres_cb = nil;
+                slots_[i].render_submit = 0;
+            }
         }
         if (i < 0) {
             ++present_dropped_;
@@ -9814,6 +9879,8 @@ private:
             flush();
             std::lock_guard lock(present_mutex_);
             slot.busy = false;
+            slot.cb_committed = false;
+            slot.pres_cb = nil;
             present_cv_.notify_all();
             return true;
         }
@@ -9838,6 +9905,8 @@ private:
                 ++present_dropped_;
                 std::lock_guard lock(present_mutex_);
                 slot.busy = false;
+                slot.cb_committed = false;
+                slot.pres_cb = nil;
                 present_cv_.notify_all();
                 return true;
             }
@@ -9847,6 +9916,7 @@ private:
         if (n60_only) ++n60_present_queued_;
         {
             std::lock_guard lock(present_mutex_);
+            slots_[i].render_submit = last_present_submit_;
             ready_slots_.push_back(i);
         }        present_cv_.notify_all();
         return true;
