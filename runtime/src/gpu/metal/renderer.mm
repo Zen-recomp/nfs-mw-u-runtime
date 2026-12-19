@@ -1369,6 +1369,10 @@ public:
         if (hd60_copies_) std::fprintf(stderr, "nfs: hd60_copies: NFS_HD60_COPIES=1 active\n");
         if (hd60_tiles_) std::fprintf(stderr, "nfs: hd60_tiles: NFS_HD60_TILES=1 active\n");
         if (hd60_cube_chain_) std::fprintf(stderr, "nfs: hd60_cube_chain: NFS_HD60_CUBE_CHAIN=1 active\n");
+        if (gpu1080_half_fx_) std::fprintf(stderr, "nfs: gpu1080_half_fx: NFS_GPU1080_HALF_FX=1 active (k=0 full scale, k>=1 blurry pyramid at 1x)\n");
+        if (gpu1080_fast_cube_) std::fprintf(stderr, "nfs: gpu1080_fast_cube: NFS_GPU1080_FAST_CUBE=1 active (incremental cube/mip slice blits + single mipgen)\n");
+        if (gpu1080_half_refl_) std::fprintf(stderr, "nfs: gpu1080_half_refl: NFS_GPU1080_HALF_REFL=1 active (30 Hz cube + chain + 512x128 road refl; shadows stay 60 Hz)\n");
+        if (gpu1080_blit_present_) std::fprintf(stderr, "nfs: gpu1080_blit_present: NFS_GPU1080_BLIT_PRESENT=1 active (1:1 blit copy to drawable when format/size match)\n");
         if (bt_cp_opt_) {
             std::fprintf(stderr, "nfs: bt_cp_opt: NFS_BT_CP_OPT=1 active (zero-ARC Bound + env/alu gen cache + no small write-back)\n");
         } else {
@@ -1422,6 +1426,7 @@ public:
         if (replaying_ && producer26(t)) return;
         if (n60_skip_target(t)) { ++n60_half_clears_; return; }
         if (hd60_skip_cube_chain_target(t)) { ++hd60_cube_clears_; return; }
+        if (gpu1080_skip_refl_target(t)) { ++gpu1080_refl_clears_; return; }
         if (hidden_drc(t) || (t->cube_face && reuse_cube(t))) return;
         materialize_hd60_scan(t);
         if (pass_uses(t)) end_pass("clear");
@@ -1441,6 +1446,7 @@ public:
         if (!d && !s) return;
         if (replaying_ && producer26(t)) return;
         if (n60_skip_target(t)) { ++n60_half_clears_; return; }
+        if (gpu1080_skip_refl_target(t)) { ++gpu1080_refl_clears_; return; }
         if (t->cube_depth && !t->shared_depth && reuse_cube(t)) return;
         if (trace_replay_frame()) trace_op("depth-clear", 0, t->address, flags);
         if (pass_uses(t)) end_pass();
@@ -1478,6 +1484,7 @@ public:
         Target* to = src_depth ? depth_target(db, ds, db_format_of(dst.format) | field(gx2::surface_info(dst, dst_level).tile_mode, 15, 4))
                                : color_target(db, ds, di);
         if (to == nullptr) return;
+        if (gpu1080_skip_refl_copy(to)) { ++gpu1080_refl_copies_; return; }
         if (src_depth) copy_target_region(*from, *to, from->pitch, from->height, "copy_surface");
         else copy_target_region(*from, *to, std::max(1u, src.width >> src_level), std::max(1u, src.height >> src_level), "copy_surface");
     }
@@ -1488,7 +1495,10 @@ public:
         if (from == nullptr) return;
         uint32_t db, ds, di;
         surface_level_registers(dst, dst_level, db, ds, di);
-        if (Target* to = color_target(db, ds, di)) copy_target_region(*from, *to, src.surface.width, src.surface.height, "resolve_color");
+        if (Target* to = color_target(db, ds, di)) {
+            if (gpu1080_skip_refl_copy(to)) { ++gpu1080_refl_copies_; return; }
+            copy_target_region(*from, *to, src.surface.width, src.surface.height, "resolve_color");
+        }
     }
     void expand_depth(const gx2::DepthBuffer& src) override {
         if (trace_replay_frame()) trace_op("expand-noop", view_address(src.surface, src.view_mip), 0);
@@ -1502,6 +1512,7 @@ public:
         const uint32_t base = view_address(dst, dst_level) >> 8;
         const uint32_t size = field(li.pitch / 8 - 1, 0, 10) | field(li.pitch * li.height / 64 - 1, 10, 20);
         if (Target* to = depth_target(base, size, db_format_of(dst.format) | field(li.tile_mode, 15, 4))) {
+            if (gpu1080_skip_refl_copy(to)) { ++gpu1080_refl_copies_; return; }
             copy_target_region(*from, *to, src.surface.width, src.surface.height, "convert_depth");
         }
     }
@@ -1764,6 +1775,35 @@ public:
                              static_cast<unsigned long long>(hd60_cube_draws_[3]),
                              static_cast<unsigned long long>(hd60_cube_clears_));
                 hd60_cube_draws_[1] = hd60_cube_draws_[2] = hd60_cube_draws_[3] = hd60_cube_clears_ = 0;
+            }
+            if (gpu1080_half_fx_) {
+                std::fprintf(stderr, "nfs: gpu1080_half_fx: scaled_full=%llu kept_1x=%llu\n",
+                             static_cast<unsigned long long>(gpu1080_half_fx_scaled_),
+                             static_cast<unsigned long long>(gpu1080_half_fx_kept_1x_));
+            }
+            if (gpu1080_fast_cube_) {
+                std::fprintf(stderr, "nfs: gpu1080_fast_cube: slices_skipped=%llu slices_copied=%llu mipgen_skipped=%llu mipgen_done=%llu\n",
+                             static_cast<unsigned long long>(gpu1080_fc_slices_skipped_),
+                             static_cast<unsigned long long>(gpu1080_fc_slices_copied_),
+                             static_cast<unsigned long long>(gpu1080_fc_mipgen_skipped_),
+                             static_cast<unsigned long long>(gpu1080_fc_mipgen_done_));
+                gpu1080_fc_slices_skipped_ = gpu1080_fc_slices_copied_ = 0;
+                gpu1080_fc_mipgen_skipped_ = gpu1080_fc_mipgen_done_ = 0;
+            }
+            if (gpu1080_half_refl_) {
+                std::fprintf(stderr, "nfs: gpu1080_half_refl: skipped_draws cube=%llu chain=%llu road=%llu skipped_clears=%llu skipped_copies=%llu\n",
+                             static_cast<unsigned long long>(gpu1080_refl_draws_[1]),
+                             static_cast<unsigned long long>(gpu1080_refl_draws_[2]),
+                             static_cast<unsigned long long>(gpu1080_refl_draws_[3]),
+                             static_cast<unsigned long long>(gpu1080_refl_clears_),
+                             static_cast<unsigned long long>(gpu1080_refl_copies_));
+                gpu1080_refl_draws_[1] = gpu1080_refl_draws_[2] = gpu1080_refl_draws_[3] = 0;
+                gpu1080_refl_clears_ = gpu1080_refl_copies_ = 0;
+            }
+            if (gpu1080_blit_present_) {
+                std::fprintf(stderr, "nfs: gpu1080_blit_present: blits=%llu fallbacks=%llu\n",
+                             static_cast<unsigned long long>(gpu1080_blit_present_hits_.exchange(0, std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(gpu1080_blit_present_fallbacks_.exchange(0, std::memory_order_relaxed)));
             }
             if (n60_times_) {
                 auto& gt = gpu::n60_times();
@@ -2449,20 +2489,23 @@ private:
     std::vector<GuestRegion> guest_;
 
     // ---------------------------------------------------------------- targets
-    bool upscaled_size(uint32_t width, uint32_t height) const {
+    bool upscaled_size_limit(uint32_t width, uint32_t height, uint32_t max_k) const {
         if (scale_x_ == scale_y_ && scale_ >= 1.0f) {
             if (scale_ <= 1 || width < 64) return false;
-            for (uint32_t k = 0; k < 4; ++k) {
+            for (uint32_t k = 0; k < max_k; ++k) {
                 if (height == ((720u >> k) + 15) / 16 * 16 ||
-                    (hd60_metalfx_ && height == ((704u >> k) + 15) / 16 * 16)) return true;
+                    ((hd60_metalfx_ || gpu1080_half_fx_) && height == ((704u >> k) + 15) / 16 * 16)) return true;
             }
             return false;
         }
         if ((scale_x_ == 1.0f && scale_y_ == 1.0f) || width < 64 || width <= height) return false;
-        for (uint32_t k = 0; k < 4; ++k) {
+        for (uint32_t k = 0; k < max_k; ++k) {
             if (height == ((720u >> k) + 15) / 16 * 16 || height == ((704u >> k) + 15) / 16 * 16) return true;
         }
         return false;
+    }
+    bool upscaled_size(uint32_t width, uint32_t height) const {
+        return upscaled_size_limit(width, height, (gpu1080_half_fx_ && scale_ > 1.0f) ? 1u : 4u);
     }
 
     Target* find_or_make(uint32_t address, uint32_t format, uint32_t pitch, uint32_t height, uint32_t tile_mode,
@@ -2490,6 +2533,10 @@ private:
         t->base_reg = base_reg;
         t->depth = depth;
         const bool up = upscaled_size(pitch, height);
+        if (gpu1080_half_fx_ && scale_ > 1.0f) {
+            if (up) ++gpu1080_half_fx_scaled_;
+            else if (upscaled_size_limit(pitch, height, 4u)) ++gpu1080_half_fx_kept_1x_;
+        }
         t->scale_x = up ? scale_x_ : 1.0f;
         t->scale_y = up ? scale_y_ : 1.0f;
         const uint32_t bytes = depth ? (f.format == VK_FORMAT_D16_UNORM ? 2u : 4u) : std::max(1u, f.bytes);
@@ -2676,6 +2723,15 @@ private:
     const bool hd60_copies_ = option("NFS_HD60_COPIES");
     const bool hd60_tiles_ = option("NFS_HD60_TILES");
     const bool hd60_cube_chain_ = option("NFS_HD60_CUBE_CHAIN");
+    const bool gpu1080_half_fx_ = option("NFS_GPU1080_HALF_FX");
+    const bool gpu1080_fast_cube_ = option("NFS_GPU1080_FAST_CUBE");
+    const bool gpu1080_half_refl_ = option("NFS_GPU1080_HALF_REFL");
+    const bool gpu1080_blit_present_ = option("NFS_GPU1080_BLIT_PRESENT");
+    uint64_t gpu1080_half_fx_scaled_ = 0, gpu1080_half_fx_kept_1x_ = 0;
+    uint64_t gpu1080_fc_slices_skipped_ = 0, gpu1080_fc_slices_copied_ = 0;
+    uint64_t gpu1080_fc_mipgen_skipped_ = 0, gpu1080_fc_mipgen_done_ = 0;
+    uint64_t gpu1080_refl_draws_[4]{}, gpu1080_refl_clears_ = 0, gpu1080_refl_copies_ = 0;
+    std::atomic<uint64_t> gpu1080_blit_present_hits_{0}, gpu1080_blit_present_fallbacks_{0};
     const bool bt_cp_opt_ = cafe_bt_option("NFS_BT_CP_OPT");
     std::vector<id<MTLTexture>> pfv_retired_;
     std::vector<id> bt_arc_guard_;
@@ -2745,6 +2801,75 @@ private:
     bool hd60_skip_cube_chain_target(const Target* t) const {
         if (!hd60_cube_chain_target(t)) return false;
         return (frame_number_ & 1) != 0 && t->ever_drawn && t->written > t->overwritten && !t->pending_clear;
+    }
+    // NFS_GPU1080_HALF_REFL=1: 30 Hz Wii-U-rate environment reflections (cubemap + 36-pass
+    // derivative chain + 512x128 planar road reflection) while keeping ALL shadow cascades at 60 Hz.
+    unsigned gpu1080_refl_target(const Target* t) const {
+        if (!gpu1080_half_refl_ || replay60_ || !t) return 0;
+        const uint32_t a = t->address, w = t->pitch, h = t->height;
+        // Group 1: 256x256 reflection cubemap (6 faces + private cube depth F5F6C000; never TV depth F58E0000).
+        if (w == 256 && h == 256) {
+            if (t->depth) return a == 0xf5f6c000u ? 1u : 0u;
+            if (a >= 0xf5cc0000u && a <= 0xf5e00000u && ((a - 0xf5cc0000u) % 0x40000u) == 0) return 1u;
+        }
+        // Group 2: 36-pass cube mips/filters/irradiance (never 32x32 lens-flare target F5F68000).
+        if (!t->depth && w == h) {
+            const auto in_six = [&](uint32_t base, uint32_t step) {
+                return a >= base && (a - base) < step * 6u && ((a - base) % step) == 0;
+            };
+            if (w == 128 && (in_six(0xf5e40000u, 0x10000u) || in_six(0xf5c60000u, 0x10000u))) return 2u;
+            if (w == 64 && in_six(0xf5ec0000u, 0x4000u)) return 2u;
+            if (w == 32 && (in_six(0xf5ee0000u, 0x1000u) || in_six(0x120d4000u, 0x1000u) ||
+                            in_six(0x120dc000u, 0x1000u))) return 2u;
+        }
+        // Group 3: 512x128 planar road reflection chain + its 5 mips (sole external consumer: 121E4000 at TV slot 12).
+        if (w == 512 && h == 128) {
+            if (t->depth) return (a == 0x12164000u || a == 0x121a4000u) ? 3u : 0u;
+            if (a == 0xf5ee8000u || a == 0xf5f28000u || a == 0x120e4000u || a == 0x12124000u ||
+                a == 0x121e4000u) return 3u;
+        }
+        if (!t->depth) {
+            if ((a == 0x12224000u && w == 256 && h == 64) ||
+                (a == 0x12234000u && w == 128 && h == 32) ||
+                (a == 0x12238000u && w <= 64 && h <= 32) ||
+                ((a == 0x12239000u || a == 0x12239400u) && w <= 64 && h <= 32)) return 3u;
+        }
+        return 0;
+    }
+    bool gpu1080_skip_refl_target(const Target* t) const {
+        if (!gpu1080_refl_target(t)) return false;
+        return (frame_number_ & 1) != 0 && t->ever_drawn && t->written > t->overwritten && !t->pending_clear;
+    }
+    bool gpu1080_skip_refl_copy(const Target* to) const {
+        if (!gpu1080_refl_target(to)) return false;
+        return (frame_number_ & 1) != 0 && frame_number_ > 2 && to->written > to->overwritten && !to->pending_clear;
+    }
+    unsigned gpu1080_skip_refl_pass(const std::array<Target*, 8>& colors, uint32_t color_count,
+                                    const Target* depth) const {
+        if (!gpu1080_half_refl_ || replay60_ || !(frame_number_ & 1)) return 0;
+        if (color_count == 0) return gpu1080_skip_refl_target(depth) ? gpu1080_refl_target(depth) : 0;
+        if (color_count == 1) {
+            if (!colors[0]) return 0;
+            const unsigned k = gpu1080_refl_target(colors[0]);
+            if (!k || !gpu1080_skip_refl_target(colors[0])) return 0;
+            if (k == 1) {
+                if (depth && depth->address != 0xf58e0000u && depth->address != 0xf5f6c000u) return 0;
+            } else if (k == 2) {
+                if (depth != nullptr) return 0;
+            } else if (k == 3) {
+                if (depth && gpu1080_refl_target(depth) != 3u) return 0;
+            }
+            return k;
+        }
+        bool any = false;
+        for (uint32_t i = 0; i < color_count; ++i) {
+            if (!colors[i]) continue;
+            if (gpu1080_refl_target(colors[i]) != 3u || !gpu1080_skip_refl_target(colors[i])) return 0;
+            any = true;
+        }
+        if (!any) return 0;
+        if (depth && (gpu1080_refl_target(depth) != 3u || !gpu1080_skip_refl_target(depth))) return 0;
+        return 3u;
     }
     // 4-slot stage-boundary GPU hardware timestamp ring for NFS_N60_TIMES=1 (actual GPU ticks, not CB duration).
     static constexpr size_t kN60GpuMaxPasses = 512;
@@ -3389,6 +3514,80 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
         if (t.slice_image != t.texture || t.slice_from.size() != size_t{levels} * layers) {
             t.slice_from.assign(size_t{levels} * layers, {nullptr, 0});
             t.slice_image = t.texture;
+        }
+        if (gpu1080_fast_cube_ && !tape24_ && (layered || levels > 1)) {
+            bool any_missing_level = false;
+            if (layered && levels > 1) {
+                for (uint32_t level = 1; level < levels && !any_missing_level; ++level) {
+                    any_missing_level = std::none_of(copies.begin(), copies.end(),
+                                                     [&](const Copy& c) { return c.level == level; });
+                }
+            }
+            std::vector<Copy> changed_base, changed_mips, all_mips;
+            changed_base.reserve(copies.size());
+            changed_mips.reserve(copies.size());
+            all_mips.reserve(copies.size());
+            for (const Copy& c : copies) {
+                if (c.level > 0) all_mips.push_back(c);
+                const auto& e = t.slice_from[size_t{c.level} * layers + c.layer];
+                const bool unchanged = (e.first == c.from && e.second == c.from->written && !c.from->pending_clear);
+                if (unchanged) {
+                    ++gpu1080_fc_slices_skipped_;
+                    continue;
+                }
+                if (c.level == 0) changed_base.push_back(c);
+                else changed_mips.push_back(c);
+            }
+            const bool need_mipgen = layered && levels > 1 && any_missing_level && !changed_base.empty();
+            if (layered && levels > 1 && any_missing_level && changed_base.empty() && !changed_mips.empty()) {
+                ++gpu1080_fc_mipgen_skipped_;
+            }
+            id<MTLBlitCommandEncoder> blit = nil;
+            bool counted = false;
+            const auto emit_slice = [&](const Copy& c) {
+                id<MTLTexture> from = view_as(*c.from, want);
+                if (from == nil) return;
+                const uint32_t width = std::min<uint32_t>({scaled(std::max(1u, r.width >> c.level), sx),
+                                                           std::max<uint32_t>(1, static_cast<uint32_t>(t.texture.width) >> c.level),
+                                                           static_cast<uint32_t>(from.width)});
+                const uint32_t height = std::min<uint32_t>({scaled(std::max(1u, r.height >> c.level), sy),
+                                                            std::max<uint32_t>(1, static_cast<uint32_t>(t.texture.height) >> c.level),
+                                                            static_cast<uint32_t>(from.height)});
+                t.slice_from[size_t{c.level} * layers + c.layer] = {c.from, c.from->written};
+                blit = blit_encoder("texture from target");
+                if (!counted) {
+                    ++copytex_counts_[t.level_address[0]];
+                    counted = true;
+                }
+                [blit copyFromTexture:from
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(width, height, 1)
+                            toTexture:t.texture
+                     destinationSlice:c.layer
+                     destinationLevel:c.level
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                ++gpu1080_fc_slices_copied_;
+            };
+            for (const Copy& c : changed_base) flush_clear(c.from);
+            if (need_mipgen) {
+                for (const Copy& c : all_mips) flush_clear(c.from);
+            } else {
+                for (const Copy& c : changed_mips) flush_clear(c.from);
+            }
+            for (const Copy& c : changed_base) emit_slice(c);
+            if (need_mipgen && blit != nil) {
+                [blit generateMipmapsForTexture:t.texture];
+                ++gpu1080_fc_mipgen_done_;
+                for (const Copy& c : all_mips) emit_slice(c);
+            } else {
+                for (const Copy& c : changed_mips) emit_slice(c);
+            }
+            t.source = src;
+            t.loaded = ++events_;
+            t.dirty = false;
+            return true;
         }
         // The destination is a private sampled cube. Never assume that its
         // contents survived G. Prime every level on the first refresh per tape.
@@ -8374,9 +8573,9 @@ private:
         layer_ = (__bridge CAMetalLayer*)host::create_metal_layer();
         layer_.device = device_;
         layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        // Only the direct MetalFX test needs shader-writable drawables.
-        layer_.framebufferOnly = !panel_direct();
-        if (panel_direct()) layer_.opaque = YES; // present_fs would have forced alpha to one
+        // Only the direct MetalFX / blit-present paths need non-framebufferOnly drawables.
+        layer_.framebufferOnly = !(panel_direct() || gpu1080_blit_present_);
+        if (panel_direct() || gpu1080_blit_present_) layer_.opaque = YES; // present_fs would have forced alpha to one
         if (panel_enabled())
             std::fprintf(stderr, "nfs: n60_panel: box=1920x1200 directRequested=%d armed=%d sharpen=%.2f\n",
                          int(panel_direct_requested_), int(panel_direct()), double(sharpness_));
@@ -9171,6 +9370,19 @@ private:
 
     void show_on_drawable(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<MTLTexture> image) {
         const uint32_t w = static_cast<uint32_t>(drawable.texture.width), h = static_cast<uint32_t>(drawable.texture.height);
+#if __has_include(<MetalFX/MetalFX.h>)
+        if (gpu1080_blit_present_ && image && w && h && sharpness_ == 0 && fill_mode_ == 0 &&
+            layer_.opaque && !drawable.texture.framebufferOnly &&
+            image.width == w && image.height == h && image.pixelFormat == drawable.texture.pixelFormat &&
+            blit_copy_2d(cb, image, drawable.texture, w, h)) {
+            host::note_picture({0, 0, int(w), int(h)}, w, h);
+            gpu1080_blit_present_hits_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+#endif
+        if (gpu1080_blit_present_ && image) {
+            gpu1080_blit_present_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+        }
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = drawable.texture;
         const MTLViewport vp30 = image ? picture_viewport(w, h, image) : MTLViewport{};
@@ -9223,10 +9435,14 @@ private:
                 }
             }
             // Resize or unsupported drawable usage/format. Still run spatial
-            // into a private texture, then present with the normal sampler.
-            if (panel_fallback_.prepare(device_, src, w, h)) panel_temp_ = nil;
+            // into a private texture, then present with the normal sampler (or 1:1 blit).
+            const MTLPixelFormat fallbackFmt = (gpu1080_blit_present_ && dst && !dst.framebufferOnly &&
+                                                sharpness_ == 0 && fill_mode_ == 0 && layer_.opaque &&
+                                                dst.width == w && dst.height == h)
+                                                   ? dst.pixelFormat : src.pixelFormat;
+            if (panel_fallback_.prepare(device_, src, w, h, fallbackFmt)) panel_temp_ = nil;
             if (panel_fallback_.scaler) {
-                if (!panel_temp_) panel_temp_ = make_private_tex(device_, src.pixelFormat, w, h,
+                if (!panel_temp_) panel_temp_ = make_private_tex(device_, fallbackFmt, w, h,
                     panel_fallback_.scaler.outputTextureUsage | MTLTextureUsageShaderRead);
                 if (panel_temp_ && panel_fallback_.encode(cb, src, panel_temp_)) {
                     show_on_drawable(cb, d, panel_temp_);
@@ -10036,6 +10252,12 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     if (!stream_out && hd60_cube_chain_ && color_count == 1 && depth == nullptr && colors[0] != nullptr) {
         if (const unsigned kind = hd60_cube_chain_target(colors[0]); kind != 0 && hd60_skip_cube_chain_target(colors[0])) {
             ++hd60_cube_draws_[kind];
+            return;
+        }
+    }
+    if (!stream_out && gpu1080_half_refl_) {
+        if (const unsigned kind = gpu1080_skip_refl_pass(colors, color_count, depth)) {
+            ++gpu1080_refl_draws_[kind];
             return;
         }
     }

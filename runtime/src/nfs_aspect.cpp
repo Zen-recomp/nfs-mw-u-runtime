@@ -401,6 +401,14 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
             }
             return on;
         }();
+        static const bool pace_fix = [] {
+            const char* e = std::getenv("NFS_GPU1080_PACE_FIX");
+            const bool on = e != nullptr && e[0] == '1';
+            if (on) {
+                std::fprintf(stderr, "nfs: gpu1080_pace_fix: NFS_GPU1080_PACE_FIX=1 active (decay lag on 60Hz frames, prevent 50fps latch)\n");
+            }
+            return on;
+        }();
         // NFS_N60_NOCATCHUP=1 (measuring only): no extra steps at all, so frames/s shows the real capacity
         // (the game runs slower than real time below 60) instead of settling at 50 x 1.2 steps.
         static const bool no_catchup = [] {
@@ -412,6 +420,7 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
         if (no_catchup) goto n60_done; // the game's own step count, nothing added
         static double last = 0, lag = 0, tokens = 0;
         static uint64_t pace_frames = 0, pace_granted = 0, pace_absorbed = 0;
+        static uint64_t fix_decayed = 0, fix_prevented = 0;
         std::lock_guard<std::mutex> lock(cm);
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const double step = 1.0 / 60.0;
@@ -422,11 +431,20 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
             if (n60_pace) {
                 ++pace_frames;
                 tokens = std::min(1.0, tokens + 1.0 / 5.0);
+                const bool on_time = pace_fix && dt <= 1.15 * step;
+                if (on_time && n == 1 && lag > 0.0) {
+                    lag = std::max(0.0, lag - 0.5 * step);
+                    ++fix_decayed;
+                }
                 if (lag >= 1.5 * step && n < cap && tokens >= 1.0) {
-                    ++n;
-                    lag -= step;
-                    tokens -= 1.0;
-                    ++pace_granted;
+                    if (on_time) {
+                        ++fix_prevented;
+                    } else {
+                        ++n;
+                        lag -= step;
+                        tokens -= 1.0;
+                        ++pace_granted;
+                    }
                 } else if (lag >= step && n < cap) {
                     ++pace_absorbed;
                 }
@@ -435,6 +453,14 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
                                  static_cast<unsigned long long>(pace_granted),
                                  static_cast<unsigned long long>(pace_absorbed),
                                  static_cast<unsigned long long>(pace_frames));
+                    if (pace_fix) {
+                        std::fprintf(stderr, "nfs: gpu1080_pace_fix: decayed=%llu prevented=%llu granted=%llu frames=%llu\n",
+                                     static_cast<unsigned long long>(fix_decayed),
+                                     static_cast<unsigned long long>(fix_prevented),
+                                     static_cast<unsigned long long>(pace_granted),
+                                     static_cast<unsigned long long>(pace_frames));
+                        fix_decayed = fix_prevented = 0;
+                    }
                     pace_frames = pace_granted = pace_absorbed = 0;
                 }
             } else {
