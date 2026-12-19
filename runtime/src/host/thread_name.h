@@ -3,10 +3,22 @@
 // Linux and MinGW's winpthread take the thread too.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
+
+// Opt-in breakthrough flag helper: returns true if `sub_env` is "1", or if
+// master `NFS_BT_THERMAL=1` is set and `sub_env` is not explicitly "0".
+// Default OFF when neither is set.
+inline bool cafe_bt_option(const char* sub_env) {
+    if (const char* v = std::getenv(sub_env); v != nullptr && v[0] != '\0') {
+        return std::strcmp(v, "1") == 0;
+    }
+    const char* m = std::getenv("NFS_BT_THERMAL");
+    return m != nullptr && std::strcmp(m, "1") == 0;
+}
 
 inline void cafe_set_thread_name(const char* name) {
 #ifdef __APPLE__
@@ -28,9 +40,20 @@ inline bool cafe_thread_qos_enabled() {
     return on;
 }
 
+inline bool cafe_bt_cp_ecore_enabled() {
+    static const bool on = [] {
+        const bool enabled = cafe_bt_option("NFS_BT_CP_ECORE");
+        if (enabled) {
+            std::fprintf(stderr, "nfs: bt_cp_ecore: NFS_BT_CP_ECORE=1 active (gpu/retire -> UTILITY E-core thermal offload)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
 // Opt-in macOS thread QoS (NFS_THREAD_QOS=1, default off). No-op on Windows/Linux.
-inline void cafe_set_thread_qos(const char* name, CafeThreadQos qos) {
-    if (!cafe_thread_qos_enabled()) return;
+inline void cafe_set_thread_qos(const char* name, CafeThreadQos qos, bool force = false) {
+    if (!force && !cafe_thread_qos_enabled()) return;
 #ifdef __APPLE__
     const qos_class_t cls = qos == CafeThreadQos::kUserInteractive ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_UTILITY;
     const char* label = qos == CafeThreadQos::kUserInteractive ? "USER_INTERACTIVE" : "UTILITY";

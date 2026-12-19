@@ -130,8 +130,56 @@ struct FrameLog {
 };
 FrameLog g_log;
 
+// Track writes to shader-environment and ALU-constant register ranges so the
+// renderer (NFS_BT_CP_OPT=1) can skip per-draw build_environment/hash/memcmp
+// when none of those registers changed. Byte range is [lo, hi).
+inline void note_reg_range(Registers* regs, uint32_t lo, uint32_t hi) {
+    if (lo >= kAluConstBase && hi <= kAluConstEnd) {
+        if (lo < reg::SQ_ALU_CONSTANT0_256) ++regs->ps_alu_gen;
+        if (hi > reg::SQ_ALU_CONSTANT0_256) ++regs->vs_alu_gen;
+        return;
+    }
+    if (lo >= kSamplerBase) return;
+    const auto ov = [&](uint32_t a, uint32_t b) { return lo < b && hi > a; };
+    if (lo >= kResourceBase && hi <= kResourceEnd) {
+        constexpr uint32_t kPsTexLo = kResourceBase + resource::kPsTexture * resource::kWords * 4;
+        constexpr uint32_t kPsTexHi = kPsTexLo + 18 * resource::kWords * 4;
+        constexpr uint32_t kVsTexLo = kResourceBase + resource::kVsTexture * resource::kWords * 4;
+        constexpr uint32_t kVsTexHi = kVsTexLo + 18 * resource::kWords * 4;
+        if (ov(kPsTexLo, kPsTexHi)) ++regs->ps_env_gen;
+        if (ov(kVsTexLo, kVsTexHi)) ++regs->vs_env_gen;
+        return;
+    }
+    if (lo >= kContextBase && hi <= kContextEnd) {
+        const bool shared = ov(reg::SPI_VS_OUT_ID_0, reg::SPI_VS_OUT_ID_0 + 40) ||
+                            ov(reg::SPI_PS_INPUT_CNTL_0, reg::SPI_PS_IN_CONTROL_0 + 8);
+        const bool vs = shared ||
+                        ov(reg::SQ_VTX_SEMANTIC_0, reg::SQ_VTX_SEMANTIC_0 + 128) ||
+                        ov(reg::PA_CL_CLIP_CNTL, reg::PA_CL_CLIP_CNTL + 4) ||
+                        ov(reg::PA_CL_VS_OUT_CNTL, reg::PA_CL_VS_OUT_CNTL + 4) ||
+                        ov(reg::SQ_PGM_RESOURCES_VS, reg::SQ_PGM_RESOURCES_VS + 4) ||
+                        ov(reg::SQ_VTX_SEMANTIC_CLEAR, reg::SQ_VTX_SEMANTIC_CLEAR + 4) ||
+                        ov(reg::VGT_STRMOUT_EN, reg::VGT_STRMOUT_BUFFER_EN + 4);
+        const bool ps = shared ||
+                        ov(reg::CB_COLOR0_INFO, reg::CB_COLOR0_INFO + 32) ||
+                        ov(reg::CB_SHADER_MASK, reg::CB_SHADER_MASK + 4) ||
+                        ov(reg::SX_ALPHA_TEST_CONTROL, reg::SX_ALPHA_TEST_CONTROL + 4) ||
+                        ov(reg::SPI_INTERP_CONTROL_0, reg::SPI_INTERP_CONTROL_0 + 4) ||
+                        ov(reg::CB_COLOR_CONTROL, reg::CB_COLOR_CONTROL + 4) ||
+                        ov(reg::SQ_PGM_RESOURCES_PS, reg::SQ_PGM_RESOURCES_PS + 4);
+        if (vs) ++regs->vs_env_gen;
+        if (ps) ++regs->ps_env_gen;
+        return;
+    }
+    if (ov(reg::SQ_CONFIG, reg::SQ_CONFIG + 4)) {
+        ++regs->vs_env_gen;
+        ++regs->ps_env_gen;
+    }
+}
+
 void write_register(uint32_t index, uint32_t value) {
     g_regs->value[index] = value;
+    note_reg_range(g_regs, index << 2, (index + 1) << 2);
     if (g_log.enabled && g_log.record) g_log.events.push_back({LogEvent::kRegister, index, value});
 }
 
@@ -209,6 +257,7 @@ void set_registers(SpaceId id, uint32_t payload, uint32_t count) {
                 std::memcpy(&raw, src + i * 4, sizeof(raw));
                 dst[i] = byteswap_value(raw);
             }
+            note_reg_range(g_regs, reg_base << 2, (reg_base + num) << 2);
             return;
         }
         for (uint32_t i = 0; i < num; ++i) {
@@ -261,6 +310,7 @@ void load_registers(SpaceId id, uint32_t payload, uint32_t count) {
                     std::memcpy(&raw, src + j * 4, sizeof(raw));
                     dst[j] = byteswap_value(raw);
                 }
+                note_reg_range(g_regs, reg_base << 2, (reg_base + num) << 2);
             } else {
                 for (uint32_t j = 0; j < num; ++j) {
                     uint32_t raw;
@@ -323,6 +373,7 @@ void retire_later(const Retirement& r) {
 void retire(uint64_t timestamp);
 void retirement_main() {
     cafe_set_thread_name("gpu retire");
+    if (cafe_bt_cp_ecore_enabled()) cafe_set_thread_qos("gpu retire", CafeThreadQos::kUtility, true);
     track_thread_cpu("gpu retire");
     for (;;) {
         Retirement r;
@@ -366,7 +417,10 @@ void replay_frame(uint32_t n) {
     const auto args = [&](const LogEvent& e) { return data + e.a; };
     for (const LogEvent& e : g_log.events) {
         switch (e.kind) {
-        case LogEvent::kRegister: regs->value[e.a] = e.b; break;
+        case LogEvent::kRegister:
+            regs->value[e.a] = e.b;
+            note_reg_range(regs, e.a << 2, (e.a + 1) << 2);
+            break;
         case LogEvent::kDraw: {
             Draw draw;
             std::memcpy(&draw, args(e), sizeof(Draw));
@@ -694,6 +748,7 @@ void execute(uint32_t address, uint32_t words, int depth) {
                         std::memcpy(&raw, src + i * 4, sizeof(raw));
                         dst[i] = byteswap_value(raw);
                     }
+                    note_reg_range(g_regs, reg_base << 2, (reg_base + count) << 2);
                 } else {
                     for (uint32_t i = 0; i < count; ++i) {
                         uint32_t raw;
@@ -737,7 +792,11 @@ std::chrono::steady_clock::duration g_idle{};
 
 void command_processor_main() {
     cafe_set_thread_name("gpu");
-    cafe_set_thread_qos("gpu", CafeThreadQos::kUserInteractive);
+    if (cafe_bt_cp_ecore_enabled()) {
+        cafe_set_thread_qos("gpu", CafeThreadQos::kUtility, true);
+    } else {
+        cafe_set_thread_qos("gpu", CafeThreadQos::kUserInteractive);
+    }
     track_thread_cpu("gpu");
     static const bool coalesce = [] {
         const char* e = std::getenv("NFS_COALESCE_SUBMIT");
@@ -903,6 +962,52 @@ std::atomic<uint32_t> g_cpu_read_targets{0};
 void set_cpu_read_targets(uint32_t bytes) { g_cpu_read_targets.store(bytes, std::memory_order_relaxed); }
 
 uint32_t cpu_read_targets() { return g_cpu_read_targets.load(std::memory_order_relaxed); }
+
+namespace {
+struct GpuOnlyRange {
+    std::atomic<uint32_t> begin{0};
+    std::atomic<uint32_t> end{0};
+};
+constexpr size_t kMaxGpuOnlyRanges = 128;
+GpuOnlyRange g_gpu_only_ranges[kMaxGpuOnlyRanges];
+std::atomic<size_t> g_gpu_only_count{0};
+} // namespace
+
+void register_gpu_only_target_range(uint32_t address, uint32_t size) {
+    if (size == 0) return;
+    const uint32_t end = static_cast<uint32_t>(std::min<uint64_t>(uint64_t{address} + size, 0xFFFFFFFFu));
+    const size_t n = g_gpu_only_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t b = g_gpu_only_ranges[i].begin.load(std::memory_order_relaxed);
+        if (b == address) {
+            uint32_t cur_end = g_gpu_only_ranges[i].end.load(std::memory_order_relaxed);
+            while (end > cur_end &&
+                   !g_gpu_only_ranges[i].end.compare_exchange_weak(cur_end, end, std::memory_order_release)) {}
+            return;
+        }
+    }
+    if (n >= kMaxGpuOnlyRanges) return;
+    const size_t slot = g_gpu_only_count.fetch_add(1, std::memory_order_acq_rel);
+    if (slot >= kMaxGpuOnlyRanges) {
+        g_gpu_only_count.store(kMaxGpuOnlyRanges, std::memory_order_release);
+        return;
+    }
+    g_gpu_only_ranges[slot].end.store(end, std::memory_order_relaxed);
+    g_gpu_only_ranges[slot].begin.store(address, std::memory_order_release);
+}
+
+bool is_gpu_only_target_range(uint32_t address, uint32_t size) {
+    if (size == 0) return false;
+    const uint64_t req_end = uint64_t{address} + size;
+    const size_t n = std::min(g_gpu_only_count.load(std::memory_order_acquire), kMaxGpuOnlyRanges);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t b = g_gpu_only_ranges[i].begin.load(std::memory_order_acquire);
+        if (b == 0) continue;
+        const uint32_t e = g_gpu_only_ranges[i].end.load(std::memory_order_relaxed);
+        if (address >= b && req_end <= e) return true;
+    }
+    return false;
+}
 
 void cpu_wrote(uint32_t address, uint32_t size) {
     if (size == 0) return;

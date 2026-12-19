@@ -17,6 +17,12 @@ namespace cafe::gpu {
 
 struct Registers {
     uint32_t value[0x10000]; // indexed by byte address / 4
+    // Generation counters bumped by command_processor when shader-environment
+    // or ALU-constant registers change (used when NFS_BT_CP_OPT=1).
+    uint64_t vs_env_gen = 1;
+    uint64_t ps_env_gen = 1;
+    uint64_t vs_alu_gen = 1;
+    uint64_t ps_alu_gen = 1;
     uint32_t operator[](uint32_t address) const { return value[address >> 2]; }
 };
 

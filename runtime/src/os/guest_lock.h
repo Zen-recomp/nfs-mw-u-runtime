@@ -566,6 +566,38 @@ inline DirectWaiter& tls_direct_waiter() {
     return w;
 }
 
+inline bool bt_job_yield_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NFS_BT_JOB_YIELD");
+        bool enabled = false;
+        if (v != nullptr && v[0] != '\0') {
+            enabled = std::strcmp(v, "1") == 0;
+        } else {
+            const char* m = std::getenv("NFS_BT_THERMAL");
+            enabled = m != nullptr && std::strcmp(m, "1") == 0;
+        }
+        if (enabled) {
+            std::fprintf(stderr, "nfs: bt_job_yield: NFS_BT_JOB_YIELD=1 active (no solo 50-200 us backoff sleep on OSYieldThread)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+inline void record_bt_job_yield_skip() {
+    static std::atomic<uint64_t> skips{0};
+    static std::atomic<int64_t> last_ms{0};
+    skips.fetch_add(1, std::memory_order_relaxed);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t prev = last_ms.load(std::memory_order_relaxed);
+    if ((prev == 0 || now_ms - prev >= 10000) &&
+        last_ms.compare_exchange_strong(prev, now_ms, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "nfs: bt_job_yield: solo_sleeps_skipped=%llu\n",
+                     static_cast<unsigned long long>(skips.load(std::memory_order_relaxed)));
+    }
+}
+
 inline bool enabled() {
     static const bool on = [] {
         if (!std::getenv("CAFE_RPX")) return false;
@@ -573,6 +605,7 @@ inline bool enabled() {
         const bool active = !(v && v[0] == '0');
         if (active) {
             (void)lock_backoff_enabled();
+            (void)bt_job_yield_enabled();
             (void)n60_glock_direct_enabled();
             (void)lockprof_enabled();
             (void)split_job1_enabled();
@@ -837,6 +870,13 @@ inline void yield_spin() {
     }
     if (!others_waiting) {
         if (!cross_backoff || t_spin_streak < 2 || t_realtime) return;
+        // NFS_BT_JOB_YIELD=1: do not put a solo spinning thread (notably job workers in
+        // sub_0328FD14 before OSWaitSemaphore) to sleep for 50-200 us when nobody is waiting
+        // on its lock. Contended backoff (others_waiting == true) stays unchanged.
+        if (bt_job_yield_enabled()) {
+            record_bt_job_yield_skip();
+            return;
+        }
         const long step = backoff_us > 0 ? std::min(backoff_us, 50L) : 50L;
         const long delay = std::min<long>(step * static_cast<long>(std::min(t_spin_streak - 1u, 4u)), 200L);
         const int depth = release_all();

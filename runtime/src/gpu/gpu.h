@@ -58,6 +58,12 @@ void textures_dirty(uint32_t address, uint32_t size);
 void set_cpu_read_targets(uint32_t bytes);
 uint32_t cpu_read_targets();
 
+// Registers a GPU-only (non-write-back) render target guest address range so
+// DMAEFillMem (NFS_BT_DMAE=1) can elide dead CPU guest-RAM writes when the GPU
+// clears the target in command order via kHleDmaFill. Lock-free reads.
+void register_gpu_only_target_range(uint32_t address, uint32_t size);
+bool is_gpu_only_target_range(uint32_t address, uint32_t size);
+
 // The clock the command processor samples for GPU timestamps, in CPU timer
 // ticks (so GX2GPUTimeToCPUTime is the identity).
 uint64_t clock();

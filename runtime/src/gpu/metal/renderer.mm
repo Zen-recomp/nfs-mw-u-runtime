@@ -1369,6 +1369,11 @@ public:
         if (hd60_copies_) std::fprintf(stderr, "nfs: hd60_copies: NFS_HD60_COPIES=1 active\n");
         if (hd60_tiles_) std::fprintf(stderr, "nfs: hd60_tiles: NFS_HD60_TILES=1 active\n");
         if (hd60_cube_chain_) std::fprintf(stderr, "nfs: hd60_cube_chain: NFS_HD60_CUBE_CHAIN=1 active\n");
+        if (bt_cp_opt_) {
+            std::fprintf(stderr, "nfs: bt_cp_opt: NFS_BT_CP_OPT=1 active (zero-ARC Bound + env/alu gen cache + no small write-back)\n");
+        } else {
+            bt_arc_guard_.reserve(128);
+        }
         if (n60_times_) {
             init_n60_gpu_timer();
             n60_gpu_begin_frame();
@@ -1642,6 +1647,7 @@ public:
                 n60_gpu_begin_frame();
             }
         }
+        if (!pfv_retired_.empty()) pfv_retired_.clear();
         tv_scene_written_ = false;
         tv_active_ = nullptr;
         pre_hud_valid_ = false;
@@ -1694,6 +1700,15 @@ public:
                 dc_tex_skipped_ = dc_tex_done_ = dc_const_skipped_ = dc_const_done_ = 0;
                 dc_shader_hits_ = dc_shader_misses_ = dc_pipe_hits_ = dc_pipe_misses_ = 0;
                 dc_dss_hits_ = dc_dss_misses_ = dc_bytes_saved_ = 0;
+            }
+            if (bt_cp_opt_) {
+                std::fprintf(stderr,
+                             "nfs: bt_cp_opt: env_hits=%llu/%llu alu_gen_hits=%llu wb_suppressed=%llu\n",
+                             static_cast<unsigned long long>(bt_env_hits_),
+                             static_cast<unsigned long long>(bt_env_hits_ + bt_env_misses_),
+                             static_cast<unsigned long long>(bt_alu_gen_hits_),
+                             static_cast<unsigned long long>(bt_wb_suppressed_));
+                bt_env_hits_ = bt_env_misses_ = bt_alu_gen_hits_ = 0;
             }
             if (n60_present_) {
                 std::fprintf(stderr, "nfs: n60_present: queued=%llu dropped=%llu\n",
@@ -2495,8 +2510,17 @@ private:
         {
             const auto same = [](VkComponentSwizzle c) { return c == VK_COMPONENT_SWIZZLE_IDENTITY; };
             const uint64_t wb_bytes = uint64_t{pitch} * height * f.bytes;
-            t->write_back = !depth && !up && wb_bytes <= kWriteBackBytes && same(f.swizzle.r) && same(f.swizzle.g) &&
-                            same(f.swizzle.b) && same(f.swizzle.a) && std::getenv("NFS_METAL_NO_WRITE_BACK") == nullptr;
+            const bool want_wb = !depth && !up && wb_bytes <= kWriteBackBytes && same(f.swizzle.r) && same(f.swizzle.g) &&
+                                 same(f.swizzle.b) && same(f.swizzle.a) && std::getenv("NFS_METAL_NO_WRITE_BACK") == nullptr;
+            if (bt_cp_opt_ && want_wb) {
+                t->write_back = false;
+                ++bt_wb_suppressed_;
+            } else {
+                t->write_back = want_wb;
+            }
+            if (!t->write_back && t->end > t->address && (t->end - t->address) >= 65536u) {
+                gpu::register_gpu_only_target_range(t->address, t->end - t->address);
+            }
         }
         t->written = ++events_;
         if (std::getenv("TTT2_TRACE_TARGETS")) {
@@ -2613,6 +2637,7 @@ private:
         if (fresh == nil) return;
         if (tape24_ && !producer26(&t)) tape24_->copy(Op24::All, t.texture, fresh);
         if (id<MTLBlitCommandEncoder> blit = blit_encoder("pfv upgrade")) [blit copyFromTexture:t.texture toTexture:fresh];
+        if (bt_cp_opt_) pfv_retired_.push_back(t.texture);
         t.texture = fresh;
         t.views.clear();
         ++pfv_upgrades_;
@@ -2641,12 +2666,25 @@ private:
     const bool draw_cache_ = option("NFS_DRAW_CACHE");
     const bool n60_times_ = gpu::n60_times_enabled();
     const bool n60_present_ = option("NFS_N60_PRESENT");
+    const bool panel_requested_ = option("NFS_N60_PANEL");
+    const bool panel_ab_ = option("NFS_N60_PANEL_AB");
+    const bool panel_times_ = option("NFS_N60_PANEL_TIMES");
+    const bool panel_direct_requested_ = option("NFS_N60_PANEL_DIRECT");
     const bool n60_fast_draw_ = option("NFS_N60_FAST_DRAW");
     const bool n60_half_world_ = option("NFS_N60_HALF_WORLD");
     const bool hd60_metalfx_ = option("NFS_HD60_METALFX");
     const bool hd60_copies_ = option("NFS_HD60_COPIES");
     const bool hd60_tiles_ = option("NFS_HD60_TILES");
     const bool hd60_cube_chain_ = option("NFS_HD60_CUBE_CHAIN");
+    const bool bt_cp_opt_ = cafe_bt_option("NFS_BT_CP_OPT");
+    std::vector<id<MTLTexture>> pfv_retired_;
+    std::vector<id> bt_arc_guard_;
+    const Registers* cached_env_regs_ = nullptr;
+    uint64_t cached_vs_env_gen_ = 0, cached_ps_env_gen_ = 0;
+    uint64_t cached_vs_alu_gen_ = 0, cached_ps_alu_gen_ = 0;
+    ShaderEnvironment cached_vs_env_{}, cached_ps_env_{};
+    uint64_t cached_vs_env_key_ = 0, cached_ps_env_key_ = 0;
+    uint64_t bt_env_hits_ = 0, bt_env_misses_ = 0, bt_alu_gen_hits_ = 0, bt_wb_suppressed_ = 0;
     uint64_t hd60_fx_frames_ = 0, hd60_fx_direct_ = 0;
     uint64_t hd60_cow_aliases_ = 0, hd60_clears_before_copy_ = 0, hd60_scan_elided_ = 0;
     std::atomic<uint64_t> hd60_present_dontcare_{0};
@@ -2887,6 +2925,8 @@ private:
         cached_ps_dc_valid_ = false;
         cached_vs_regs_len_ = 0;
         cached_ps_regs_len_ = 0;
+        cached_vs_alu_gen_ = 0;
+        cached_ps_alu_gen_ = 0;
     }
     id<MTLComputePipelineState> stencil_view_pso_ = nil;
     std::shared_ptr<std::atomic<uint64_t>> g_stencil_views_ = std::make_shared<std::atomic<uint64_t>>(0);
@@ -4688,9 +4728,11 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
     struct Spatial28 {
         id<MTLFXSpatialScaler> scaler = nil;
         id<MTLTexture> stage = nil;
-        std::array<NSUInteger, 5> key{};
-        bool prepare(id<MTLDevice> device, id<MTLTexture> src, uint32_t ow, uint32_t oh) {
-            const std::array<NSUInteger, 5> next{src.width, src.height, ow, oh, src.pixelFormat};
+        std::array<NSUInteger, 6> key{};
+        bool prepare(id<MTLDevice> device, id<MTLTexture> src, uint32_t ow, uint32_t oh,
+                     MTLPixelFormat output = MTLPixelFormatInvalid) {
+            if (output == MTLPixelFormatInvalid) output = src.pixelFormat;
+            const std::array<NSUInteger, 6> next{src.width, src.height, ow, oh, src.pixelFormat, output};
             if (key == next) return false;
             key = next;
             scaler = nil;
@@ -4702,7 +4744,8 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                     d.inputHeight = src.height;
                     d.outputWidth = ow;
                     d.outputHeight = oh;
-                    d.colorTextureFormat = d.outputTextureFormat = src.pixelFormat;
+                    d.colorTextureFormat = src.pixelFormat;
+                    d.outputTextureFormat = output;
                     d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
                     scaler = [d newSpatialScalerWithDevice:device];
                 }
@@ -4766,14 +4809,18 @@ kernel void unpack_stencil_view(texture2d<uint, access::read> src [[texture(0)]]
                 (dst.usage & usage) != usage)
                 dst = make_private_tex(device_, src.pixelFormat, ow, oh, usage);
             end_encoders(); // MetalFX and the optional input blit own their encoders.
-            const bool measure30 = output30_ && slot && dst && total_frames_ % 90 == 31;
+            const bool measurePanel = panel_times_ && n60_present_ && !replay60_ && !interp_requested_;
+            const bool measure30 = (measurePanel || (output30_ && slot)) && dst && total_frames_ % 90 == 31;
             if (measure30) flush(); // isolate direct real spatial + any input stage
             if (!dst || !spatial_.encode(cmd(), src, dst)) {
                 spatial_.scaler = nil;
                 std::fprintf(stderr, "ttt2: GPU: spatial encode failed; using sampler\n");
                 return src;
             }
-            if (measure30) timeOutput30(cmd(), "B-FX");
+            if (measure30) {
+                timeOutput30(cmd(), measurePanel ? "panel-CP-FX" : "B-FX");
+                if (measurePanel) flush(); // omit subsequent slot copies from the probe
+            }
             if (changed) std::fprintf(stderr, "ttt2: GPU: native MetalFX spatial active (%ux%u -> %ux%u)\n",
                                       sw, sh, ow, oh);
             return dst;
@@ -8224,6 +8271,7 @@ public:
         ++frame_number_;
         ++total_frames_;
         // What the replay's draws set up belongs to no frame: the next real frame starts as after swap().
+        if (!pfv_retired_.empty()) pfv_retired_.clear();
         tv_scene_written_ = false;
         tv_active_ = nullptr;
         pre_hud_valid_ = false;
@@ -8273,11 +8321,65 @@ private:
         return view ? view : src;
     }
 
+    bool panel_enabled() const {
+        return panel_requested_ && n60_present_ && !replay60_ && !interp_requested_ && !async24_ && !budget23_;
+    }
+    bool panel_direct() const {
+#if __has_include(<MetalFX/MetalFX.h>)
+        if (@available(macOS 13.0, *)) {
+            return panel_enabled() && panel_direct_requested_ && spatial_requested_ &&
+                   sharpness_ == 0 && fill_mode_ != 2 && !std::getenv("NFS_METAL_DUMP");
+        }
+#endif
+        return false;
+    }
+
+    // Use the same dimensions for both resize checks. Keep the window and
+    // its logical bounds unchanged. Only the drawable has fewer pixels.
+    static void fit_panel(uint32_t& w, uint32_t& h) {
+        if (w < 2 || h < 2 || (w <= 1920 && h <= 1200)) return;
+        if (uint64_t(w) * 1200 >= uint64_t(h) * 1920) {
+            h = std::max(2u, uint32_t(uint64_t(h) * 1920 / w) & ~1u);
+            w = 1920;
+        } else {
+            w = std::max(2u, uint32_t(uint64_t(w) * 1200 / h) & ~1u);
+            h = 1200;
+        }
+    }
+    // CP only. Optional contiguous A/B/B/A blocks, 5400 title frames each.
+    // Keep drawable usage and the CP/guest build identical across arms.
+    bool panel_active() const {
+        if (!panel_enabled()) return false;
+        const uint64_t arm = (total_frames_ / 5400) % 4;
+        return !panel_ab_ || arm == 1 || arm == 2;
+    }
+    void presentation_size(uint32_t& w, uint32_t& h) {
+        host::drawable_size(w, h);
+        if (!panel_enabled()) return;
+        const uint32_t ww = w, wh = h;
+        const bool active = panel_active();
+        if (active) fit_panel(w, h);
+        if (ww != panel_window_w_ || wh != panel_window_h_ || active != panel_last_) {
+            panel_last_ = active;
+            panel_window_w_ = ww;
+            panel_window_h_ = wh;
+            std::fprintf(stderr, "nfs: n60_panel: frame=%llu active=%d window=%ux%u drawable=%ux%u\n",
+                         (unsigned long long)total_frames_, int(active), ww, wh, w, h);
+        }
+    }
+    bool panel_last_ = false;
+    uint32_t panel_window_w_ = 0, panel_window_h_ = 0; // CP only
+
     void init_presentation() {
         layer_ = (__bridge CAMetalLayer*)host::create_metal_layer();
         layer_.device = device_;
         layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        layer_.framebufferOnly = YES;
+        // Only the direct MetalFX test needs shader-writable drawables.
+        layer_.framebufferOnly = !panel_direct();
+        if (panel_direct()) layer_.opaque = YES; // present_fs would have forced alpha to one
+        if (panel_enabled())
+            std::fprintf(stderr, "nfs: n60_panel: box=1920x1200 directRequested=%d armed=%d sharpen=%.2f\n",
+                         int(panel_direct_requested_), int(panel_direct()), double(sharpness_));
         layer_.maximumDrawableCount = 3;
         // The frame-generation presenter uses successive display refreshes for the pair.
         const char* vsync = std::getenv("NFS_VSYNC");
@@ -8376,6 +8478,7 @@ private:
     struct PresentSlot {
         id<MTLTexture> real = nil, extra = nil;
         bool busy = false, hasExtra = false;
+        uint32_t panel_w = 0, panel_h = 0; // nonzero only for immutable, unscaled input
         id<MTLTexture> scan24 = nil, view24 = nil;
         id<MTLBuffer> heap24 = nil, scratch24 = nil;
         std::shared_ptr<Result24> ticket24;
@@ -9093,6 +9196,52 @@ private:
         [e endEncoding];
     }
 
+    // Require an exact full-viewport output. Leave letterbox/crop, smaller
+    // output caps and the existing sharpen pass on the ordinary CP path.
+    static bool panel_full(uint32_t sw, uint32_t sh, uint32_t w, uint32_t h,
+                           bool stretch, uint32_t cap) {
+        return sw && sh && w > sw && h > sh && !(w & 1u) && !(h & 1u) &&
+               (!cap || cap >= h) && (stretch || uint64_t(w) * sh == uint64_t(h) * sw);
+    }
+
+#if __has_include(<MetalFX/MetalFX.h>)
+    // Presenter only. These scalers never share mutable state with the CP.
+    Spatial28 panel_fx_, panel_fallback_;
+    id<MTLTexture> panel_temp_ = nil;
+
+    bool panel_encode(id<MTLCommandBuffer> cb, id<CAMetalDrawable> d, const PresentSlot& slot) {
+        if (@available(macOS 13.0, *)) {
+            id<MTLTexture> src = slot.real, dst = d.texture;
+            const uint32_t w = slot.panel_w, h = slot.panel_h;
+            if (dst && dst.width == w && dst.height == h && !dst.framebufferOnly &&
+                dst.storageMode == MTLStorageModePrivate && layer_.opaque) {
+                panel_fx_.prepare(device_, src, w, h, dst.pixelFormat);
+                // encode also checks the scaler's required output texture usage.
+                if (panel_fx_.encode(cb, src, dst)) {
+                    host::note_picture({0, 0, int(w), int(h)}, w, h);
+                    return true;
+                }
+            }
+            // Resize or unsupported drawable usage/format. Still run spatial
+            // into a private texture, then present with the normal sampler.
+            if (panel_fallback_.prepare(device_, src, w, h)) panel_temp_ = nil;
+            if (panel_fallback_.scaler) {
+                if (!panel_temp_) panel_temp_ = make_private_tex(device_, src.pixelFormat, w, h,
+                    panel_fallback_.scaler.outputTextureUsage | MTLTextureUsageShaderRead);
+                if (panel_temp_ && panel_fallback_.encode(cb, src, panel_temp_)) {
+                    show_on_drawable(cb, d, panel_temp_);
+                    return false;
+                }
+            }
+        }
+        ++panel_sampler_;
+        show_on_drawable(cb, d, slot.real);
+        return false;
+    }
+#endif
+    uint64_t panel_probe_ = 0;
+    uint64_t panel_shown_ = 0, panel_hits_ = 0, panel_deferred_ = 0, panel_sampler_ = 0;
+
     void present_loop() {
         CpuScope cpuScope("nfs present");
         cafe_set_thread_qos("nfs present", CafeThreadQos::kUserInteractive);
@@ -9127,7 +9276,36 @@ private:
                 }
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 if (d) {
-                    show_on_drawable(cb, d, image);
+                    bool direct_panel = false;
+#if __has_include(<MetalFX/MetalFX.h>)
+                    if (slot.panel_w && !generated) {
+                        ++panel_deferred_;
+                        direct_panel = panel_encode(cb, d, slot);
+                    } else
+#endif
+                    {
+                        show_on_drawable(cb, d, image);
+                    }
+                    if (panel_times_ && n60_present_ && !replay60_ && !interp_requested_ && ++panel_probe_ % 90 == 1)
+                        timeOutput30(cb, direct_panel ? "panel-direct-FX" :
+                                         (slot.panel_w ? "panel-fallback" : "panel-present"));
+                    if (panel_enabled()) {
+                        panel_hits_ += direct_panel;
+                        if (slot.panel_w) {
+                            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                if (done.status == MTLCommandBufferStatusError)
+                                    std::fprintf(stderr, "nfs: n60_panel: GPU error %s\n",
+                                                 done.error.localizedDescription.UTF8String);
+                            }];
+                        }
+                        if (++panel_shown_ % 300 == 1)
+                            std::fprintf(stderr, "nfs: n60_panel: drawable=%ux%u input=%ux%u encoded=%llu "
+                                         "deferred=%llu direct=%llu samplerFallback=%llu\n",
+                                         unsigned(d.texture.width), unsigned(d.texture.height),
+                                         unsigned(image.width), unsigned(image.height),
+                                         (unsigned long long)panel_shown_, (unsigned long long)panel_deferred_,
+                                         (unsigned long long)panel_hits_, (unsigned long long)panel_sampler_);
+                    }
                     if (output30_ && ++shows30_[generated ? 1 : 0] % 90 == 1)
                         timeOutput30(cb, generated ? "G-present" : "B-present");
                     if (counts) {
@@ -9230,7 +9408,7 @@ private:
         }
         present_slot_next_ = (i + 1) % 3;
         uint32_t w = 0, h = 0;
-        host::drawable_size(w, h);
+        presentation_size(w, h);
         if (w && h && (layer_.drawableSize.width != w || layer_.drawableSize.height != h)) layer_.drawableSize = CGSizeMake(w, h);
         id<MTLTexture> extra = nil;
         if (replay60_) {
@@ -9258,7 +9436,13 @@ private:
         }
         id<MTLTexture> realInput = display_values(scan_src, tv_values_);
         const bool direct = (async24_ && directReal28_) || (n60_only && hd60_metalfx_);
-        id<MTLTexture> realOutput = upscale(realInput, w, h, direct ? &real_keep : nullptr);
+        // Never queue a pointer to the game's next writable target. The
+        // existing slot_copy below snapshots the small input before flush.
+        const bool defer = n60_only && panel_active() && panel_direct() && realInput &&
+            panel_full(uint32_t(realInput.width), uint32_t(realInput.height), w, h, stretch_, output_cap_);
+        slot.panel_w = defer ? w : 0;
+        slot.panel_h = defer ? h : 0;
+        id<MTLTexture> realOutput = defer ? realInput : upscale(realInput, w, h, direct ? &real_keep : nullptr);
         const bool scaled = realOutput != realInput;
         if (hd60_metalfx_ && scaled) {
             ++hd60_fx_frames_;
@@ -9267,6 +9451,15 @@ private:
         if (direct && scaled) {
             if (async24_) ++report24_.directReal;
         } else slot.real = slot_copy(realOutput, real_keep);
+        if (defer && !slot.real) {
+            ++n60_present_dropped_;
+            ++present_dropped_;
+            flush();
+            std::lock_guard lock(present_mutex_);
+            slot.busy = false;
+            present_cv_.notify_all();
+            return true;
+        }
         if (extra) ++extra_presents_;
         ++real_presents_;
         if (pre_hud_scan_valid_) dump_frame(pre_hud_scan_, "prehud");
@@ -9315,7 +9508,7 @@ private:
         const bool fresh_scan = new_tv_scan_;
         new_tv_scan_ = false;
         uint32_t w = 0, h = 0;
-        host::drawable_size(w, h);
+        presentation_size(w, h);
         const bool resized = layer_.drawableSize.width != w || layer_.drawableSize.height != h;
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
         if (resized || !fresh_scan) {
@@ -9877,16 +10070,51 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     }
 
     // Shaders.
-    ShaderEnvironment vs_env, ps_env;
-    build_environment(regs.value, Stage::kVertex, vs_env);
-    build_environment(regs.value, Stage::kPixel, ps_env);
+    ShaderEnvironment vs_env_local, ps_env_local;
+    ShaderEnvironment* vs_env_ptr = &vs_env_local;
+    ShaderEnvironment* ps_env_ptr = &ps_env_local;
+    uint64_t vs_ek = 0, ps_ek = 0;
+    if (bt_cp_opt_) {
+        if (&regs != cached_env_regs_) {
+            cached_env_regs_ = &regs;
+            cached_vs_env_gen_ = 0;
+            cached_ps_env_gen_ = 0;
+            cached_vs_alu_gen_ = 0;
+            cached_ps_alu_gen_ = 0;
+        }
+        if (regs.vs_env_gen == cached_vs_env_gen_ && cached_vs_env_gen_ != 0) {
+            ++bt_env_hits_;
+        } else {
+            ++bt_env_misses_;
+            build_environment(regs.value, Stage::kVertex, cached_vs_env_);
+            cached_vs_env_key_ = environment_key(cached_vs_env_);
+            cached_vs_env_gen_ = regs.vs_env_gen;
+        }
+        if (regs.ps_env_gen == cached_ps_env_gen_ && cached_ps_env_gen_ != 0) {
+            ++bt_env_hits_;
+        } else {
+            ++bt_env_misses_;
+            build_environment(regs.value, Stage::kPixel, cached_ps_env_);
+            cached_ps_env_key_ = environment_key(cached_ps_env_);
+            cached_ps_env_gen_ = regs.ps_env_gen;
+        }
+        vs_env_ptr = &cached_vs_env_;
+        ps_env_ptr = &cached_ps_env_;
+        vs_ek = cached_vs_env_key_;
+        ps_ek = cached_ps_env_key_;
+    } else {
+        build_environment(regs.value, Stage::kVertex, vs_env_local);
+        build_environment(regs.value, Stage::kPixel, ps_env_local);
+    }
+    const ShaderEnvironment& vs_env = *vs_env_ptr;
+    const ShaderEnvironment& ps_env = *ps_env_ptr;
     const uint32_t vs_addr = r(reg::SQ_PGM_START_VS) << 8, vs_size = r(reg::SQ_PGM_START_VS + 4) << 3;
     const uint32_t fs_addr = r(reg::SQ_PGM_START_FS) << 8, fs_size = r(reg::SQ_PGM_START_FS + 4) << 3;
     const uint32_t ps_addr = r(reg::SQ_PGM_START_PS) << 8, ps_size = r(reg::SQ_PGM_START_PS + 4) << 3;
     Shader* vs = nullptr;
     Shader* ps = nullptr;
     if (draw_cache_) {
-        const uint64_t vs_ek = environment_key(vs_env);
+        if (!bt_cp_opt_) vs_ek = environment_key(vs_env);
         if (last_vs_.shader != nullptr && last_vs_.epoch == shader_epoch_ && last_vs_.addr == vs_addr &&
             last_vs_.size == vs_size && last_vs_.fetch_addr == fs_addr && last_vs_.fetch_size == fs_size &&
             last_vs_.env_key == vs_ek) {
@@ -9897,7 +10125,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             vs = shader(Stage::kVertex, vs_addr, vs_size, fs_addr, fs_size, vs_env);
             last_vs_ = {shader_epoch_, vs_ek, vs_addr, vs_size, fs_addr, fs_size, vs};
         }
-        const uint64_t ps_ek = environment_key(ps_env);
+        if (!bt_cp_opt_) ps_ek = environment_key(ps_env);
         if (last_ps_.shader != nullptr && last_ps_.epoch == shader_epoch_ && last_ps_.addr == ps_addr &&
             last_ps_.size == ps_size && last_ps_.env_key == ps_ek) {
             ps = last_ps_.shader;
@@ -9954,13 +10182,22 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
         }
     }
     // Textures, before the pass (they may upload or copy).
+    // Trivially destructible (__unsafe_unretained) so 4,280 draws/frame do not run
+    // ~460k ARC retain/release calls when NFS_BT_CP_OPT=1; when off, bt_arc_guard_
+    // retains bound objects for the draw scope to match previous lifetime exactly.
     struct Bound {
-        id<MTLTexture> texture;
-        id<MTLSamplerState> sampler;
-        bool scaled;
+        __unsafe_unretained id<MTLTexture> texture = nil;
+        __unsafe_unretained id<MTLSamplerState> sampler = nil;
+        bool scaled = false;
         const Target* alias = nullptr;
-        id<MTLTexture> root = nil;
+        __unsafe_unretained id<MTLTexture> root = nil;
     };
+    struct ArcGuardScope {
+        std::vector<id>* vec;
+        ~ArcGuardScope() {
+            if (vec != nullptr && !vec->empty()) vec->clear();
+        }
+    } bt_arc_scope{bt_cp_opt_ ? nullptr : &bt_arc_guard_};
     Solar34 solar34=Other34;
     bool zeroProbe34=false;
     if ((flare34_ || noStall34_ || times34_) && colors[0] && !rasterizer_discard &&
@@ -10061,7 +10298,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                     t = texture(words);
                 }
             }
-            auto get_sampler = [&]() -> id<MTLSamplerState> {
+            auto get_sampler = [&]() -> __unsafe_unretained id<MTLSamplerState> {
                 if (n60_fast_draw_) {
                     auto& sm = n60_samp_mru_[stage_idx][slot];
                     if (sm.state != nil && sm.compare == compare && sm.words[0] == sampler_words[0] &&
@@ -10102,7 +10339,13 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 }
             }
             if (t == nullptr || t->view == nil) {
-                out[slot] = {null_texture(), get_sampler(), false, nullptr, nil};
+                __unsafe_unretained id<MTLTexture> nt = null_texture();
+                __unsafe_unretained id<MTLSamplerState> st = get_sampler();
+                if (!bt_cp_opt_) {
+                    if (nt != nil) bt_arc_guard_.push_back(nt);
+                    if (st != nil) bt_arc_guard_.push_back(st);
+                }
+                out[slot] = {nt, st, false, nullptr, nil};
                 continue;
             }
             samples_target = samples_target || t->source != nullptr;
@@ -10112,9 +10355,17 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 if (only_cube) t->source->cube_depth = true;
                 else t->source->shared_depth = true;
             }
-            out[slot] = {t->direct != nil ? t->direct : raw ? t->texture : t->view, get_sampler(),
+            __unsafe_unretained id<MTLTexture> tex_obj = t->direct != nil ? t->direct : raw ? t->texture : t->view;
+            __unsafe_unretained id<MTLSamplerState> samp_obj = get_sampler();
+            __unsafe_unretained id<MTLTexture> root_obj = t->direct != nil ? t->direct_root : nil;
+            if (!bt_cp_opt_) {
+                if (tex_obj != nil) bt_arc_guard_.push_back(tex_obj);
+                if (samp_obj != nil) bt_arc_guard_.push_back(samp_obj);
+                if (root_obj != nil) bt_arc_guard_.push_back(root_obj);
+            }
+            out[slot] = {tex_obj, samp_obj,
                          t->scale_x != 1.0f || t->scale_y != 1.0f, t->alias ? t->source : nullptr,
-                         t->direct != nil ? t->direct_root : nil};
+                         root_obj};
         }
     };
     const bool stencil_backface = (depth_control >> 7) & 1;
@@ -10215,7 +10466,7 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
     };
     const auto samples_attachment = [&](const Attachments& layout, bool allow_ro_depth) {
         if (n60_fast_draw_) {
-            const auto check_root = [&](id<MTLTexture> base) {
+            const auto check_root = [&](__unsafe_unretained id<MTLTexture> base) {
                 if (base == nil) return false;
                 for (const Target* a : layout.colors) if (a && a->texture == base) return true;
                 if (layout.depth && layout.depth->texture == base) {
@@ -10841,8 +11092,16 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             const uint32_t count = vs->info.register_count > 0 ? vs->info.register_count : 256u;
             const uint32_t bytes = count * 16;
             const void* vs_regs = replay_vs_regs_ ? static_cast<const void*>(replay_vs_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_256 >> 2];
-            if (bytes <= cached_vs_regs_len_ && bytes <= sizeof(cached_vs_regs_) &&
-                std::memcmp(cached_vs_regs_, vs_regs, bytes) == 0) {
+            const bool vs_gen_same = bt_cp_opt_ && !replay_vs_regs_ && &regs == cached_env_regs_ &&
+                                     cached_vs_alu_gen_ != 0 && regs.vs_alu_gen == cached_vs_alu_gen_ &&
+                                     bytes <= cached_vs_regs_len_;
+            if (vs_gen_same) {
+                ++bt_alu_gen_hits_;
+                ++dc_const_skipped_;
+                dc_bytes_saved_ += bytes;
+            } else if (bytes <= cached_vs_regs_len_ && bytes <= sizeof(cached_vs_regs_) &&
+                       std::memcmp(cached_vs_regs_, vs_regs, bytes) == 0) {
+                if (bt_cp_opt_ && !replay_vs_regs_ && &regs == cached_env_regs_) cached_vs_alu_gen_ = regs.vs_alu_gen;
                 ++dc_const_skipped_;
                 dc_bytes_saved_ += bytes;
             } else {
@@ -10850,8 +11109,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 if (bytes <= sizeof(cached_vs_regs_)) {
                     std::memcpy(cached_vs_regs_, vs_regs, bytes);
                     cached_vs_regs_len_ = bytes;
+                    cached_vs_alu_gen_ = (bt_cp_opt_ && !replay_vs_regs_ && &regs == cached_env_regs_) ? regs.vs_alu_gen : 0;
                 } else {
                     cached_vs_regs_len_ = 0;
+                    cached_vs_alu_gen_ = 0;
                 }
                 ++dc_const_done_;
             }
@@ -10860,8 +11121,16 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
             const uint32_t count = ps->info.register_count > 0 ? ps->info.register_count : 256u;
             const uint32_t bytes = count * 16;
             const void* ps_regs = replay_ps_regs_ ? static_cast<const void*>(replay_ps_regs_) : &regs.value[reg::SQ_ALU_CONSTANT0_0 >> 2];
-            if (bytes <= cached_ps_regs_len_ && bytes <= sizeof(cached_ps_regs_) &&
-                std::memcmp(cached_ps_regs_, ps_regs, bytes) == 0) {
+            const bool ps_gen_same = bt_cp_opt_ && !replay_ps_regs_ && &regs == cached_env_regs_ &&
+                                     cached_ps_alu_gen_ != 0 && regs.ps_alu_gen == cached_ps_alu_gen_ &&
+                                     bytes <= cached_ps_regs_len_;
+            if (ps_gen_same) {
+                ++bt_alu_gen_hits_;
+                ++dc_const_skipped_;
+                dc_bytes_saved_ += bytes;
+            } else if (bytes <= cached_ps_regs_len_ && bytes <= sizeof(cached_ps_regs_) &&
+                       std::memcmp(cached_ps_regs_, ps_regs, bytes) == 0) {
+                if (bt_cp_opt_ && !replay_ps_regs_ && &regs == cached_env_regs_) cached_ps_alu_gen_ = regs.ps_alu_gen;
                 ++dc_const_skipped_;
                 dc_bytes_saved_ += bytes;
             } else {
@@ -10869,8 +11138,10 @@ void Renderer::draw(const Registers& regs, const Draw& d) {
                 if (bytes <= sizeof(cached_ps_regs_)) {
                     std::memcpy(cached_ps_regs_, ps_regs, bytes);
                     cached_ps_regs_len_ = bytes;
+                    cached_ps_alu_gen_ = (bt_cp_opt_ && !replay_ps_regs_ && &regs == cached_env_regs_) ? regs.ps_alu_gen : 0;
                 } else {
                     cached_ps_regs_len_ = 0;
+                    cached_ps_alu_gen_ = 0;
                 }
                 ++dc_const_done_;
             }
