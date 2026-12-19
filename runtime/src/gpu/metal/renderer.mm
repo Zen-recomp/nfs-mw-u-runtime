@@ -2802,6 +2802,7 @@ private:
     std::atomic<uint64_t> pres_gpu_ns_{0}, pres_gpu_samples_{0};
     std::atomic<uint64_t> pres_drawable_wait_ns_{0}, pres_drawable_calls_{0};
     uint64_t pres_pace_wait_ns_ = 0, pres_pace_waits_ = 0, pres_pace_timeouts_ = 0;
+    double pres_pace_paused_until_ = 0.0;
     uint64_t n60_present_dropped_busy_ = 0, n60_present_dropped_evict_ = 0;
     uint64_t prev_present_dropped_ = 0;
     uint64_t gpu1080_half_fx_scaled_ = 0, gpu1080_half_fx_kept_1x_ = 0;
@@ -9699,15 +9700,21 @@ private:
                     for (const auto& s : slots_) if (s.busy) ++b;
                     return b;
                 };
-                if (busy_count() > pres_max_inflight_) {
-                    const double wt0 = now_seconds();
-                    const bool ok = present_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+                // Self-healing: short wait; after a timeout, pacing pauses for 2 s (old drop
+                // behaviour) so a stuck presenter (window hidden/occluded, boot race) can never
+                // turn into slow motion.
+                const double pnow = now_seconds();
+                if (pnow >= pres_pace_paused_until_ && busy_count() > pres_max_inflight_) {
+                    const bool ok = present_cv_.wait_for(lock, std::chrono::milliseconds(20), [&] {
                         return present_stop_ || busy_count() <= pres_max_inflight_;
                     });
-                    const double wdt = now_seconds() - wt0;
+                    const double wdt = now_seconds() - pnow;
                     if (wdt > 0.0) pres_pace_wait_ns_ += static_cast<uint64_t>(wdt * 1e9);
                     ++pres_pace_waits_;
-                    if (!ok) ++pres_pace_timeouts_;
+                    if (!ok) {
+                        ++pres_pace_timeouts_;
+                        pres_pace_paused_until_ = now_seconds() + 2.0;
+                    }
                 }
             } else if (!budget23_ && !async24_ && !n60_only) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                 for (auto& s : slots_) if (!s.busy) return true;
