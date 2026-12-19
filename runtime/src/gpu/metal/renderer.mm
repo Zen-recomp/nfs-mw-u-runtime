@@ -1373,6 +1373,16 @@ public:
         if (gpu1080_fast_cube_) std::fprintf(stderr, "nfs: gpu1080_fast_cube: NFS_GPU1080_FAST_CUBE=1 active (incremental cube/mip slice blits + single mipgen)\n");
         if (gpu1080_half_refl_) std::fprintf(stderr, "nfs: gpu1080_half_refl: NFS_GPU1080_HALF_REFL=1 active (30 Hz cube + chain + 512x128 road refl; shadows stay 60 Hz)\n");
         if (gpu1080_blit_present_) std::fprintf(stderr, "nfs: gpu1080_blit_present: NFS_GPU1080_BLIT_PRESENT=1 active (1:1 blit copy to drawable when format/size match)\n");
+        if (pres_ded_queue_) {
+            present_queue_ = [device_ newCommandQueue];
+            present_queue_.label = @"ttt2 present";
+            present_event_ = [device_ newEvent];
+            std::fprintf(stderr, "nfs: pres_ded_queue: NFS_PRES_DEDICATED_QUEUE=1 active (dedicated present queue + MTLEvent)\n");
+        }
+        if (pres_pacing_) {
+            std::fprintf(stderr, "nfs: pres_pacing: NFS_PRES_PACING=1 active (CP->GPU back-pressure, max_inflight=%d)\n",
+                         pres_max_inflight_);
+        }
         if (bt_cp_opt_) {
             std::fprintf(stderr, "nfs: bt_cp_opt: NFS_BT_CP_OPT=1 active (zero-ARC Bound + env/alu gen cache + no small write-back)\n");
         } else {
@@ -1412,6 +1422,11 @@ public:
             id<MTLCommandBuffer> drain = [queue_ commandBuffer];
             [drain commit];
             [drain waitUntilCompleted];
+            if (present_queue_ != nil) {
+                id<MTLCommandBuffer> pdrain = [present_queue_ commandBuffer];
+                [pdrain commit];
+                [pdrain waitUntilCompleted];
+            }
         }
         report_position_coverage();
     }
@@ -1721,11 +1736,40 @@ public:
                              static_cast<unsigned long long>(bt_wb_suppressed_));
                 bt_env_hits_ = bt_env_misses_ = bt_alu_gen_hits_ = 0;
             }
+            const double win_sec = std::max(t - window_start_, 1e-6);
+            const uint64_t shown_real = shown_ ? shown_->real.exchange(0) : 0;
+            const uint64_t shown_gen = shown_ ? shown_->generated.exchange(0) : 0;
+            const uint64_t pres_gpu_ns = pres_gpu_ns_.exchange(0, std::memory_order_relaxed);
+            const uint64_t pres_gpu_n = pres_gpu_samples_.exchange(0, std::memory_order_relaxed);
+            const double pres_gpu_ms = pres_gpu_n ? (pres_gpu_ns * 1e-6) / pres_gpu_n : 0.0;
+            const uint64_t draw_wait_ns = pres_drawable_wait_ns_.exchange(0, std::memory_order_relaxed);
+            const uint64_t draw_wait_n = pres_drawable_calls_.exchange(0, std::memory_order_relaxed);
+            const double draw_wait_ms = draw_wait_n ? (draw_wait_ns * 1e-6) / draw_wait_n : 0.0;
+            const uint64_t win_n60_queued = n60_present_queued_;
+            const uint64_t win_n60_dropped = n60_present_dropped_;
+            const uint64_t win_n60_drop_busy = n60_present_dropped_busy_;
+            const uint64_t win_n60_drop_evict = n60_present_dropped_evict_;
             if (n60_present_) {
-                std::fprintf(stderr, "nfs: n60_present: queued=%llu dropped=%llu\n",
-                             static_cast<unsigned long long>(n60_present_queued_),
-                             static_cast<unsigned long long>(n60_present_dropped_));
+                std::fprintf(stderr,
+                             "nfs: n60_present: made=%llu (%.1f/s) shown=%llu (%.1f/s) queued=%llu dropped=%llu "
+                             "(busy=%llu evict=%llu) | pres_gpu=%.2f ms drawable_wait=%.2f ms pace_wait=%.2f ms "
+                             "(waits=%llu timeouts=%llu)\n",
+                             static_cast<unsigned long long>(frames_), frames_ / win_sec,
+                             static_cast<unsigned long long>(shown_real), shown_real / win_sec,
+                             static_cast<unsigned long long>(win_n60_queued),
+                             static_cast<unsigned long long>(win_n60_dropped),
+                             static_cast<unsigned long long>(win_n60_drop_busy),
+                             static_cast<unsigned long long>(win_n60_drop_evict),
+                             pres_gpu_ms, draw_wait_ms, (pres_pace_wait_ns_ * 1e-6) / n,
+                             static_cast<unsigned long long>(pres_pace_waits_),
+                             static_cast<unsigned long long>(pres_pace_timeouts_));
                 n60_present_queued_ = n60_present_dropped_ = 0;
+                n60_present_dropped_busy_ = n60_present_dropped_evict_ = 0;
+                pres_pace_wait_ns_ = pres_pace_waits_ = pres_pace_timeouts_ = 0;
+            }
+            if (pres_ded_queue_) {
+                std::fprintf(stderr, "nfs: pres_ded_queue: submitted=%llu\n",
+                             static_cast<unsigned long long>(pres_ded_queue_submitted_.exchange(0, std::memory_order_relaxed)));
             }
             if (n60_fast_draw_) {
                 std::fprintf(stderr,
@@ -1805,6 +1849,7 @@ public:
                              static_cast<unsigned long long>(gpu1080_blit_present_hits_.exchange(0, std::memory_order_relaxed)),
                              static_cast<unsigned long long>(gpu1080_blit_present_fallbacks_.exchange(0, std::memory_order_relaxed)));
             }
+            double win_gpu_hw_ms = -1.0;
             if (n60_times_) {
                 auto& gt = gpu::n60_times();
                 auto& lt = os::glock::n60_glock_times();
@@ -1826,6 +1871,7 @@ public:
                 const double gpu_render_ms = gpu_n ? (n60_gpu_render_ns_ * 1e-6) / gpu_n : -1.0;
                 const double gpu_blit_ms = gpu_n ? (n60_gpu_blit_ns_ * 1e-6) / gpu_n : -1.0;
                 const double gpu_total_ms = gpu_n ? ((n60_gpu_render_ns_ + n60_gpu_blit_ns_) * 1e-6) / gpu_n : -1.0;
+                win_gpu_hw_ms = gpu_total_ms;
                 n60_gpu_render_ns_ = n60_gpu_blit_ns_ = n60_gpu_samples_ = 0;
                 const double to_ms = 1e-6 / n;
                 const double wall_ms = (t - window_start_) * 1000.0 / n;
@@ -1852,8 +1898,7 @@ public:
                                          (unsigned long long)hud_frames_, (unsigned long long)(hud_frames_ + nohud_frames_));
             }
             if (shown_) std::fprintf(stderr, "ttt2: GPU: native display %.1f real/s + %.1f generated/s\n",
-                                     shown_->real.exchange(0) / (t - window_start_),
-                                     shown_->generated.exchange(0) / (t - window_start_));
+                                     shown_real / win_sec, shown_gen / win_sec);
             if (shown_) {
                 std::lock_guard lock(shown_->m);
                 const uint64_t* b = shown_->bins;
@@ -1946,9 +1991,25 @@ public:
                          targets_.size(), textures_.size(), shaders_by_glsl_.size(), pipelines_.size(),
                          gpu_busy_seconds_.exchange(0.0) * 1000.0 / n);
             {
-                std::lock_guard l(union_->m);
-                std::fprintf(stderr, "ttt2: gpu: %.1f ms GPU running per frame (overlap counted once)%c", union_->total * 1000.0 / n, 10);
-                union_->total = 0;
+                double win_run_ms = 0.0;
+                {
+                    std::lock_guard l(union_->m);
+                    win_run_ms = union_->total * 1000.0 / n;
+                    std::fprintf(stderr, "ttt2: gpu: %.1f ms GPU running per frame (overlap counted once)%c", win_run_ms, 10);
+                    union_->total = 0;
+                }
+                if (shown_) {
+                    const uint64_t cur_dropped = present_dropped_.load(std::memory_order_relaxed);
+                    const uint64_t total_dropped = n60_present_ ? win_n60_dropped : (cur_dropped - prev_present_dropped_);
+                    prev_present_dropped_ = cur_dropped;
+                    std::fprintf(stderr,
+                                 "nfs: honest_fps: made=%.1f/s (%llu) shown=%.1f/s (%llu) dropped=%llu "
+                                 "| gpu_hw=%.2f run=%.2f pres_gpu=%.2f ms\n",
+                                 frames_ / win_sec, static_cast<unsigned long long>(frames_),
+                                 shown_real / win_sec, static_cast<unsigned long long>(shown_real),
+                                 static_cast<unsigned long long>(total_dropped),
+                                 win_gpu_hw_ms, win_run_ms, pres_gpu_ms);
+                }
             }
             if (std::getenv("NFS_METAL_PASS_STATS")) {
                 std::string line = "ttt2: gpu: passes end per frame:";
@@ -2727,6 +2788,22 @@ private:
     const bool gpu1080_fast_cube_ = option("NFS_GPU1080_FAST_CUBE");
     const bool gpu1080_half_refl_ = option("NFS_GPU1080_HALF_REFL");
     const bool gpu1080_blit_present_ = option("NFS_GPU1080_BLIT_PRESENT");
+    const bool pres_ded_queue_ = option("NFS_PRES_DEDICATED_QUEUE");
+    const bool pres_pacing_ = option("NFS_PRES_PACING");
+    const int pres_max_inflight_ = [] {
+        const char* v = std::getenv("NFS_PRES_MAX_INFLIGHT");
+        if (!v || !*v) return 1;
+        return std::clamp(std::atoi(v), 0, 2);
+    }();
+    id<MTLCommandQueue> present_queue_ = nil;
+    id<MTLEvent> present_event_ = nil;
+    uint64_t present_event_val_ = 0;
+    std::atomic<uint64_t> pres_ded_queue_submitted_{0};
+    std::atomic<uint64_t> pres_gpu_ns_{0}, pres_gpu_samples_{0};
+    std::atomic<uint64_t> pres_drawable_wait_ns_{0}, pres_drawable_calls_{0};
+    uint64_t pres_pace_wait_ns_ = 0, pres_pace_waits_ = 0, pres_pace_timeouts_ = 0;
+    uint64_t n60_present_dropped_busy_ = 0, n60_present_dropped_evict_ = 0;
+    uint64_t prev_present_dropped_ = 0;
     uint64_t gpu1080_half_fx_scaled_ = 0, gpu1080_half_fx_kept_1x_ = 0;
     uint64_t gpu1080_fc_slices_skipped_ = 0, gpu1080_fc_slices_copied_ = 0;
     uint64_t gpu1080_fc_mipgen_skipped_ = 0, gpu1080_fc_mipgen_done_ = 0;
@@ -8678,6 +8755,7 @@ private:
         id<MTLTexture> real = nil, extra = nil;
         bool busy = false, hasExtra = false;
         uint32_t panel_w = 0, panel_h = 0; // nonzero only for immutable, unscaled input
+        uint64_t ready_event = 0; // MTLEvent value on queue_ before present_queue_ reads slot
         id<MTLTexture> scan24 = nil, view24 = nil;
         id<MTLBuffer> heap24 = nil, scratch24 = nil;
         std::shared_ptr<Result24> ticket24;
@@ -9473,11 +9551,19 @@ private:
             PresentSlot& slot = slots_[i];
             auto counts = shown_;
             const auto show = [&](id<MTLTexture> image, bool generated, bool last) {
-                const double acquireStart = stats23_ ? now_seconds() : 0;
+                const bool time_acq = stats23_ || n60_present_;
+                const double acquireStart = time_acq ? now_seconds() : 0;
                 id<CAMetalDrawable> d = [layer_ nextDrawable];
-                if (stats23_) {
-                    drawableWait24_.add(now_seconds() - acquireStart);
-                    if (!d) ++drawableWait24_.missing;
+                if (time_acq) {
+                    const double acqDt = now_seconds() - acquireStart;
+                    if (stats23_) {
+                        drawableWait24_.add(acqDt);
+                        if (!d) ++drawableWait24_.missing;
+                    }
+                    if (n60_present_) {
+                        if (acqDt > 0.0) pres_drawable_wait_ns_.fetch_add(static_cast<uint64_t>(acqDt * 1e9), std::memory_order_relaxed);
+                        pres_drawable_calls_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 // If nextDrawable blocked and another tick arrived, spend
                 // this drawable on the real image and retire this slot.
@@ -9490,7 +9576,12 @@ private:
                         ++late23_;
                     }
                 }
-                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                const bool use_ded_queue = pres_ded_queue_ && present_queue_ != nil && present_event_ != nil && slot.ready_event != 0;
+                id<MTLCommandBuffer> cb = [use_ded_queue ? present_queue_ : queue_ commandBuffer];
+                if (use_ded_queue) {
+                    [cb encodeWaitForEvent:present_event_ value:slot.ready_event];
+                    pres_ded_queue_submitted_.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (d) {
                     bool direct_panel = false;
 #if __has_include(<MetalFX/MetalFX.h>)
@@ -9535,7 +9626,12 @@ private:
                     [cb presentDrawable:d];
                 }
                 if (last) {
-                    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        const double s = done.GPUEndTime - done.GPUStartTime;
+                        if (s > 0.0 && s < 1.0) {
+                            pres_gpu_ns_.fetch_add(static_cast<uint64_t>(s * 1e9), std::memory_order_relaxed);
+                            pres_gpu_samples_.fetch_add(1, std::memory_order_relaxed);
+                        }
                         std::lock_guard lock(present_mutex_);
                         slots_[i].busy = false;
                         present_cv_.notify_all();
@@ -9592,11 +9688,28 @@ private:
         const bool n60_only = n60_present_ && !(interp_requested_ || replay60_);
         if (!n60_only && ((!on && !budget23_ && !async24_) || !(interp_requested_ || replay60_))) return false; // (NFS_REPLAY60: its image as the extra one)
         if (!present_thread_.joinable()) present_thread_ = std::thread([this] { present_loop(); });
-        // A free slot: wait a little for the presenter, else drop this frame (the title must not stall).
+        // A free slot: with NFS_PRES_PACING=1, pace CP to GPU+presenter (never > max_inflight ahead,
+        // never drop a rendered frame); otherwise keep existing non-blocking drop behavior.
         int i = -1;
         {
             std::unique_lock lock(present_mutex_);
-            if (!budget23_ && !async24_ && !n60_only) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
+            if (n60_only && pres_pacing_) {
+                const auto busy_count = [&] {
+                    int b = 0;
+                    for (const auto& s : slots_) if (s.busy) ++b;
+                    return b;
+                };
+                if (busy_count() > pres_max_inflight_) {
+                    const double wt0 = now_seconds();
+                    const bool ok = present_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+                        return present_stop_ || busy_count() <= pres_max_inflight_;
+                    });
+                    const double wdt = now_seconds() - wt0;
+                    if (wdt > 0.0) pres_pace_wait_ns_ += static_cast<uint64_t>(wdt * 1e9);
+                    ++pres_pace_waits_;
+                    if (!ok) ++pres_pace_timeouts_;
+                }
+            } else if (!budget23_ && !async24_ && !n60_only) present_cv_.wait_for(lock, std::chrono::milliseconds(40), [&] {
                 for (auto& s : slots_) if (!s.busy) return true;
                 return false;
             });
@@ -9610,13 +9723,19 @@ private:
                 i = ready_slots_.front();
                 ready_slots_.pop_front();
                 ++present_dropped_;
-                if (n60_only) ++n60_present_dropped_;
+                if (n60_only) {
+                    ++n60_present_dropped_;
+                    ++n60_present_dropped_evict_;
+                }
             }
             if (i >= 0) slots_[i].busy = true;
         }
         if (i < 0) {
             ++present_dropped_;
-            if (n60_only) ++n60_present_dropped_;
+            if (n60_only) {
+                ++n60_present_dropped_;
+                ++n60_present_dropped_busy_;
+            }
             hd60_scan_target_ = nullptr;
             hd60_scan_tex_ = nil;
             flush();
@@ -9681,6 +9800,13 @@ private:
         if (pre_hud_scan_valid_) dump_frame(pre_hud_scan_, "prehud");
         dump_frame(slot.real, "real");
         if (slot.hasExtra) dump_frame(slot.extra, "gen");
+        slot.ready_event = 0;
+        if (pres_ded_queue_ && n60_only && present_event_ != nil) {
+            end_encoders();
+            const uint64_t ev = ++present_event_val_;
+            [cmd() encodeSignalEvent:present_event_ value:ev];
+            slot.ready_event = ev;
+        }
         last_present_submit_ = flush();
         if (async24_) {
             slot.ticket24.reset();

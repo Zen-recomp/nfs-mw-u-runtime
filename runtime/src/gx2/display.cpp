@@ -130,9 +130,22 @@ void GX2SwapScanBuffers() {
     // so GPU results the CPU reads back (auto exposure) are as fresh as on the console.
     static const bool sync_swap = std::getenv("NFS_SYNC_SWAP") != nullptr;
     if (sync_swap) gpu::wait_timestamp(gpu::last_submitted_timestamp(), 100000000ull);
+    // NFS_PRES_PACING=1: tighten pending swaps from 5 to 2 (or NFS_PRES_MAX_SWAPS=1..5)
+    // so the guest stays tightly coupled to GPU+presenter completion instead of queuing 5 frames ahead.
+    static const uint32_t max_pending_swaps = [] {
+        const char* p = std::getenv("NFS_PRES_PACING");
+        if (p == nullptr || p[0] != '1') return kMaxPendingSwaps;
+        uint32_t cap = 2;
+        if (const char* m = std::getenv("NFS_PRES_MAX_SWAPS"); m != nullptr && m[0] != '\0') {
+            const int v = std::atoi(m);
+            if (v >= 1 && v <= 5) cap = static_cast<uint32_t>(v);
+        }
+        std::fprintf(stderr, "nfs: pres_pacing: GX2 max_pending_swaps=%u (was %u)\n", cap, kMaxPendingSwaps);
+        return cap;
+    }();
     for (;;) {
         const gpu::SwapStatus status = gpu::swap_status();
-        if (status.swaps - status.flips <= kMaxPendingSwaps) break;
+        if (status.swaps - status.flips <= max_pending_swaps) break;
         gpu::wait_for_flip();
     }
 }

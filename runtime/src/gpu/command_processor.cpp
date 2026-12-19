@@ -48,7 +48,20 @@ std::mutex g_queue_mutex;
 std::condition_variable g_queue_cv;
 std::deque<Submission> g_queue;
 uint64_t g_submitted = 0; // under g_queue_mutex
+uint64_t g_flush_requested_ts = 0; // under g_queue_mutex (NFS_PRES_DEFER_FLUSH=1)
 uint64_t g_retired = 0;   // under the kernel lock
+
+bool pres_defer_flush_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NFS_PRES_DEFER_FLUSH");
+        const bool enabled = e != nullptr && e[0] == '1';
+        if (enabled) {
+            std::fprintf(stderr, "nfs: pres_defer_flush: NFS_PRES_DEFER_FLUSH=1 active (keep render passes unbroken across mid-frame GX2Flush)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
 
 struct PendingWrite {
     uint32_t address;
@@ -599,7 +612,7 @@ void execute_packet(uint32_t opcode, uint32_t payload, uint32_t count, uint32_t 
             const char* e = std::getenv("NFS_COALESCE_SUBMIT");
             return e != nullptr && e[0] == '1';
         }();
-        if (coalesce) {
+        if (coalesce || pres_defer_flush_enabled()) {
             g_backend->flush();
             g_saw_wait = true;
         }
@@ -802,26 +815,95 @@ void command_processor_main() {
         const char* e = std::getenv("NFS_COALESCE_SUBMIT");
         return e != nullptr && e[0] == '1';
     }();
+    const bool defer_flush = pres_defer_flush_enabled();
     std::vector<uint64_t> batch_ts;
-    batch_ts.reserve(32);
+    batch_ts.reserve(128);
+    uint64_t defer_submits = 0, defer_flushes = 0, defer_forced = 0, defer_idle = 0;
+    auto defer_last_log = std::chrono::steady_clock::now();
+    const auto flush_batch = [&](bool forced, bool idle) {
+        if (batch_ts.empty()) return;
+        const bool n60_t = n60_times_enabled();
+        const auto flush_t0 = n60_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const uint64_t done = g_backend->flush();
+        if (n60_t) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - flush_t0).count();
+            if (ns > 0) n60_times().cp_flush_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+        }
+        for (uint64_t ts : batch_ts) retire_later({Retirement::kTimestamp, done, 0, ts});
+        if (defer_flush) {
+            defer_submits += batch_ts.size();
+            ++defer_flushes;
+            if (forced) ++defer_forced;
+            if (idle) ++defer_idle;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - defer_last_log >= std::chrono::seconds(10)) {
+                defer_last_log = now;
+                std::fprintf(stderr,
+                             "nfs: pres_defer_flush: submits=%llu flushes=%llu (%.1f submits/flush) forced=%llu idle=%llu\n",
+                             static_cast<unsigned long long>(defer_submits),
+                             static_cast<unsigned long long>(defer_flushes),
+                             defer_flushes ? static_cast<double>(defer_submits) / defer_flushes : 0.0,
+                             static_cast<unsigned long long>(defer_forced),
+                             static_cast<unsigned long long>(defer_idle));
+                defer_submits = defer_flushes = defer_forced = defer_idle = 0;
+            }
+        }
+        batch_ts.clear();
+    };
     for (;;) {
         Submission s;
+        bool need_forced_flush = false;
+        bool need_idle_flush = false;
         {
             std::unique_lock lock(g_queue_mutex);
             if (g_queue.empty()) {
-                const auto begin = std::chrono::steady_clock::now();
-                g_queue_cv.wait(lock, [] { return !g_queue.empty(); });
-                const auto dt = std::chrono::steady_clock::now() - begin;
-                g_idle += dt;
-                if (n60_times_enabled()) {
-                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count();
-                    if (ns > 0) n60_times().cp_idle_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                if (defer_flush && !batch_ts.empty()) {
+                    const uint64_t last_ts = batch_ts.back();
+                    if (g_flush_requested_ts > 0 && g_flush_requested_ts <= last_ts) {
+                        g_flush_requested_ts = 0;
+                        need_forced_flush = true;
+                    } else {
+                        const auto begin = std::chrono::steady_clock::now();
+                        g_queue_cv.wait_for(lock, std::chrono::milliseconds(2), [&] {
+                            return !g_queue.empty() || (g_flush_requested_ts > 0 && g_flush_requested_ts <= last_ts);
+                        });
+                        const auto dt = std::chrono::steady_clock::now() - begin;
+                        g_idle += dt;
+                        if (n60_times_enabled()) {
+                            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count();
+                            if (ns > 0) n60_times().cp_idle_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                        }
+                        if (g_queue.empty()) {
+                            if (g_flush_requested_ts > 0) {
+                                g_flush_requested_ts = 0;
+                                need_forced_flush = true;
+                            } else {
+                                need_idle_flush = true;
+                            }
+                        }
+                    }
+                } else {
+                    const auto begin = std::chrono::steady_clock::now();
+                    g_queue_cv.wait(lock, [] { return !g_queue.empty(); });
+                    const auto dt = std::chrono::steady_clock::now() - begin;
+                    g_idle += dt;
+                    if (n60_times_enabled()) {
+                        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count();
+                        if (ns > 0) n60_times().cp_idle_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                    }
                 }
             }
-            s = g_queue.front();
-            g_queue.pop_front();
+            if (!need_forced_flush && !need_idle_flush) {
+                s = g_queue.front();
+                g_queue.pop_front();
+            }
         }
-        batch_ts.clear();
+        if (need_forced_flush || need_idle_flush) {
+            flush_batch(need_forced_flush, need_idle_flush);
+            continue;
+        }
+        if (!defer_flush) batch_ts.clear();
         for (;;) {
             {
                 std::vector<PendingWrite> written;
@@ -851,6 +933,26 @@ void command_processor_main() {
                 n60_times().cp_submits.fetch_add(1, std::memory_order_relaxed);
             }
             batch_ts.push_back(s.timestamp);
+            if (defer_flush) {
+                if (g_saw_swap || g_saw_wait) {
+                    flush_batch(false, false);
+                    break;
+                }
+                bool forced_now = false;
+                {
+                    std::lock_guard lock(g_queue_mutex);
+                    if (g_flush_requested_ts > 0 && g_flush_requested_ts <= s.timestamp) {
+                        g_flush_requested_ts = 0;
+                        forced_now = true;
+                    } else if (!g_queue.empty()) {
+                        s = g_queue.front();
+                        g_queue.pop_front();
+                        continue;
+                    }
+                }
+                if (forced_now) flush_batch(true, false);
+                break;
+            }
             if (!coalesce || g_saw_swap || g_saw_wait || batch_ts.size() >= 32) break;
             std::unique_lock lock(g_queue_mutex);
             // NFS_COALESCE_WAIT_US=n (Metal study, opt-in): mid-frame, wait up to n us for the game's next
@@ -865,15 +967,7 @@ void command_processor_main() {
             s = g_queue.front();
             g_queue.pop_front();
         }
-        const bool n60_t = n60_times_enabled();
-        const auto flush_t0 = n60_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const uint64_t done = g_backend->flush();
-        if (n60_t) {
-            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - flush_t0).count();
-            if (ns > 0) n60_times().cp_flush_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
-        }
-        for (uint64_t ts : batch_ts) retire_later({Retirement::kTimestamp, done, 0, ts});
+        if (!defer_flush) flush_batch(false, false);
     }
 }
 
@@ -943,6 +1037,11 @@ N60Times& n60_times() {
 bool wait_timestamp(uint64_t timestamp, uint64_t timeout_ns) {
     const bool timed = n60_times_enabled();
     const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (pres_defer_flush_enabled()) {
+        std::lock_guard qlock(g_queue_mutex);
+        if (timestamp > g_flush_requested_ts) g_flush_requested_ts = timestamp;
+        g_queue_cv.notify_one();
+    }
     os::KernelLock lock(os::kernel_mutex());
     const bool ok = os::wait_until_for(lock, os::kWaitGpu, timeout_ns, [&] { return g_retired >= timestamp; });
     if (timed) {
