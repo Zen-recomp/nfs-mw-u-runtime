@@ -401,6 +401,15 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
             }
             return on;
         }();
+        // NFS_N60_NOCATCHUP=1 (measuring only): no extra steps at all, so frames/s shows the real capacity
+        // (the game runs slower than real time below 60) instead of settling at 50 x 1.2 steps.
+        static const bool no_catchup = [] {
+            const char* e = std::getenv("NFS_N60_NOCATCHUP");
+            const bool on = e != nullptr && e[0] == '1';
+            if (on) std::fprintf(stderr, "nfs: n60: NFS_N60_NOCATCHUP=1: no catch-up steps (measuring)\n");
+            return on;
+        }();
+        if (no_catchup) goto n60_done; // the game's own step count, nothing added
         static double last = 0, lag = 0, tokens = 0;
         static uint64_t pace_frames = 0, pace_granted = 0, pace_absorbed = 0;
         std::lock_guard<std::mutex> lock(cm);
@@ -441,6 +450,7 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
         last = now;
         ctx.r[3] = n;
     }
+n60_done:
     if (!diag) return;
     static std::mutex m;
     static uint64_t calls = 0, steps = 0, hist[6] = {};
