@@ -430,13 +430,20 @@ void nfs_true60_clock_wait(::cafe::PPCContext& __restrict ctx, uint8_t* __restri
             lag = dt > 0.25 ? 0 : lag + dt - n * step;
             if (n60_pace) {
                 ++pace_frames;
-                tokens = std::min(1.0, tokens + 1.0 / 5.0);
+                // At 50 fps and up (dt <= 1.2 steps) keep the 1/5 anti-spiral rationing and the 1.5-step threshold.
+                // Below 50 fps refill in proportion to the frame time and keep the fractional carry (cap 2.0),
+                // so frames take n=2 often enough that game time matches real time down to 30 fps.
+                const bool sustained_slow = dt > 1.2 * step;
+                const double refill = sustained_slow ? std::clamp((dt - step) / step, 0.2, 1.0) : (1.0 / 5.0);
+                const double token_cap = sustained_slow ? 2.0 : 1.0;
+                const double threshold = sustained_slow ? step : (1.5 * step);
+                tokens = std::min(token_cap, tokens + refill);
                 const bool on_time = pace_fix && dt <= 1.15 * step;
                 if (on_time && n == 1 && lag > 0.0) {
                     lag = std::max(0.0, lag - 0.5 * step);
                     ++fix_decayed;
                 }
-                if (lag >= 1.5 * step && n < cap && tokens >= 1.0) {
+                if (lag >= threshold && n < cap && tokens >= 1.0) {
                     if (on_time) {
                         ++fix_prevented;
                     } else {
