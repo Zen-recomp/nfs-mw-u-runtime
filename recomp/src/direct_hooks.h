@@ -18,6 +18,7 @@ constexpr uint32_t kNfsDirectCallHooks[] = {
     0x026D0764u, // runtime/src/nfs_aspect.cpp: HUD aspect anchor table
     0x02BB1BA0u, // runtime/src/nfs_aspect.cpp: 3D perspective camera + replay60 camera
     0x02BB3208u, // runtime/src/nfs_aspect.cpp: 2D ortho HUD camera
+    0x02C21090u, // runtime/src/nfs_online.cpp: online request handler, user lookup guard
     0x02CA0B3Cu, // runtime/src/nfs_diag_timer.cpp: frame clock wait / NFS_TRUE60 / jobwait report
     0x02CA4430u, // runtime/src/nfs_diag_reloc.cpp: relocation fixup diag + RelocLock0Guard
     0x02CA865Cu, // runtime/src/nfs_analog.cpp: analog trigger input

@@ -7,6 +7,7 @@
 // null), so both Continue and Back crashed (null + 0xA0 in sub_03115D4C from 0x02C21724).
 // NFS_ONLINE_MODE=offline restores the fully-offline answers. Every call is logged (capped) as "nfs-online:".
 #include "cafe/export.h"
+#include "cafe/ppc_ops.h"
 #include "cafe/runtime.h"
 
 #include <cstdio>
@@ -106,4 +107,45 @@ CAFE_EXPORT_RAW(nn_save, SAVEGetSharedDataTitlePath) {
         out[size - 1] = 0;
     }
     ctx.r[3] = 0;
+}
+
+// ---- The game's online request handler: r3 = service, r4 = request {+0 type, +8 request id, ...}.
+// Six request types look an entry up by index (sub_03115D4C: list = service + 0x358, count at +0xA0, array at +0x484)
+// and call a method on it at once. When the list or the entry is not there, the request gets the reply the game itself
+// sends when it cannot take one: {request id, 7, -1}, 12 bytes on the queue at service + 0x90 (loc_02C217D0).
+extern "C" void sub_02C21090_orig(::cafe::PPCContext& __restrict ctx, uint8_t* __restrict base);
+
+PPC_FUNC(sub_02C21090) {
+    const auto load = [base](uint32_t a) { return __builtin_bswap32(*reinterpret_cast<const uint32_t*>(base + a)); };
+    const auto store = [base](uint32_t a, uint32_t v) { *reinterpret_cast<uint32_t*>(base + a) = __builtin_bswap32(v); };
+    const uint32_t service = ctx.r[3], request = ctx.r[4], type = load(request);
+    uint32_t index_at = 0; // where this request type keeps the index (0: it looks nothing up)
+    switch (type) {
+    case 4: case 7: case 8: case 14: index_at = 12; break;
+    case 5: index_at = 16; break;
+    case 16: index_at = 64; break;
+    default: break;
+    }
+    if (index_at) {
+        const uint32_t list = load(service + 0x358), index = load(request + index_at);
+        const uint32_t count = list ? load(list + 0xA0) : 0;
+        const uint32_t entry = index < count ? load(load(list + 0x484) + index * 4) : 0;
+        if (!entry) {
+            static int notes = 0;
+            if (notes < 40) {
+                ++notes;
+                std::fprintf(stderr, "nfs-online: request type %u index %u: no such entry (list %08X, count %u), replied 7\n",
+                             type, index, list, count);
+            }
+            store(service + 0x370, type);
+            const uint32_t reply = call_guest(ctx, 0x02188594u, {service + 0x90, 12, 0xFFFFFFFFu});
+            if (reply) { // 0: the queue is full
+                store(reply, load(request + 8));
+                store(reply + 4, 7);
+                store(reply + 8, 0xFFFFFFFFu);
+            }
+            return;
+        }
+    }
+    sub_02C21090_orig(ctx, base);
 }

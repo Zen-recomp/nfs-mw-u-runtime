@@ -79,6 +79,7 @@ uint64_t cafe_ppc_timebase(void);
 #define PPC_HOOK_TAG_sub_026D0764 1
 #define PPC_HOOK_TAG_sub_02BB1BA0 1
 #define PPC_HOOK_TAG_sub_02BB3208 1
+#define PPC_HOOK_TAG_sub_02C21090 1
 #define PPC_HOOK_TAG_sub_02CA0B3C 1
 #define PPC_HOOK_TAG_sub_02CA4430 1
 #define PPC_HOOK_TAG_sub_02CA865C 1
